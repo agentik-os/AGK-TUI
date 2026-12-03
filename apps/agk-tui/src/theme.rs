@@ -622,6 +622,48 @@ pub enum ColorDepth {
     Ansi16,
 }
 
+/// How the Sessions list is ordered, persisted as `session_order=` in
+/// `tui.conf`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SessionOrder {
+    /// Most recently active first: a session that moves rises to the top.
+    #[default]
+    Activity,
+    /// Newest first by creation time: sessions keep their place.
+    Created,
+}
+
+impl SessionOrder {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Activity => "activity",
+            Self::Created => "created",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Activity => "Recent activity first",
+            Self::Created => "Fixed (newest created first)",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Activity => Self::Created,
+            Self::Created => Self::Activity,
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "activity" => Some(Self::Activity),
+            "created" => Some(Self::Created),
+            _ => None,
+        }
+    }
+}
+
 /// User override for color-depth detection, persisted as `colors=` in
 /// `tui.conf`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1019,6 +1061,7 @@ pub struct Preferences {
     pub color_mode: ColorMode,
     pub split_preview: bool,
     pub refresh_ms: u64,
+    pub session_order: SessionOrder,
 }
 
 impl Default for Preferences {
@@ -1029,6 +1072,7 @@ impl Default for Preferences {
             color_mode: ColorMode::default(),
             split_preview: true,
             refresh_ms: DEFAULT_REFRESH_MS,
+            session_order: SessionOrder::default(),
         }
     }
 }
@@ -1065,11 +1109,12 @@ impl Preferences {
             self.refresh_ms
         };
         let mut contents = format!(
-            "# AGK native TUI preferences\ntheme={}\ncolors={}\nsplit_preview={}\nrefresh_ms={}\n",
+            "# AGK native TUI preferences\ntheme={}\ncolors={}\nsplit_preview={}\nrefresh_ms={}\nsession_order={}\n",
             self.theme.slug(),
             self.color_mode.slug(),
             self.split_preview,
-            refresh_ms
+            refresh_ms,
+            self.session_order.slug()
         );
         for index in 0..CustomColors::LEN {
             contents.push_str(&format!(
@@ -1109,6 +1154,11 @@ impl Preferences {
                     "false" => preferences.split_preview = false,
                     _ => {}
                 },
+                "session_order" => {
+                    if let Some(order) = SessionOrder::from_slug(value) {
+                        preferences.session_order = order;
+                    }
+                }
                 "refresh_ms" => {
                     if let Ok(refresh_ms) = value.parse::<u64>()
                         && refresh_ms > 0
@@ -1318,7 +1368,7 @@ mod tests {
 
         fs::write(
             &path,
-            b"theme=matrix\nsplit_preview=broken\nrefresh_ms=275\n",
+            b"theme=matrix\nsplit_preview=broken\nrefresh_ms=275\nsession_order=sideways\n",
         )
         .unwrap();
         assert_eq!(
@@ -1349,6 +1399,7 @@ mod tests {
             theme: Theme::ClaudeDark,
             split_preview: false,
             refresh_ms: 750,
+            session_order: SessionOrder::Created,
             ..Preferences::default()
         };
         expected.save_to(&path).unwrap();

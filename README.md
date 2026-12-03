@@ -175,6 +175,12 @@ Supported session kinds are:
 - a normal login shell;
 - Unlock Agent: Hermes on a local, uncensored model (see below).
 
+The list shows the most recently active session first by default, so a
+session that moves rises to the top. **Settings → Sessions → List order**
+(`↑`/`↓`) switches to a fixed order, newest created first, in which sessions
+keep their place. The choice is saved as `session_order=activity|created` in
+`~/.config/agk/tui.conf`.
+
 On desktop, `1` through `5` are optional direct provider shortcuts only while
 the Sessions content panel owns focus. On compact/mobile layouts, numbers are
 reserved exclusively for the main menu.

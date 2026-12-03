@@ -1567,9 +1567,14 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, size: Density, colors
                     },
                     colors,
                 ),
+                field("List order", app.preferences.session_order.name(), colors),
                 Line::raw(""),
                 Line::styled(
                     "Enter / Space toggles and persists split preview.",
+                    Style::default().fg(colors.text_muted),
+                ),
+                Line::styled(
+                    "↑ / ↓ switches list order: recent activity first, or fixed.",
                     Style::default().fg(colors.text_muted),
                 ),
             ]),
