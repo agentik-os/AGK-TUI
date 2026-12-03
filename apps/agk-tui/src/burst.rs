@@ -49,14 +49,21 @@ fn text_key(event: &Event) -> Option<TextKey> {
 /// Replaces each burst of text keys with one `Event::Paste`.
 ///
 /// Every other event keeps its place and order. A burst must hold at least
-/// one visible character, so a held Enter key is never turned into text, and
-/// may not start with Tab, which stays AGK's session switch. Trailing Enter
-/// presses after a single-line burst stay real Enter presses: that is lagged
-/// typing of "answer⏎", and the provider should receive the submit.
+/// one visible character, so a held Enter key is never turned into text.
+/// Trailing Enter presses after a single-line burst stay real Enter presses:
+/// that is lagged typing of "answer⏎", and the provider should receive the
+/// submit.
+///
+/// Only the start of a drain is coalesced. A Tab that does not continue a
+/// burst, or any other non-text event (a chord, a mouse click), may change
+/// AGK's focus or mode, so it and everything after it are forwarded
+/// unchanged: the keys that follow reach whichever handler the event leaves
+/// in charge instead of being folded into a paste for the provider.
 pub fn coalesce(events: Vec<Event>) -> Vec<Event> {
     let mut output = Vec::with_capacity(events.len());
     let mut run: Vec<(Event, TextKey)> = Vec::new();
-    for event in events {
+    let mut events = events.into_iter();
+    for event in events.by_ref() {
         if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
             // Releases carry no text and never reach a provider, so they
             // must not split a burst (kitty keyboard protocol reports them).
@@ -64,15 +71,20 @@ pub fn coalesce(events: Vec<Event>) -> Vec<Event> {
             continue;
         }
         match text_key(&event) {
-            Some(TextKey::Tab) if run.is_empty() => output.push(event),
+            Some(TextKey::Tab) if run.is_empty() => {
+                output.push(event);
+                break;
+            }
             Some(key) => run.push((event, key)),
             None => {
                 flush(&mut run, &mut output);
                 output.push(event);
+                break;
             }
         }
     }
     flush(&mut run, &mut output);
+    output.extend(events);
     output
 }
 
@@ -156,20 +168,25 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_tab_remains_the_session_switch() {
-        let mut expected = typed("\t");
-        expected.push(Event::Paste("abc".into()));
-        assert_eq!(coalesce(typed("\tabc")), expected);
+    fn keys_after_a_session_switching_tab_reach_the_new_focus_unchanged() {
+        // Tab may move focus to the sidebar, where j/k navigate: they must
+        // not become a provider paste that the new focus would drop.
+        assert_eq!(coalesce(typed("\tjjj")), typed("\tjjj"));
     }
 
     #[test]
-    fn modified_keys_split_bursts_and_keep_their_place() {
+    fn a_tab_inside_a_burst_is_pasted_text() {
+        assert_eq!(coalesce(typed("a\tb\nc")), [Event::Paste("a\tb\nc".into())]);
+    }
+
+    #[test]
+    fn events_after_a_chord_are_forwarded_unchanged() {
         let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let mut events = typed("abc");
         events.push(ctrl_c.clone());
-        events.extend(typed("de"));
+        events.extend(typed("defg"));
         let mut expected = vec![Event::Paste("abc".into()), ctrl_c];
-        expected.extend(typed("de"));
+        expected.extend(typed("defg"));
         assert_eq!(coalesce(events), expected);
     }
 
