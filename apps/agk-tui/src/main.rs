@@ -2913,11 +2913,13 @@ mod tests {
 
     #[test]
     fn a_confirmed_pane_stays_previewable_until_the_next_listing() {
-        let mut cache = PreviewCache::default();
-        cache.cli_live = Some(true);
+        let mut cache = PreviewCache {
+            cli_live: Some(true),
+            history: Some(vec!["old process".into()]),
+            reconnected_at: Some(Instant::now()),
+            ..PreviewCache::default()
+        };
         assert!(!preview_blocked(false, cache.cli_live == Some(true), false));
-        cache.history = Some(vec!["old process".into()]);
-        cache.reconnected_at = Some(Instant::now());
         let cooldown = cache.reconnected_at;
         cache.invalidate_generation();
         assert_eq!(cache.cli_live, None);
