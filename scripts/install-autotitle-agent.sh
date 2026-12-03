@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keep AGK session titles current on macOS: a per-user LaunchAgent runs
-# `agk autotitle` every 10 minutes. Manual titles are never replaced; auto
-# titles are recomputed only when a session's work moved on. Titles come from
+# `agk autotitle` every 10 minutes. It names untitled sessions once;
+# existing titles (auto or manual) are never changed. Titles come from
 # a local Ollama model, so no session content leaves the Mac (unless
 # OLLAMA_HOST points at another machine).
 #

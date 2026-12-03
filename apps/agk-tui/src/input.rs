@@ -1889,7 +1889,7 @@ mod tests {
         );
         assert_eq!(
             app.preferences.session_order,
-            crate::theme::SessionOrder::Created
+            crate::theme::SessionOrder::Activity
         );
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Up), true),
@@ -1897,7 +1897,7 @@ mod tests {
         );
         assert_eq!(
             app.preferences.session_order,
-            crate::theme::SessionOrder::Activity
+            crate::theme::SessionOrder::Created
         );
         // Enter still toggles the live preview, not the order.
         let preview = app.preferences.split_preview;
@@ -1905,7 +1905,7 @@ mod tests {
         assert_ne!(app.preferences.split_preview, preview);
         assert_eq!(
             app.preferences.session_order,
-            crate::theme::SessionOrder::Activity
+            crate::theme::SessionOrder::Created
         );
     }
 

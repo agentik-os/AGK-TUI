@@ -1295,7 +1295,7 @@ fn set_session_title(target: &SessionTarget, title: &str) -> Result<String> {
 /// the result instead of freezing the interface.
 fn spawn_auto_title(target: &SessionTarget) -> Result<()> {
     let mut child = Command::new("agk")
-        .args(["autotitle", "--force", &target.name])
+        .args(["autotitle", &target.name])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

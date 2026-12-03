@@ -519,7 +519,7 @@ class RuntimeRegistry:
             "exit_code": "INTEGER",
             # Human display title, independent of the RMUX identifier that
             # scripts address. "manual" titles are never overwritten by
-            # autotitle; "auto" ones are refreshed as the work moves on.
+            # autotitle; "auto" ones are set once and then kept too.
             "title": "TEXT",
             "title_source": "TEXT",
             "title_updated_at": "REAL",
@@ -1059,24 +1059,26 @@ def claude_transcript_exists(home: Path, session_id: str) -> bool:
 # Session titles ---------------------------------------------------------------
 #
 # A title says what a session is doing ("Rename AGK-TUI sessions"), while the
-# RMUX name stays the stable address scripts use ("claude-x-152603"). Manual
-# titles are kept forever; autotitle fills and refreshes the others from the
-# session's own record (Claude transcript, else its terminal) with a local
+# RMUX name stays the stable address scripts use ("claude-x-152603"). A title
+# is given once and then kept: autotitle only names sessions that have none,
+# from what they were started for (first requests of the Claude transcript,
+# else the terminal), so names never shift under the user. A manual title
+# (agk title, TUI r, or Claude's /rename) always wins and is never replaced.
+# Titles come from the session's own record with a local
 # Ollama model, so no session content leaves the machine (unless OLLAMA_HOST
 # names a remote server, which then receives that context).
 
 TITLE_MAX = 60
 TITLE_SOURCES = {"manual", "auto"}
-AUTOTITLE_REFRESH_S = 15 * 60
 AUTOTITLE_STATES = {"running", "working", "idle", "waiting", "attention"}
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,79}$")
 TITLE_PROMPT = (
     "You name terminal work sessions in a session manager. Read the context and reply with "
-    "only a title of 3 to 7 words (at most 50 characters) saying what the session is working "
-    "on now. When user requests are listed, base the title on the most recent ones: they are "
-    "the current task, and earlier requests or the starting title are only background that may "
-    "be finished. Name the piece of work, not the wording of one message. Write it in English, "
-    "Title Case, with no quotes, no emoji and no trailing period."
+    "only a short, plain title of 2 to 5 words (at most 40 characters) saying what the session "
+    "is about, so its owner recognises it at a glance. When user requests are listed, base it "
+    "on the first ones: they say what the session was started for. Name the project or topic "
+    "and the task (for example: AGK-TUI Session Titles), not the wording of one message. Write "
+    "it in English, Title Case, with no quotes, no emoji and no trailing period."
 )
 
 
@@ -1119,8 +1121,8 @@ def claude_transcripts(home: Path, session_id: str, command_json: str | None = N
     return found
 
 
-def claude_title_context(path: Path, max_prompts: int = 6) -> tuple[str | None, str | None, list[str]]:
-    """(title the user set with /rename, Claude's own title, user prompts oldest first)."""
+def claude_title_context(path: Path, max_prompts: int = 3) -> tuple[str | None, str | None, list[str]]:
+    """(title the user set with /rename, Claude's own title, first user prompts)."""
     custom = ai = None
     prompts: list[str] = []
     with path.open(encoding="utf-8", errors="replace") as handle:
@@ -1146,10 +1148,7 @@ def claude_title_context(path: Path, max_prompts: int = 6) -> tuple[str | None, 
                 # Tool results carry no text part; tags are system or command wrappers.
                 if text and not text.startswith("<") and (not prompts or prompts[-1] != text):
                     prompts.append(text)
-    recent = prompts[-max_prompts:]
-    if prompts and prompts[0] not in recent:
-        recent = [prompts[0], *recent]
-    return custom, ai, recent
+    return custom, ai, prompts[:max_prompts]
 
 
 def title_source(registry: "RuntimeRegistry", row: sqlite3.Row) -> TitleSource:
@@ -1166,17 +1165,16 @@ def title_source(registry: "RuntimeRegistry", row: sqlite3.Row) -> TitleSource:
             if ai:
                 parts.append(f"Title the conversation got at its start: {ai}")
             if prompts:
-                parts.append("User requests, oldest first (the last one is the current task):")
+                parts.append("First user requests, oldest first (what the session was started for):")
                 parts.extend(f"- {prompt}" for prompt in prompts)
-            fallback = ai or (" ".join(prompts[-1].split()[:8]) if prompts else None)
+            fallback = ai or (" ".join(prompts[0].split()[:6]) if prompts else None)
             return TitleSource(None, "\n".join(parts), stamp, fallback)
     lines = [line for line in registry.runtime.snapshot(str(row["rmux_session"]), 40) if line.strip()]
     if not lines or lines[0] == "Runtime unavailable" or lines == ["(no terminal output yet)"]:
         return TitleSource(None, "", 0.0, None)
     context = (f"Session type: {row['type']}\nWorking folder: {cwd}\n"
                "Last lines of its terminal:\n" + "\n".join(lines[-60:]))
-    # A terminal has no change stamp of its own: a hash of its text tells
-    # whether it changed, and the refresh interval still throttles it.
+    # Kept with the title as a record of what it was made from.
     fingerprint = hashlib.sha256(context.encode("utf-8")).hexdigest()
     return TitleSource(None, context, time.time(), None, fingerprint)
 
@@ -1239,32 +1237,40 @@ def llm_title(context: str, model: str) -> str | None:
 def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bool = False,
               refresh: bool = False, dry_run: bool = False, model: str | None = None,
               now: float | None = None) -> list[tuple[str, str, str | None]]:
-    """Title each row from what it is doing; returns (name, outcome, title).
+    """Name each untitled row from what it was started for; returns (name, outcome, title).
 
-    Manual titles are kept unless force is set. An auto title is recomputed
-    only when its record changed (transcript stamp, or terminal text hash)
-    and at most every AUTOTITLE_REFRESH_S; refresh (or force) skips both.
+    A title, once given, is kept: sessions that already have one are left
+    alone ("kept"), so names never shift as the work goes on. refresh (TUI
+    `a`, or naming sessions on the command line) asks for a new auto title;
+    a manual title is replaced only with force. A /rename typed in Claude is
+    the user's own choice: it is saved as a manual title.
     """
-    refresh = refresh or force
-    now = time.time() if now is None else now
+    del now  # kept for callers; titles are no longer throttled by time
     resolved: list[str | None] = [model] if model else []
     results: list[tuple[str, str, str | None]] = []
     for row in rows:
         name, current = str(row["name"]), row["title"]
-        updated = float(row["title_updated_at"] or 0)
         if row["title_source"] == "manual" and not force:
             results.append((name, "manual", current))
             continue
-        if not refresh and current and now - updated < AUTOTITLE_REFRESH_S:
-            results.append((name, "recent", current))
+        source = None
+        if current and not (refresh or force):
+            # Only a Claude /rename can still change a kept auto title.
+            if row["type"] == "claude" and row["native_session"]:
+                source = title_source(registry, row)
+            custom = clean_title(source.direct or "") if source else ""
+            if not custom or custom == current:
+                results.append((name, "kept", current))
+                continue
+            if dry_run:
+                results.append((name, "would-title", custom))
+                continue
+            saved = registry.set_title(row, custom, "manual", keep_manual=True)
+            results.append((name, "renamed", custom) if saved else (name, "manual", current))
             continue
-        source = title_source(registry, row)
-        changed = (source.fingerprint != row["title_context_hash"] if source.fingerprint
-                   else source.stamp > updated)
-        if not refresh and current and not changed:
-            results.append((name, "unchanged", current))
-            continue
-        title = clean_title(source.direct or "") or None
+        source = source or title_source(registry, row)
+        direct = clean_title(source.direct or "") or None
+        title = direct
         if not title and source.context:
             if not resolved:
                 resolved.append(title_model())
@@ -1276,10 +1282,12 @@ def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bo
         if dry_run:
             results.append((name, "would-title", title))
             continue
+        # A Claude /rename is the user's own name for it: keep it as manual.
         # Inference takes seconds: a manual title saved meanwhile wins
         # unless force was asked for.
-        if title != current or row["title_source"] != "auto":
-            saved = registry.set_title(row, title, "auto", keep_manual=not force,
+        kind = "manual" if direct else "auto"
+        if title != current or row["title_source"] != kind:
+            saved = registry.set_title(row, title, kind, keep_manual=not force,
                                        context_hash=source.fingerprint)
         else:
             saved = registry.db.execute(
@@ -1977,9 +1985,9 @@ def main() -> int:
     title_p = sub.add_parser("title", help="show or set a session's display title (the RMUX name is kept)")
     title_p.add_argument("target"); title_p.add_argument("title", nargs="*")
     title_p.add_argument("--clear", action="store_true", help="remove the title")
-    auto_p = sub.add_parser("autotitle", help="title sessions from what they are doing (local Ollama)")
-    auto_p.add_argument("targets", nargs="*", help="sessions to title; default: every active one")
-    auto_p.add_argument("--force", action="store_true", help="also replace manual and recent titles")
+    auto_p = sub.add_parser("autotitle", help="name untitled sessions once, from what they were started for (local Ollama)")
+    auto_p.add_argument("targets", nargs="*", help="sessions to (re)title now; default: every active untitled one")
+    auto_p.add_argument("--force", action="store_true", help="also replace manual titles")
     auto_p.add_argument("--dry-run", action="store_true", help="print titles without saving them")
     auto_p.add_argument("--model", help="Ollama model (default: AGK_TITLE_MODEL, else the smallest local one)")
     fork = sub.add_parser("fork"); fork.add_argument("target"); fork.add_argument("name")
@@ -2079,7 +2087,7 @@ def main() -> int:
     if args.command == "autotitle":
         rows = ([require_runtime(registry, target) for target in args.targets] if args.targets
                 else [row for row in registry.rows() if row["status"] in AUTOTITLE_STATES])
-        # Naming sessions asks for a fresh title now; manual ones still need --force.
+        # Naming sessions asks for a new auto title now; manual ones still need --force.
         for name, outcome, title in autotitle(registry, rows, force=args.force,
                                               refresh=bool(args.targets),
                                               dry_run=args.dry_run, model=args.model):

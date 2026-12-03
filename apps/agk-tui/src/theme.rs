@@ -627,9 +627,10 @@ pub enum ColorDepth {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionOrder {
     /// Most recently active first: a session that moves rises to the top.
-    #[default]
     Activity,
-    /// Newest first by creation time: sessions keep their place.
+    /// Newest first by creation time: sessions keep their place (default,
+    /// so the user always finds a session where they left it).
+    #[default]
     Created,
 }
 

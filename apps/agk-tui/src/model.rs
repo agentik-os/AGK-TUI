@@ -1268,7 +1268,10 @@ mod session_order_tests {
 
     #[test]
     fn activity_order_lifts_the_session_that_moved() {
-        let mut app = App::new(Preferences::default());
+        let mut app = App::new(Preferences {
+            session_order: SessionOrder::Activity,
+            ..Preferences::default()
+        });
         app.set_snapshot(snapshot(vec![
             timed("old", 1.0, 50.0),
             timed("new", 3.0, 10.0),
@@ -1279,10 +1282,8 @@ mod session_order_tests {
 
     #[test]
     fn fixed_order_keeps_places_when_a_session_moves() {
-        let mut app = App::new(Preferences {
-            session_order: SessionOrder::Created,
-            ..Preferences::default()
-        });
+        // The fixed order is the default.
+        let mut app = App::new(Preferences::default());
         app.set_snapshot(snapshot(vec![
             timed("old", 1.0, 50.0),
             timed("new", 3.0, 10.0),
@@ -1300,7 +1301,10 @@ mod session_order_tests {
 
     #[test]
     fn toggling_resorts_immediately_and_keeps_the_selected_session() {
-        let mut app = App::new(Preferences::default());
+        let mut app = App::new(Preferences {
+            session_order: SessionOrder::Activity,
+            ..Preferences::default()
+        });
         app.set_snapshot(snapshot(vec![
             timed("old", 1.0, 50.0),
             timed("new", 3.0, 10.0),
