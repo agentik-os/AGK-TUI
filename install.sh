@@ -203,6 +203,16 @@ install -d -m 0755 "$install_root/bin" "$install_root/scripts" "$install_root/co
   "$install_root/hermes/plugins/platforms" "$install_root/hermes/dashboard-themes" \
   "$install_root/agents" "$bin_dir"
 install -m 0755 "$agk_tui_binary" "$install_root/bin/agk-tui"
+# Record what was installed, so `agk version` can report the commit.
+agk_commit=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)
+if [ -n "$agk_commit" ]; then
+  if [ -n "$(git -C "$repo_root" status --porcelain 2>/dev/null)" ]; then
+    agk_commit="$agk_commit-modified"
+  fi
+  printf '%s\n' "$agk_commit" >"$install_root/.agk-commit"
+else
+  rm -f -- "$install_root/.agk-commit"
+fi
 install -m 0755 "$repo_root/scripts/agk_control.py" "$install_root/scripts/agk_control.py"
 install -m 0755 "$repo_root/scripts/provider.sh" "$install_root/scripts/provider.sh"
 install -m 0755 "$repo_root/scripts/doctor.sh" "$install_root/scripts/doctor.sh"

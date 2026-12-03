@@ -25,8 +25,11 @@ use crate::{
 pub enum SessionPreview<'a> {
     Live(&'a PaneState),
     History(&'a [String]),
+    /// Visible screen from `rmux capture-pane` when the SDK grid cannot be read.
+    Captured(&'a [String]),
     CurrentSession,
-    Unavailable,
+    /// The pane cannot be shown. The string is the underlying error, when known.
+    Unavailable(Option<&'a str>),
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
@@ -150,24 +153,31 @@ fn draw_terminal_workspace(
         );
     }
 
-    let title = app
-        .current_session()
-        .map(|runtime| {
-            if app.preview_scroll > 0 {
-                format!(
-                    " {} · PAUSED · -{} ",
-                    runtime.display_name(),
-                    app.preview_scroll
-                )
-            } else {
-                format!(
-                    " {} · {} · LIVE ",
-                    runtime.display_name(),
-                    runtime.kind.to_ascii_uppercase()
-                )
-            }
-        })
-        .unwrap_or_else(|| " SESSION · OFFLINE ".into());
+    // A failed history capture must not keep the live screen labeled paused,
+    // or the event loop keeps asking for scrollback that will not be shown.
+    if matches!(
+        preview,
+        SessionPreview::Captured(_) | SessionPreview::Live(_)
+    ) {
+        app.preview_scroll = 0;
+        app.preview_max_scroll = 0;
+    }
+    let title = match (app.current_session(), preview) {
+        (Some(runtime), SessionPreview::Unavailable(_)) => {
+            format!(" {} · OFFLINE ", runtime.display_name())
+        }
+        (Some(runtime), SessionPreview::History(_)) if app.preview_scroll > 0 => format!(
+            " {} · PAUSED · -{} ",
+            runtime.display_name(),
+            app.preview_scroll
+        ),
+        (Some(runtime), _) => format!(
+            " {} · {} · LIVE ",
+            runtime.display_name(),
+            runtime.kind.to_ascii_uppercase()
+        ),
+        (None, _) => " SESSION · OFFLINE ".into(),
+    };
     let block = panel(&title, app.focus == Focus::Detail, colors);
     let inner = block.inner(pane_area);
     frame.render_widget(block, pane_area);
@@ -176,13 +186,24 @@ fn draw_terminal_workspace(
     app.preview_rect = Some(inner);
     match preview {
         SessionPreview::Live(pane) => frame.render_widget(PaneWidget::new(pane), inner),
-        SessionPreview::History(lines) => {
+        SessionPreview::History(lines) | SessionPreview::Captured(lines) => {
             let visible = usize::from(inner.height);
             let max_scroll = lines.len().saturating_sub(visible).min(u16::MAX as usize) as u16;
-            app.preview_max_scroll = max_scroll;
-            app.preview_scroll = app.preview_scroll.min(max_scroll);
+            if matches!(preview, SessionPreview::History(_)) {
+                app.preview_max_scroll = max_scroll;
+                app.preview_scroll = app.preview_scroll.min(max_scroll);
+            }
             let end = lines.len().saturating_sub(usize::from(app.preview_scroll));
-            let start = end.saturating_sub(visible);
+            let start = if matches!(preview, SessionPreview::Captured(_)) {
+                lines.len().saturating_sub(visible)
+            } else {
+                end.saturating_sub(visible)
+            };
+            let end = if matches!(preview, SessionPreview::Captured(_)) {
+                lines.len()
+            } else {
+                end
+            };
             frame.render_widget(
                 Paragraph::new(Text::from_iter(lines[start..end].iter().map(|line| {
                     Line::styled(line.clone(), Style::default().fg(colors.text))
@@ -196,12 +217,27 @@ fn draw_terminal_workspace(
                 .style(Style::default().fg(colors.text_muted).bg(colors.background)),
             inner,
         ),
-        SessionPreview::Unavailable => frame.render_widget(
-            Paragraph::new("Provider pane unavailable\n\nCtrl-g  Return")
+        SessionPreview::Unavailable(detail) => frame.render_widget(
+            Paragraph::new(provider_unavailable(detail))
                 .alignment(Alignment::Center)
                 .style(Style::default().fg(colors.text_muted).bg(colors.background)),
             inner,
         ),
+    }
+}
+
+fn provider_unavailable(detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("Provider pane unavailable\n{detail}\n\nCtrl-g  Return"),
+        None => "Provider pane unavailable\n\nCtrl-g  Return".into(),
+    }
+}
+
+fn offline_notice(detail: Option<&str>) -> String {
+    const INSTRUCTIONS: &str = "Enter  Open terminal\nTab  Switch panels\nv  Toggle split preview";
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("No live pane snapshot\n{detail}\n\n{INSTRUCTIONS}"),
+        None => format!("No live pane snapshot\n\n{INSTRUCTIONS}"),
     }
 }
 
@@ -544,12 +580,12 @@ fn draw_sessions(
                 app.preview_max_scroll = 0;
                 (format!(" {base_title} · AGK CONTROL "), None)
             }
-            SessionPreview::Live(_) => {
+            SessionPreview::Live(_) | SessionPreview::Captured(_) => {
                 app.preview_scroll = 0;
                 app.preview_max_scroll = 0;
                 (format!(" {base_title} · LIVE PREVIEW "), None)
             }
-            SessionPreview::Unavailable => {
+            SessionPreview::Unavailable(_) => {
                 app.preview_scroll = 0;
                 app.preview_max_scroll = 0;
                 (format!(" {base_title} · OFFLINE "), None)
@@ -563,6 +599,18 @@ fn draw_sessions(
         app.preview_rect = Some(inner);
         match preview {
             SessionPreview::Live(pane) => frame.render_widget(PaneWidget::new(pane), inner),
+            SessionPreview::Captured(lines) => {
+                let visible = usize::from(inner.height.max(1));
+                let start = lines.len().saturating_sub(visible);
+                let rows = lines[start..].iter().map(|line| {
+                    Line::styled(line.clone(), Style::default().fg(colors.text))
+                });
+                frame.render_widget(
+                    Paragraph::new(Text::from_iter(rows))
+                        .style(Style::default().fg(colors.text).bg(colors.surface)),
+                    inner,
+                );
+            }
             SessionPreview::History(_) => {
                 let rows = history_window.unwrap_or_default().iter().map(|line| {
                     Line::styled(line.clone(), Style::default().fg(colors.text))
@@ -582,16 +630,21 @@ fn draw_sessions(
                 .style(Style::default().fg(colors.text_muted).bg(colors.surface)),
                 inner,
             ),
-            SessionPreview::Unavailable if size != Density::Compact => frame.render_widget(
-                Paragraph::new(
-                    "No live pane snapshot\n\nEnter  Open terminal\nTab  Switch panels\nv  Toggle split preview",
-                )
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true })
-                .style(Style::default().fg(colors.text_muted).bg(colors.surface)),
+            SessionPreview::Unavailable(detail) if size != Density::Compact => frame.render_widget(
+                Paragraph::new(offline_notice(detail))
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true })
+                    .style(Style::default().fg(colors.text_muted).bg(colors.surface)),
                 inner,
             ),
-            SessionPreview::Unavailable => {}
+            SessionPreview::Unavailable(Some(detail)) => frame.render_widget(
+                Paragraph::new(detail.trim())
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true })
+                    .style(Style::default().fg(colors.text_muted).bg(colors.surface)),
+                inner,
+            ),
+            SessionPreview::Unavailable(None) => {}
         }
     } else {
         app.preview_width = 0;
@@ -2512,7 +2565,7 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable))
+            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable(None)))
             .unwrap();
         terminal
             .backend()
@@ -2733,7 +2786,7 @@ mod tests {
             app.focus = focus;
             terminal.clear().unwrap();
             terminal
-                .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable))
+                .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable(None)))
                 .unwrap();
             let top_menu = terminal
                 .backend()
@@ -2778,6 +2831,55 @@ mod tests {
         let output = render(app, 100, 28);
         assert!(output.contains("moon · OFFLINE"));
         assert!(!output.contains("SESSIONS · 1"));
+    }
+
+    #[test]
+    fn offline_preview_shows_the_underlying_pane_error() {
+        let mut app = test_app();
+        app.focus = Focus::Detail;
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &mut app,
+                    SessionPreview::Unavailable(Some("pane %34: session not found")),
+                )
+            })
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("moon · OFFLINE"));
+        assert!(output.contains("pane %34: session not found"));
+        assert!(output.contains("No live pane snapshot"));
+    }
+
+    #[test]
+    fn captured_fallback_renders_as_a_live_preview() {
+        let mut app = test_app();
+        app.focus = Focus::Detail;
+        let lines = ["claude is working".to_owned(), "still here".to_owned()];
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, SessionPreview::Captured(&lines)))
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("moon · LIVE PREVIEW"));
+        assert!(output.contains("claude is working"));
+        assert!(!output.contains("OFFLINE"));
     }
 
     #[test]
@@ -2840,7 +2942,7 @@ mod tests {
         let backend = TestBackend::new(60, 18);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable))
+            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable(None)))
             .unwrap();
         let active = &terminal.backend().buffer()[(1, 1)];
         assert_eq!(active.bg, Color::Reset);
@@ -2941,7 +3043,7 @@ mod tests {
             let backend = TestBackend::new(80, 20);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable))
+                .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable(None)))
                 .unwrap();
             assert_eq!(terminal.backend().buffer()[(0, 0)].bg, expected);
         }
@@ -3044,7 +3146,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = test_app();
         terminal
-            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable))
+            .draw(|frame| draw(frame, &mut app, SessionPreview::Unavailable(None)))
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 23)].symbol(), " ");

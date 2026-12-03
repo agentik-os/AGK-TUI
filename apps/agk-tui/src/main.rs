@@ -10,6 +10,7 @@ mod theme;
 mod ui;
 
 use std::{
+    cell::RefCell,
     env,
     io::{self, Write},
     os::unix::process::CommandExt,
@@ -38,7 +39,7 @@ use model::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_rmux::PaneState;
-use rmux_sdk::{Pane, PaneCursor, PaneSnapshot, Rmux};
+use rmux_sdk::{Pane, PaneCursor, PaneId, PaneSnapshot, Rmux};
 use selection::Selection;
 use system_info::SystemInfoService;
 use theme::Preferences;
@@ -53,6 +54,16 @@ const DOUBLE_TAB_TIME: Duration = Duration::from_millis(320);
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
 /// Consecutive failed refreshes before the RMUX connection is rebuilt.
 const RECONNECT_AFTER_FAILURES: u32 = 3;
+/// How often a healthy preview re-reads which pane currently owns the session.
+/// A session recreated under the same name gets a new pane id; the cached
+/// handle must not outlive that generation.
+const PANE_IDENTITY_INTERVAL: Duration = Duration::from_secs(2);
+/// Backoff between SDK pane lookups after a miss, so a detached session that
+/// does not resolve yet cannot stall the UI on the default RPC timeout.
+const RESOLVE_BACKOFF: Duration = Duration::from_millis(400);
+/// SDK misses while the CLI can see the pane before the connection is replaced.
+const PREVIEW_RECONNECT_AFTER: u32 = 3;
+const PREVIEW_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
 /// More recoveries than this inside the window mean a real fault, not a blip.
 const MAX_RECOVERIES: usize = 5;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
@@ -127,7 +138,7 @@ async fn main() -> Result<()> {
     // the user back to a bare shell: reconnect and keep the same UI state.
     let mut recoveries: Vec<Instant> = Vec::new();
     loop {
-        let error = match run(&mut terminal, &rmux, &registry, &mut app).await {
+        let error = match run(&mut terminal, &mut rmux, &registry, &mut app).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
@@ -219,7 +230,17 @@ fn install_panic_hook() {
     }));
 }
 
+thread_local! {
+    /// Tests point the log at a temporary directory so they do not append to
+    /// the operator's `~/.agentik/logs/agk-tui.log`.
+    static LOG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
 fn log_path() -> Option<PathBuf> {
+    let override_dir = LOG_DIR_OVERRIDE.with(|slot| slot.borrow().clone());
+    if let Some(dir) = override_dir {
+        return Some(dir.join("agk-tui.log"));
+    }
     env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".agentik/logs/agk-tui.log"))
@@ -287,7 +308,7 @@ fn pane_facts() -> Option<std::collections::HashMap<String, data::PaneFacts>> {
 
 async fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    rmux: &Rmux,
+    rmux: &mut Rmux,
     registry: &RegistryClient,
     app: &mut App,
 ) -> Result<()> {
@@ -423,8 +444,9 @@ async fn run(
             app.preview_height = pane.height;
         }
         // A pane snapshot is an RPC and must never sit in front of queued
-        // keyboard input. Capture only a visible preview, and never rediscover
-        // the same pane on every frame or keystroke.
+        // keyboard input. Capture only a visible preview. The pane handle is
+        // reused between frames, but its identity is re-checked so a session
+        // created or recreated after startup does not stay offline.
         let input_pending = event::poll(Duration::ZERO)?;
         let history_requested = app.preview_scroll > 0 && preview_cache.history.is_none();
         // The pane is frozen while the pointer is selecting, otherwise the
@@ -624,7 +646,10 @@ async fn run(
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
                     }
-                    send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await;
+                    if send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await {
+                        app.status =
+                            Some("Provider pane is not ready; that input was not delivered".into());
+                    }
                 }
                 if terminal_action.is_none() {
                     continue;
@@ -896,6 +921,8 @@ fn footer_directory(app: &App) -> Option<PathBuf> {
 enum PreviewState {
     Live,
     History,
+    /// Plain `capture-pane` text used when the SDK grid cannot be read.
+    Captured,
     CurrentSession,
     #[default]
     Unavailable,
@@ -908,9 +935,34 @@ struct PreviewCache {
     target: Option<String>,
     pane: Option<PaneState>,
     history: Option<Vec<String>>,
+    captured: Option<Vec<String>>,
     size: Option<(u16, u16)>,
     /// Creation time of the RMUX session the handle was resolved for.
     created: Option<f64>,
+    /// `%N` id of the pane the handle was resolved for.
+    pane_id: Option<String>,
+    /// Last time the CLI pane id was read. A recreated session changes id
+    /// without the TUI restarting, so this cannot be cached for the process
+    /// lifetime.
+    checked_at: Option<Instant>,
+    /// Last SDK resolve attempt, including a miss. Failures back off instead
+    /// of pinning the preview to offline.
+    resolve_attempted_at: Option<Instant>,
+    /// Consecutive SDK misses while the CLI has confirmed this pane is live.
+    failures: u32,
+    /// Shared across session changes: reconnecting replaces the one RMUX
+    /// client, so the cooldown must not reset when the selection changes.
+    reconnected_at: Option<Instant>,
+    /// Last targeted `list-panes` result for this pane generation.
+    /// `None` means this generation has not been checked; that is not "dead".
+    cli_live: Option<bool>,
+    resize_attempted_at: Option<Instant>,
+    /// SDK and capture failures stay separate so a repeated capture error
+    /// cannot be appended onto a message that already includes it.
+    sdk_error: Option<String>,
+    capture_error: Option<String>,
+    /// Composed notice, logged once per distinct text.
+    error: Option<String>,
     state: PreviewState,
 }
 
@@ -921,8 +973,18 @@ impl PreviewCache {
         self.target = None;
         self.pane = None;
         self.history = None;
+        self.captured = None;
         self.size = None;
         self.created = None;
+        self.pane_id = None;
+        self.checked_at = None;
+        self.resolve_attempted_at = None;
+        self.failures = 0;
+        self.cli_live = None;
+        self.resize_attempted_at = None;
+        self.sdk_error = None;
+        self.capture_error = None;
+        self.error = None;
         self.state = PreviewState::Unavailable;
     }
 
@@ -931,9 +993,73 @@ impl PreviewCache {
     fn follow_session(&mut self, created: Option<f64>) {
         if created.is_some() && self.created != created {
             if self.created.is_some() {
-                self.invalidate_handle();
+                self.invalidate_generation();
             }
             self.created = created;
+        }
+    }
+
+    /// Bind the cache to the pane id `rmux list-panes` just reported.
+    ///
+    /// The first id replaces a handle that was opened before any id was
+    /// known (the session appeared, or replaced another process, after the
+    /// TUI connected). A later id is a new process under the same name.
+    fn bind_pane_id(&mut self, pane_id: &str) {
+        let decision = bind_decision(self.pane_id.as_deref(), pane_id, self.handle.is_some());
+        self.pane_id = Some(decision.pane_id);
+        if decision.drop_handle {
+            self.invalidate_generation();
+        }
+    }
+
+    fn identity_check_due(&self, now: Instant) -> bool {
+        let interval = identity_interval(self.handle.is_some());
+        self.checked_at
+            .is_none_or(|at| now.duration_since(at) >= interval)
+    }
+
+    fn resolve_due(&self, now: Instant) -> bool {
+        self.handle.is_none()
+            && self
+                .resolve_attempted_at
+                .is_none_or(|at| now.duration_since(at) >= RESOLVE_BACKOFF)
+    }
+
+    fn should_reconnect(&self, now: Instant) -> bool {
+        self.failures >= PREVIEW_RECONNECT_AFTER
+            && self
+                .reconnected_at
+                .is_none_or(|at| now.duration_since(at) >= PREVIEW_RECONNECT_BACKOFF)
+    }
+
+    fn set_sdk_error(&mut self, session: &str, error: impl Into<String>) {
+        self.sdk_error = Some(error.into());
+        self.publish_preview_error(session);
+    }
+
+    fn set_capture_error(&mut self, session: &str, error: impl Into<String>) {
+        self.capture_error = Some(error.into());
+        self.publish_preview_error(session);
+    }
+
+    fn publish_preview_error(&mut self, session: &str) {
+        let Some(composed) =
+            compose_preview_error(self.sdk_error.as_deref(), self.capture_error.as_deref())
+        else {
+            return;
+        };
+        if self.error.as_deref() == Some(composed.as_str()) {
+            return;
+        }
+        log_event(&format!("preview {session}: {composed}"));
+        self.error = Some(composed);
+    }
+
+    /// A reconnect is only useful when the CLI has already shown the pane is
+    /// alive. A registry row with no listing must not churn the shared client.
+    fn count_confirmed_failure(&mut self) {
+        if self.cli_live == Some(true) {
+            self.failures = self.failures.saturating_add(1);
         }
     }
 
@@ -949,6 +1075,7 @@ impl PreviewCache {
         // fetched. Dropping the whole cache here produces a visible offline
         // flash every time focus or fullscreen changes.
         self.size = None;
+        self.resize_attempted_at = None;
     }
 
     fn view(&self) -> SessionPreview<'_> {
@@ -957,21 +1084,40 @@ impl PreviewCache {
                 .pane
                 .as_ref()
                 .map(SessionPreview::Live)
-                .unwrap_or(SessionPreview::Unavailable),
+                .unwrap_or(SessionPreview::Unavailable(self.error.as_deref())),
             PreviewState::History => self
                 .history
                 .as_deref()
                 .map(SessionPreview::History)
-                .unwrap_or(SessionPreview::Unavailable),
+                .unwrap_or(SessionPreview::Unavailable(self.error.as_deref())),
+            PreviewState::Captured => self
+                .captured
+                .as_deref()
+                .map(SessionPreview::Captured)
+                .unwrap_or(SessionPreview::Unavailable(self.error.as_deref())),
             PreviewState::CurrentSession => SessionPreview::CurrentSession,
-            PreviewState::Unavailable => SessionPreview::Unavailable,
+            PreviewState::Unavailable => SessionPreview::Unavailable(self.error.as_deref()),
         }
     }
 
     fn invalidate_handle(&mut self) {
         self.handle = None;
         self.target = None;
+        self.resolve_attempted_at = None;
+    }
+
+    /// Drop the handle and the remembered window size. The next pane is a
+    /// different process and still has the detached 80x24 window until AGK
+    /// resizes it.
+    fn invalidate_generation(&mut self) {
+        self.invalidate_handle();
         self.size = None;
+        self.resize_attempted_at = None;
+        // Paused scrollback and the previous capture belong to the process
+        // that just went away. The next refresh reads the replacement pane.
+        self.history = None;
+        self.captured = None;
+        self.cli_live = None;
     }
 }
 
@@ -992,62 +1138,110 @@ async fn cached_primary_pane(
     if let Some(pane) = cache.handle.clone() {
         return Some(pane);
     }
-    let pane = primary_pane(rmux, session_name).await?;
-    cache.target = Some(
-        pane.id()
-            .await
-            .ok()
-            .flatten()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| session_name.to_owned()),
-    );
-    cache.handle = Some(pane.clone());
+    // A missing pane is retried on the preview cadence. Resolving again on
+    // every keystroke would sit on the SDK timeout and freeze input.
+    if !cache.resolve_due(Instant::now()) {
+        return None;
+    }
+    cache.resolve_attempted_at = Some(Instant::now());
+    let listed = list_primary_pane(session_name).ok();
+    if let Some(listed) = listed.as_ref() {
+        cache.bind_pane_id(&listed.pane_id);
+    }
+    let pane = resolve_primary_pane(rmux, session_name, listed.as_ref())
+        .await
+        .ok()?;
+    store_resolved_pane(cache, pane.clone(), session_name, listed.as_ref()).await;
     Some(pane)
 }
 
-async fn refresh_preview(rmux: &Rmux, app: &App, cache: &mut PreviewCache) {
+async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     let Some(runtime) = app.current_session() else {
         cache.clear();
         return;
     };
-    cache.select(&runtime.rmux_session);
+    let session_name = runtime.rmux_session.clone();
+    cache.select(&session_name);
+    let facts = app.pane_facts.get(&session_name);
     cache.follow_session(
-        app.pane_facts
-            .get(&runtime.rmux_session)
-            .map(|facts| facts.created),
+        facts
+            .map(|facts| facts.created)
+            .filter(|created| *created > 0.0),
     );
     if app.selected_is_current_rmux_session() {
         cache.invalidate_handle();
         cache.pane = None;
         cache.history = None;
+        cache.captured = None;
+        cache.error = None;
         cache.state = PreviewState::CurrentSession;
         return;
     }
-    if !runtime.live {
+
+    let now = Instant::now();
+    let mut listed = None;
+    let mut list_error = None;
+    if cache.identity_check_due(now) {
+        cache.checked_at = Some(now);
+        match list_primary_pane(&session_name) {
+            Ok(pane) => {
+                cache.bind_pane_id(&pane.pane_id);
+                if let Some(created) = pane.created {
+                    cache.follow_session(Some(created));
+                }
+                // After bind/follow, which drop the previous generation.
+                cache.cli_live = Some(!pane.dead);
+                listed = Some(pane);
+            }
+            Err(error) => list_error = Some(error),
+        }
+    }
+
+    let facts_alive = facts.is_some_and(|facts| !facts.dead);
+    // A skipped check is not a dead pane. Keep the last confirmation for this
+    // generation until the next listing, or until the selection changes.
+    let cli_alive = cache.cli_live == Some(true);
+    // The registry's live bit comes from the SDK session list and can lag a
+    // session created after this process connected. The CLI listing is the
+    // same source `rmux list-panes` shows, so a live pane there is previewable
+    // even when the cached registry row still says offline.
+    if preview_blocked(runtime.live, cli_alive, facts_alive) {
         cache.invalidate_handle();
         cache.pane = None;
         cache.history = None;
+        cache.captured = None;
+        let detail =
+            list_error.unwrap_or_else(|| "session is not in the live RMUX list".to_owned());
+        cache.capture_error = None;
+        cache.set_sdk_error(&session_name, detail);
         cache.state = PreviewState::Unavailable;
         return;
     }
-    let session_name = runtime.rmux_session.clone();
-    let Some(pane) = cached_primary_pane(rmux, &session_name, cache).await else {
-        cache.state = PreviewState::Unavailable;
-        return;
-    };
+
     let width = app.preview_width;
     let height = app.preview_height;
-    let target = cache.target.clone().unwrap_or_else(|| session_name.clone());
     if width > 1 && height > 1 && cache.size != Some((width, height)) {
         // A pane cannot grow beyond its window. The SDK's pane.resize() is
         // therefore a no-op for the usual one-pane AGK sessions; resize the
-        // owning rmux window so the agent receives SIGWINCH.
-        let _ = resize_window(&target, width, height);
-        cache.size = Some((width, height));
+        // owning rmux window so the agent receives SIGWINCH. Target the
+        // session name: a cached pane id belongs to the previous process
+        // after a same-name recreate, and a never-attached window is 80x24
+        // until this runs. Remember the size only after the resize lands, and
+        // wait out a failed attempt so the event loop does not retry it on
+        // every frame.
+        let retry_due = cache
+            .resize_attempted_at
+            .is_none_or(|at| now.duration_since(at) >= RESOLVE_BACKOFF);
+        if retry_due {
+            cache.resize_attempted_at = Some(now);
+            if resize_window(&session_name, width, height) {
+                cache.size = Some((width, height));
+            }
+        }
     }
     if app.preview_scroll > 0 {
         if cache.history.is_none() {
-            cache.history = capture_history(&target);
+            cache.history = capture_history(&session_name);
         }
         if cache.history.is_some() {
             cache.pane = None;
@@ -1056,18 +1250,184 @@ async fn refresh_preview(rmux: &Rmux, app: &App, cache: &mut PreviewCache) {
         }
     }
     cache.history = None;
-    let snapshot = pane.snapshot().await.ok();
-    if snapshot.is_none() {
-        cache.invalidate_handle();
+
+    if cache.resolve_due(now) {
+        cache.resolve_attempted_at = Some(now);
+        if listed.is_none() && list_error.is_none() {
+            match list_primary_pane(&session_name) {
+                Ok(pane) => {
+                    cache.bind_pane_id(&pane.pane_id);
+                    cache.cli_live = Some(!pane.dead);
+                    listed = Some(pane);
+                }
+                Err(error) => list_error = Some(error),
+            }
+        }
+        // A CLI miss still tries the SDK inventory. The id path is preferred
+        // when list-panes succeeded, because find_panes drops panes whose
+        // info snapshot does not include them.
+        match resolve_primary_pane(rmux, &session_name, listed.as_ref()).await {
+            Ok(pane) => {
+                store_resolved_pane(cache, pane, &session_name, listed.as_ref()).await;
+            }
+            Err(error) => {
+                let detail = match list_error {
+                    Some(list_error) if !list_error.is_empty() => {
+                        format!("{list_error}; {error}")
+                    }
+                    _ => error,
+                };
+                cache.set_sdk_error(&session_name, detail);
+                cache.count_confirmed_failure();
+            }
+        }
     }
-    cache.pane = snapshot
-        .map(|snapshot| crop_snapshot_to_height(snapshot, height))
-        .map(PaneState::from_snapshot);
-    cache.state = if cache.pane.is_some() {
-        PreviewState::Live
+
+    if let Some(pane) = cache.handle.clone() {
+        match pane.snapshot().await {
+            Ok(snapshot) if snapshot_is_live(&snapshot) => {
+                cache.pane = Some(PaneState::from_snapshot(crop_snapshot_to_height(
+                    snapshot, height,
+                )));
+                cache.captured = None;
+                cache.sdk_error = None;
+                cache.capture_error = None;
+                cache.error = None;
+                cache.failures = 0;
+                cache.state = PreviewState::Live;
+                return;
+            }
+            Ok(snapshot) => {
+                // The connection can see the pane. A revision-0 grid is a stale
+                // slot, not a dead daemon, so drop the handle and try again
+                // after the backoff instead of reconnecting.
+                cache.invalidate_handle();
+                cache.resolve_attempted_at = Some(now);
+                cache.set_sdk_error(
+                    &session_name,
+                    format!(
+                        "pane snapshot was unresolved (revision {})",
+                        snapshot.revision
+                    ),
+                );
+            }
+            Err(error) => {
+                cache.invalidate_handle();
+                cache.resolve_attempted_at = Some(now);
+                cache.set_sdk_error(&session_name, format!("pane snapshot failed: {error}"));
+                cache.count_confirmed_failure();
+            }
+        }
+    }
+
+    match capture_visible(&session_name) {
+        Ok(lines) => {
+            cache.captured = Some(lines);
+            cache.capture_error = None;
+            cache.pane = None;
+            cache.state = PreviewState::Captured;
+        }
+        Err(error) => {
+            cache.set_capture_error(&session_name, error);
+            cache.captured = None;
+            cache.pane = None;
+            cache.state = PreviewState::Unavailable;
+        }
+    }
+
+    if cache.should_reconnect(now) {
+        cache.failures = 0;
+        cache.reconnected_at = Some(now);
+        match connect_rmux().await {
+            Ok(fresh) => {
+                *rmux = fresh;
+                cache.invalidate_handle();
+                log_event(&format!(
+                    "preview {session_name}: reconnected to RMUX to see sessions created after startup"
+                ));
+            }
+            Err(error) => {
+                log_event(&format!(
+                    "preview {session_name}: reconnect failed: {error:#}"
+                ));
+            }
+        }
+    }
+}
+
+/// True when neither the registry nor a fresh pane listing can see the session.
+async fn store_resolved_pane(
+    cache: &mut PreviewCache,
+    pane: Pane,
+    session_name: &str,
+    listed: Option<&PrimaryPane>,
+) {
+    // The id on the handle we just opened, not the id cached for the previous
+    // generation. A failed listing must not leave wheel and paste input aimed
+    // at a pane that no longer exists.
+    let resolved_id = pane.id().await.ok().flatten().map(|id| id.to_string());
+    if listed.is_none()
+        && let Some(id) = resolved_id.clone()
+    {
+        cache.pane_id = Some(id);
+    }
+    cache.target = listed
+        .map(|pane| pane.pane_id.clone())
+        .or(resolved_id)
+        .or_else(|| Some(session_name.to_owned()));
+    cache.handle = Some(pane);
+}
+
+fn preview_blocked(runtime_live: bool, cli_alive: bool, facts_alive: bool) -> bool {
+    !runtime_live && !cli_alive && !facts_alive
+}
+
+struct PaneBind {
+    pane_id: String,
+    drop_handle: bool,
+}
+
+/// A new pane id means the named session is a different process. A handle
+/// opened before any id was known is dropped on the first id too, so a
+/// session created after the TUI connected is not stuck on a stale slot.
+fn bind_decision(previous: Option<&str>, next: &str, holding: bool) -> PaneBind {
+    if previous == Some(next) {
+        PaneBind {
+            pane_id: next.to_owned(),
+            drop_handle: false,
+        }
     } else {
-        PreviewState::Unavailable
-    };
+        PaneBind {
+            pane_id: next.to_owned(),
+            drop_handle: holding,
+        }
+    }
+}
+
+fn compose_preview_error(sdk: Option<&str>, capture: Option<&str>) -> Option<String> {
+    let sdk = sdk.filter(|error| !error.is_empty());
+    let capture = capture.filter(|error| !error.is_empty());
+    match (sdk, capture) {
+        (Some(sdk), Some(capture)) if sdk != capture => Some(format!("{sdk}; {capture}")),
+        (Some(sdk), _) => Some(sdk.to_owned()),
+        (_, Some(capture)) => Some(capture.to_owned()),
+        _ => None,
+    }
+}
+
+fn identity_interval(holding_pane: bool) -> Duration {
+    if holding_pane {
+        PANE_IDENTITY_INTERVAL
+    } else {
+        RESOLVE_BACKOFF
+    }
+}
+
+/// A revision of 0 is the SDK's stale-slot snapshot, not a live pane. Detached
+/// sessions that the client resolved by window index used to render that empty
+/// grid as if it were the provider.
+fn snapshot_is_live(snapshot: &PaneSnapshot) -> bool {
+    snapshot.revision != 0
 }
 
 fn resize_window(target: &str, width: u16, height: u16) -> bool {
@@ -1114,19 +1474,115 @@ fn crop_snapshot_to_height(snapshot: PaneSnapshot, height: u16) -> PaneSnapshot 
 }
 
 fn capture_history(target: &str) -> Option<Vec<String>> {
+    capture_pane(target, &["-S", "-500000"]).ok()
+}
+
+fn capture_visible(target: &str) -> Result<Vec<String>, String> {
+    capture_pane(target, &[])
+}
+
+fn capture_pane(target: &str, extra: &[&str]) -> Result<Vec<String>, String> {
+    let mut args = vec!["capture-pane", "-p", "-t", target];
+    args.extend(extra);
     let output = Command::new("rmux")
-        .args(["capture-pane", "-p", "-t", target, "-S", "-500000"])
+        .args(args)
         .output()
-        .ok()?;
+        .map_err(|error| format!("rmux capture-pane: {error}"))?;
     if !output.status.success() {
+        return Err(command_error(&output));
+    }
+    let mut lines = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    Ok(lines)
+}
+
+/// One primary pane as reported by `rmux list-panes -F`.
+struct PrimaryPane {
+    pane_id: String,
+    raw_id: u32,
+    created: Option<f64>,
+    window_index: u32,
+    pane_index: u32,
+    dead: bool,
+}
+
+const PRIMARY_PANE_FORMAT: &str =
+    "#{pane_id}\t#{session_created}\t#{window_index}\t#{pane_index}\t#{pane_dead}";
+
+fn list_primary_pane(session: &str) -> Result<PrimaryPane, String> {
+    let output = Command::new("rmux")
+        .args(["list-panes", "-t", session, "-F", PRIMARY_PANE_FORMAT])
+        .output()
+        .map_err(|error| format!("rmux list-panes: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(&output));
+    }
+    parse_primary_pane(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| format!("rmux list-panes returned no pane for {session}"))
+}
+
+fn parse_primary_pane(listing: &str) -> Option<PrimaryPane> {
+    let line = listing.lines().find(|line| !line.trim().is_empty())?;
+    let fields = line.split('\t').collect::<Vec<_>>();
+    if fields.len() < 5 {
         return None;
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-    )
+    let raw_id = fields
+        .first()?
+        .trim()
+        .strip_prefix('%')?
+        .parse::<u32>()
+        .ok()?;
+    let created = fields
+        .get(1)?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| *value > 0.0);
+    let window_index = fields.get(2)?.parse().ok()?;
+    let pane_index = fields.get(3)?.parse().ok()?;
+    let dead = fields.get(4)?.trim() == "1";
+    Some(PrimaryPane {
+        pane_id: format!("%{raw_id}"),
+        raw_id,
+        created,
+        window_index,
+        pane_index,
+        dead,
+    })
+}
+
+/// Resolve the pane the CLI just named.
+///
+/// `find_panes` also loads pane info and titles, then drops any pane whose
+/// info snapshot does not include it. Detached sessions that have never been
+/// attached — and sessions created after the SDK client connected — fall
+/// through that path and the preview stays offline even though
+/// `rmux list-panes` and `capture-pane` succeed. Addressing the id directly
+/// skips that enrichment.
+async fn resolve_primary_pane(
+    rmux: &Rmux,
+    session_name: &str,
+    listed: Option<&PrimaryPane>,
+) -> Result<Pane, String> {
+    if let Some(listed) = listed {
+        return rmux
+            .get_pane_by_id(session_name, PaneId::new(listed.raw_id))
+            .await
+            .map_err(|error| {
+                format!(
+                    "pane {} (window {} pane {}): {error}",
+                    listed.pane_id, listed.window_index, listed.pane_index
+                )
+            });
+    }
+    primary_pane(rmux, session_name)
+        .await
+        .ok_or_else(|| "RMUX SDK did not return a pane".to_owned())
 }
 
 fn create_session(kind: SessionKind, name: &str, origin: Option<&SessionOrigin>) -> Result<String> {
@@ -1349,12 +1805,22 @@ fn command_error(output: &std::process::Output) -> String {
     }
 }
 
-async fn send_terminal_event(rmux: &Rmux, app: &App, cache: &mut PreviewCache, event: Event) {
+/// Returns true when a key or paste was dropped because the pane handle is
+/// still inside the preview lookup backoff. The preview itself keeps backing
+/// off; the caller tells the user the event was not delivered.
+async fn send_terminal_event(
+    rmux: &Rmux,
+    app: &App,
+    cache: &mut PreviewCache,
+    event: Event,
+) -> bool {
     let Some(runtime) = app.current_session() else {
-        return;
+        return false;
     };
+    let deliverable =
+        matches!(event, Event::Paste(_)) || matches!(event, Event::Key(key) if accepts_key(&key));
     let Some(pane) = cached_primary_pane(rmux, &runtime.rmux_session, cache).await else {
-        return;
+        return deliverable;
     };
     let result = match event {
         Event::Paste(text) => {
@@ -1397,15 +1863,16 @@ async fn send_terminal_event(rmux: &Rmux, app: &App, cache: &mut PreviewCache, e
             } else if let Some(token) = rmux_key_token(key) {
                 pane.send_key(token).await.map(|_| ())
             } else {
-                return;
+                return false;
             }
         }
-        Event::Mouse(_) => return,
-        _ => return,
+        Event::Mouse(_) => return false,
+        _ => return false,
     };
     if result.is_err() {
         cache.invalidate_handle();
     }
+    false
 }
 
 async fn primary_pane(rmux: &Rmux, session_name: &str) -> Option<Pane> {
@@ -2326,6 +2793,159 @@ mod tests {
         cache.follow_session(Some(250.0));
         assert_eq!(cache.target, None);
         assert_eq!(cache.created, Some(250.0));
+    }
+
+    #[test]
+    fn a_pane_id_change_replaces_a_handle_cached_before_any_id_was_known() {
+        let first = bind_decision(None, "%34", true);
+        assert_eq!(first.pane_id, "%34");
+        assert!(first.drop_handle);
+
+        let same = bind_decision(Some("%34"), "%34", true);
+        assert!(!same.drop_handle);
+
+        // Recreating the session under the same name issues a new pane id.
+        let recreated = bind_decision(Some("%34"), "%35", true);
+        assert_eq!(recreated.pane_id, "%35");
+        assert!(recreated.drop_handle);
+
+        let mut cache = PreviewCache::default();
+        cache.select("ai-digger");
+        cache.bind_pane_id("%34");
+        assert_eq!(cache.pane_id.as_deref(), Some("%34"));
+        assert!(cache.resolve_due(Instant::now()));
+        cache.bind_pane_id("%35");
+        assert_eq!(cache.pane_id.as_deref(), Some("%35"));
+        assert!(cache.size.is_none());
+    }
+
+    #[test]
+    fn offline_is_not_sticky_when_the_cli_or_registry_can_see_the_pane() {
+        assert!(preview_blocked(false, false, false));
+        assert!(!preview_blocked(true, false, false));
+        assert!(!preview_blocked(false, true, false));
+        assert!(!preview_blocked(false, false, true));
+    }
+
+    #[test]
+    fn pane_identity_is_rechecked_and_failures_back_off_then_reconnect() {
+        assert_eq!(identity_interval(true), PANE_IDENTITY_INTERVAL);
+        assert_eq!(identity_interval(false), RESOLVE_BACKOFF);
+
+        let mut cache = PreviewCache::default();
+        let now = Instant::now();
+        assert!(cache.identity_check_due(now));
+        assert!(cache.resolve_due(now));
+        assert!(!cache.should_reconnect(now));
+
+        cache.checked_at = Some(now);
+        cache.resolve_attempted_at = Some(now);
+        assert!(!cache.identity_check_due(now));
+        assert!(
+            cache.identity_check_due(now + RESOLVE_BACKOFF),
+            "a miss is retried after the backoff instead of staying offline"
+        );
+        assert!(!cache.resolve_due(now));
+        assert!(cache.resolve_due(now + RESOLVE_BACKOFF));
+
+        cache.failures = PREVIEW_RECONNECT_AFTER;
+        assert!(cache.should_reconnect(now));
+        cache.reconnected_at = Some(now);
+        cache.failures = PREVIEW_RECONNECT_AFTER;
+        assert!(!cache.should_reconnect(now));
+        assert!(cache.should_reconnect(now + PREVIEW_RECONNECT_BACKOFF));
+    }
+
+    #[test]
+    fn unresolved_snapshots_are_not_treated_as_a_live_preview() {
+        let stale = PaneSnapshot::new(
+            1,
+            1,
+            vec![PaneCell::blank()],
+            PaneCursor::new(0, 0, true, 0),
+        )
+        .unwrap();
+        assert!(!snapshot_is_live(&stale));
+        assert!(snapshot_is_live(&stale.with_revision(1)));
+    }
+
+    #[test]
+    fn primary_pane_listing_parses_a_detached_never_attached_pane() {
+        let pane = parse_primary_pane("%34\t1733256241\t1\t1\t0\n").unwrap();
+        assert_eq!(pane.pane_id, "%34");
+        assert_eq!(pane.raw_id, 34);
+        assert_eq!(pane.created, Some(1_733_256_241.0));
+        assert_eq!((pane.window_index, pane.pane_index), (1, 1));
+        assert!(!pane.dead);
+
+        let unparsed = parse_primary_pane("%34\tThu Dec 3\t1\t1\t0\n").unwrap();
+        assert_eq!(unparsed.created, None);
+        assert!(parse_primary_pane("").is_none());
+        assert!(parse_primary_pane("1: [80x24] %34 (active)\n").is_none());
+    }
+
+    #[test]
+    fn preview_errors_are_remembered_once_until_the_message_changes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = LogDirGuard::set(temp.path());
+        let mut cache = PreviewCache::default();
+        cache.set_sdk_error("ai-digger", "pane %34: session not found");
+        assert_eq!(cache.error.as_deref(), Some("pane %34: session not found"));
+        cache.set_sdk_error("ai-digger", "pane %34: session not found");
+        cache.set_capture_error("ai-digger", "rmux capture-pane: no server running");
+        assert_eq!(
+            cache.error.as_deref(),
+            Some("pane %34: session not found; rmux capture-pane: no server running")
+        );
+        // The same capture error must not be appended onto the composed text.
+        cache.set_capture_error("ai-digger", "rmux capture-pane: no server running");
+        assert_eq!(
+            cache.error.as_deref(),
+            Some("pane %34: session not found; rmux capture-pane: no server running")
+        );
+        let log = std::fs::read_to_string(temp.path().join("agk-tui.log")).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            2,
+            "a duplicate error must not append another log line: {log}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_pane_stays_previewable_until_the_next_listing() {
+        let mut cache = PreviewCache {
+            cli_live: Some(true),
+            history: Some(vec!["old process".into()]),
+            reconnected_at: Some(Instant::now()),
+            ..PreviewCache::default()
+        };
+        assert!(!preview_blocked(false, cache.cli_live == Some(true), false));
+        let cooldown = cache.reconnected_at;
+        cache.invalidate_generation();
+        assert_eq!(cache.cli_live, None);
+        assert!(cache.history.is_none());
+        assert_eq!(cache.reconnected_at, cooldown);
+        cache.reconnected_at = cooldown;
+        cache.clear();
+        assert_eq!(
+            cache.reconnected_at, cooldown,
+            "changing sessions must not reset the shared reconnect cooldown"
+        );
+    }
+
+    struct LogDirGuard;
+
+    impl LogDirGuard {
+        fn set(path: &std::path::Path) -> Self {
+            LOG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(path.to_owned()));
+            Self
+        }
+    }
+
+    impl Drop for LogDirGuard {
+        fn drop(&mut self) {
+            LOG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 
     #[test]

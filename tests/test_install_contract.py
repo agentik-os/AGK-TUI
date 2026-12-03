@@ -66,6 +66,16 @@ def test_install_enables_quiet_gateway_health_monitoring_for_every_profile():
     assert "OnUnitActiveSec=60s" in timer
 
 
+def test_install_records_the_commit_agk_version_reads():
+    source = (ROOT / "install.sh").read_text(encoding="utf-8")
+    launcher = (ROOT / "bin" / "agk").read_text(encoding="utf-8")
+
+    assert '>"$install_root/.agk-commit"' in source
+    assert 'rm -f -- "$install_root/.agk-commit"' in source
+    assert 'cat "$install_root/.agk-commit"' in launcher
+    assert "AGK-TUI" in launcher
+
+
 def test_install_includes_the_transactional_client_control_plane():
     source = (ROOT / "install.sh").read_text(encoding="utf-8")
     launcher = (ROOT / "bin" / "agk").read_text(encoding="utf-8")
