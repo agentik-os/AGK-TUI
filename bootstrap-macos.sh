@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 dry_run=false
+autotitle=true
 skip_packages=false
 core_only=false
 prefix=${AGK_TUI_PREFIX:-$HOME/.local}
@@ -13,11 +14,12 @@ usage() {
 AGK-TUI macOS bootstrap
 
 Usage:
-  ./bootstrap-macos.sh [--dry-run] [--skip-packages] [--core-only]
+  ./bootstrap-macos.sh [--dry-run] [--skip-packages] [--core-only] [--no-autotitle]
 
 Options:
   --core-only      Skip optional Claude Code, Codex and OpenCode installation
   --skip-packages  Require preinstalled Rust and uv instead of installing them
+  --no-autotitle   Do not install the LaunchAgent that keeps session titles current
   --dry-run        Print the installation plan without changing the Mac
   -h, --help       Show this help
 EOF
@@ -28,6 +30,7 @@ while [ "$#" -gt 0 ]; do
     --dry-run) dry_run=true; shift ;;
     --skip-packages) skip_packages=true; shift ;;
     --core-only) core_only=true; shift ;;
+    --no-autotitle) autotitle=false; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -287,6 +290,13 @@ if [ "$prefix" = "$HOME/.local" ]; then
     mkdir -p "$(dirname "$zprofile")"
     printf '\n# AGK-TUI\n%s\n' "$path_line" >>"$zprofile"
   fi
+fi
+
+if [ "$autotitle" = true ]; then
+  phase "Keep session titles current"
+  run install -m 0755 "$repo_root/scripts/install-autotitle-agent.sh" \
+    "$install_root/scripts/install-autotitle-agent.sh"
+  run "$install_root/scripts/install-autotitle-agent.sh" --bin-dir "$bin_dir"
 fi
 
 phase "Verify the native installation"

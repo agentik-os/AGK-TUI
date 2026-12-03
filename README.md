@@ -182,8 +182,42 @@ reserved exclusively for the main menu.
 other key keeps it running. Closing stops its RMUX process and archives the
 AGK record so history remains recoverable. Live RMUX sessions started outside
 AGK can be closed the same way; AGK refuses only the unsafe case where the
-selected RMUX session is the one currently hosting AGK itself. `r` opens the
-rename field.
+selected RMUX session is the one currently hosting AGK itself.
+
+### Session titles
+
+A session's RMUX name (`claude-x-152603`) is the address scripts, nudges and
+`agk open` use, so it rarely says what the session is for. A **title** says
+that instead ("Rename AGK-TUI Sessions") and is what the list and the preview
+header show, with the RMUX name kept underneath. Titles live in
+`~/.agentik/runtime.db`, so they survive restarts, renames and reboots.
+
+- `r` sets a free-text title (spaces and capitals allowed, 60 characters);
+  an empty title clears it. `agk title SESSION "Ship the release"` does the
+  same from a shell.
+- `a` asks for an automatic title from what the session is doing. It runs
+  `agk autotitle --force SESSION`, so it replaces a title you set by hand
+  too: pressing it is an explicit request. `agk autotitle` titles every
+  active session; name sessions to refresh only those.
+- `R` still renames the RMUX id itself, for when the address must change.
+
+Auto titles read the session's own record: for Claude Code its transcript
+(a title set with `/rename` is used as is; otherwise the latest requests,
+with Claude's starting title as background), for every other provider the
+last lines of its terminal. A **local Ollama model** writes the title
+(`AGK_TITLE_MODEL`, else the smallest installed chat model), so no session
+content leaves the machine, unless `OLLAMA_HOST` points at a remote server:
+title requests then send that session context to it. Without Ollama, the
+Claude title or latest request is used. A title you set by hand is never
+replaced by the scheduled or plain `agk autotitle` runs (only `--force`,
+which `a` uses, does). An auto title is recomputed at most every 15 minutes,
+and only when the work moved on: for Claude Code when its transcript changed,
+for other sessions when the text of their terminal changed (an idle terminal
+is not sent to the model again). Naming sessions (`agk autotitle SESSION`,
+or `a`) skips both checks and titles them now. On macOS the bootstrap installs a
+LaunchAgent (`com.agentik.agk-autotitle`, every 10 minutes, log
+`~/Library/Logs/agk-autotitle.log`); skip it with `--no-autotitle`, or manage
+it with `scripts/install-autotitle-agent.sh [--interval S] [--uninstall]`.
 
 Every row shows what RMUX reports right now: the provider that is really
 running (also for sessions started with plain `rmux`), its working directory,
@@ -347,7 +381,9 @@ The navigation has no intermediate menu mode:
 | `Ctrl-g` | Return from provider input to the Sessions list |
 | `n` | New session picker |
 | `x` | Close selected session (asks first) |
-| `r` | Rename selected session; refresh elsewhere |
+| `r` | Title selected session; refresh elsewhere |
+| `a` | Auto-title selected session from its work |
+| `R` | Rename the selected session's RMUX id |
 | `/` | Search the current registry |
 | `Ctrl-p` | Command palette |
 | `Ctrl-r` | Reload AGK from Control mode |
@@ -630,7 +666,11 @@ commands, policies and recovery behavior are documented in
 agk                              # open the native TUI
 agk status                       # concise runtime status
 agk doctor                       # local readiness report
-agk sessions                     # durable session registry
+agk sessions                     # durable session registry, with titles
+agk title SESSION "Ship it"      # set a display title (RMUX name unchanged)
+agk title SESSION --clear        # remove it (as does: agk title SESSION "")
+agk autotitle [SESSION...]       # title sessions from their work (local Ollama)
+agk autotitle --dry-run          # preview titles without saving
 agk new hermes research-chat     # create a named provider session
 agk new claude fix-login --cwd ~/projects/app --project app
 agk new hermes local --model local-gpt   # model id or alias for that provider

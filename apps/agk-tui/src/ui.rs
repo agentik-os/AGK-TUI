@@ -154,11 +154,15 @@ fn draw_terminal_workspace(
         .current_session()
         .map(|runtime| {
             if app.preview_scroll > 0 {
-                format!(" {} · PAUSED · -{} ", runtime.name, app.preview_scroll)
+                format!(
+                    " {} · PAUSED · -{} ",
+                    runtime.display_name(),
+                    app.preview_scroll
+                )
             } else {
                 format!(
                     " {} · {} · LIVE ",
-                    runtime.name,
+                    runtime.display_name(),
                     runtime.kind.to_ascii_uppercase()
                 )
             }
@@ -628,14 +632,19 @@ fn session_list_item(runtime: &RuntimeRecord, colors: Palette) -> ListItem<'stat
                 }),
             ),
             Span::styled(
-                runtime.name.clone(),
+                runtime.display_name().to_owned(),
                 Style::default()
                     .fg(colors.text)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::styled(
-            format!("  {} · {}", runtime.kind, runtime.status),
+            // A titled session keeps its RMUX name visible: scripts use it.
+            if runtime.title.is_some() {
+                format!("  {} · {} · {}", runtime.kind, runtime.status, runtime.name)
+            } else {
+                format!("  {} · {}", runtime.kind, runtime.status)
+            },
             Style::default().fg(colors.text_muted),
         ),
         Line::styled(
@@ -1859,7 +1868,8 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pa
         ));
     }
     lines.extend([
-        help_key("x / r", "Close (asks first) / rename session", colors),
+        help_key("x / r", "Close (asks first) / title session", colors),
+        help_key("a / R", "Auto-title from its work / rename RMUX id", colors),
         Line::raw(""),
         heading("COMMANDS", colors),
         help_key("/", "Search; Enter accepts, Esc restores", colors),
@@ -2108,14 +2118,32 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
             ],
         ),
         Overlay::RenameSession { target, value } => (
-            centered(area, 58, 7),
-            " RENAME SESSION ",
+            centered(area, 64, 8),
+            " RENAME RMUX ID ",
             vec![
                 field("Current", &target.name, colors),
+                Line::styled(
+                    "Scripts address the session by this id; r sets a title instead",
+                    Style::default().fg(colors.text_muted),
+                ),
                 Line::raw(""),
                 Line::styled(format!("> {value}▌"), Style::default().fg(colors.text)),
                 Line::styled(
                     "3–80 lowercase letters, numbers or - · Enter rename · Esc cancel",
+                    Style::default().fg(colors.text_muted),
+                ),
+            ],
+        ),
+        Overlay::TitleSession { target, value } => (
+            centered(area, 76, 8),
+            " SESSION TITLE ",
+            vec![
+                field("Session", &target.name, colors),
+                field("Current", target.title.as_deref().unwrap_or("—"), colors),
+                Line::raw(""),
+                Line::styled(format!("> {value}▌"), Style::default().fg(colors.text)),
+                Line::styled(
+                    "Enter save (kept, never auto-replaced) · empty Enter clears · Esc cancel",
                     Style::default().fg(colors.text_muted),
                 ),
             ],
@@ -2414,6 +2442,7 @@ mod tests {
             runtimes: vec![RuntimeRecord {
                 id: "runtime-moon".into(),
                 name: "moon".into(),
+                title: None,
                 kind: "hermes".into(),
                 environment: "mission".into(),
                 client: Some("acme".into()),

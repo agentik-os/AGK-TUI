@@ -75,6 +75,10 @@ const MAX_SKILLS_PER_SOURCE: usize = 500;
 pub struct RuntimeRecord {
     pub id: String,
     pub name: String,
+    /// Human display title set with `agk title` or `agk autotitle`. The RMUX
+    /// name stays the address; the title only changes what people read.
+    #[serde(default)]
+    pub title: Option<String>,
     pub kind: String,
     pub environment: String,
     pub client: Option<String>,
@@ -99,6 +103,13 @@ pub struct RuntimeRecord {
     pub managed: bool,
     /// Current process truth supplied by RMUX, independent of stored status.
     pub live: bool,
+}
+
+impl RuntimeRecord {
+    /// What people read for this session: its title, else its RMUX name.
+    pub fn display_name(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Token accounting for one model/provider pair. Cache and reasoning tokens
@@ -597,6 +608,11 @@ impl RegistryClient {
         } else {
             "NULL AS hermes_profile"
         };
+        let title_column = if columns.contains("title") {
+            "title"
+        } else {
+            "NULL AS title"
+        };
         let archive_clause = if columns.contains("archived_at") {
             " AND archived_at IS NULL"
         } else {
@@ -604,7 +620,7 @@ impl RegistryClient {
         };
         let sql = format!(
             "SELECT id,name,type,environment,client,project,mission,{native_column},\
-             {profile_column},rmux_session,cwd,status,created_at,last_activity \
+             {profile_column},rmux_session,cwd,status,created_at,last_activity,{title_column} \
              FROM runtime_sessions WHERE environment=?1{archive_clause} \
              ORDER BY last_activity DESC,name"
         );
@@ -625,6 +641,7 @@ impl RegistryClient {
                 status: row.get(11)?,
                 created_at: row.get(12)?,
                 last_activity: row.get(13)?,
+                title: row.get(14)?,
             })
         })?;
 
@@ -641,6 +658,7 @@ impl RegistryClient {
             records.push(RuntimeRecord {
                 id: row.id,
                 name: row.name,
+                title: row.title.filter(|title| !title.trim().is_empty()),
                 kind: row.kind,
                 environment: row.environment,
                 client: row.client,
@@ -817,6 +835,7 @@ impl RegistryClient {
                         profile.as_deref().unwrap_or("main")
                     ),
                     name: name.clone(),
+                    title: None,
                     kind: "hermes".into(),
                     environment: self.environment.clone(),
                     client: None,
@@ -1497,6 +1516,7 @@ fn configured_json_path(path: &Path, keys: &[&str]) -> bool {
 struct RawRuntime {
     id: String,
     name: String,
+    title: Option<String>,
     kind: String,
     environment: String,
     client: Option<String>,
@@ -1828,6 +1848,7 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
     RuntimeRecord {
         id: format!("rmux:{name}"),
         name: name.clone(),
+        title: None,
         kind: "unmanaged".into(),
         environment: environment.into(),
         client: None,
