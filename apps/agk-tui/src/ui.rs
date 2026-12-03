@@ -153,11 +153,20 @@ fn draw_terminal_workspace(
         );
     }
 
+    // A failed history capture must not keep the live screen labeled paused,
+    // or the event loop keeps asking for scrollback that will not be shown.
+    if matches!(
+        preview,
+        SessionPreview::Captured(_) | SessionPreview::Live(_)
+    ) {
+        app.preview_scroll = 0;
+        app.preview_max_scroll = 0;
+    }
     let title = match (app.current_session(), preview) {
         (Some(runtime), SessionPreview::Unavailable(_)) => {
             format!(" {} · OFFLINE ", runtime.display_name())
         }
-        (Some(runtime), _) if app.preview_scroll > 0 => format!(
+        (Some(runtime), SessionPreview::History(_)) if app.preview_scroll > 0 => format!(
             " {} · PAUSED · -{} ",
             runtime.display_name(),
             app.preview_scroll

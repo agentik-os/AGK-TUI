@@ -10,6 +10,7 @@ mod theme;
 mod ui;
 
 use std::{
+    cell::RefCell,
     env,
     io::{self, Write},
     os::unix::process::CommandExt,
@@ -229,7 +230,17 @@ fn install_panic_hook() {
     }));
 }
 
+thread_local! {
+    /// Tests point the log at a temporary directory so they do not append to
+    /// the operator's `~/.agentik/logs/agk-tui.log`.
+    static LOG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
 fn log_path() -> Option<PathBuf> {
+    let override_dir = LOG_DIR_OVERRIDE.with(|slot| slot.borrow().clone());
+    if let Some(dir) = override_dir {
+        return Some(dir.join("agk-tui.log"));
+    }
     env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".agentik/logs/agk-tui.log"))
@@ -635,7 +646,10 @@ async fn run(
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
                     }
-                    send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await;
+                    if send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await {
+                        app.status =
+                            Some("Provider pane is not ready; that input was not delivered".into());
+                    }
                 }
                 if terminal_action.is_none() {
                     continue;
@@ -934,11 +948,20 @@ struct PreviewCache {
     /// Last SDK resolve attempt, including a miss. Failures back off instead
     /// of pinning the preview to offline.
     resolve_attempted_at: Option<Instant>,
-    /// Consecutive SDK misses while the CLI still sees a pane.
+    /// Consecutive SDK misses while the CLI has confirmed this pane is live.
     failures: u32,
+    /// Shared across session changes: reconnecting replaces the one RMUX
+    /// client, so the cooldown must not reset when the selection changes.
     reconnected_at: Option<Instant>,
-    /// Latest reason the SDK preview could not be read. Logged once per
-    /// distinct message and shown when no fallback capture is available.
+    /// Last targeted `list-panes` result for this pane generation.
+    /// `None` means this generation has not been checked; that is not "dead".
+    cli_live: Option<bool>,
+    resize_attempted_at: Option<Instant>,
+    /// SDK and capture failures stay separate so a repeated capture error
+    /// cannot be appended onto a message that already includes it.
+    sdk_error: Option<String>,
+    capture_error: Option<String>,
+    /// Composed notice, logged once per distinct text.
     error: Option<String>,
     state: PreviewState,
 }
@@ -957,7 +980,10 @@ impl PreviewCache {
         self.checked_at = None;
         self.resolve_attempted_at = None;
         self.failures = 0;
-        self.reconnected_at = None;
+        self.cli_live = None;
+        self.resize_attempted_at = None;
+        self.sdk_error = None;
+        self.capture_error = None;
         self.error = None;
         self.state = PreviewState::Unavailable;
     }
@@ -1006,13 +1032,35 @@ impl PreviewCache {
                 .is_none_or(|at| now.duration_since(at) >= PREVIEW_RECONNECT_BACKOFF)
     }
 
-    fn remember_error(&mut self, session: &str, error: impl Into<String>) {
-        let error = error.into();
-        if self.error.as_deref() == Some(error.as_str()) {
+    fn set_sdk_error(&mut self, session: &str, error: impl Into<String>) {
+        self.sdk_error = Some(error.into());
+        self.publish_preview_error(session);
+    }
+
+    fn set_capture_error(&mut self, session: &str, error: impl Into<String>) {
+        self.capture_error = Some(error.into());
+        self.publish_preview_error(session);
+    }
+
+    fn publish_preview_error(&mut self, session: &str) {
+        let Some(composed) =
+            compose_preview_error(self.sdk_error.as_deref(), self.capture_error.as_deref())
+        else {
+            return;
+        };
+        if self.error.as_deref() == Some(composed.as_str()) {
             return;
         }
-        log_event(&format!("preview {session}: {error}"));
-        self.error = Some(error);
+        log_event(&format!("preview {session}: {composed}"));
+        self.error = Some(composed);
+    }
+
+    /// A reconnect is only useful when the CLI has already shown the pane is
+    /// alive. A registry row with no listing must not churn the shared client.
+    fn count_confirmed_failure(&mut self) {
+        if self.cli_live == Some(true) {
+            self.failures = self.failures.saturating_add(1);
+        }
     }
 
     fn select(&mut self, session: &str) {
@@ -1027,6 +1075,7 @@ impl PreviewCache {
         // fetched. Dropping the whole cache here produces a visible offline
         // flash every time focus or fullscreen changes.
         self.size = None;
+        self.resize_attempted_at = None;
     }
 
     fn view(&self) -> SessionPreview<'_> {
@@ -1063,6 +1112,12 @@ impl PreviewCache {
     fn invalidate_generation(&mut self) {
         self.invalidate_handle();
         self.size = None;
+        self.resize_attempted_at = None;
+        // Paused scrollback and the previous capture belong to the process
+        // that just went away. The next refresh reads the replacement pane.
+        self.history = None;
+        self.captured = None;
+        self.cli_live = None;
     }
 }
 
@@ -1096,13 +1151,7 @@ async fn cached_primary_pane(
     let pane = resolve_primary_pane(rmux, session_name, listed.as_ref())
         .await
         .ok()?;
-    cache.target = Some(
-        listed
-            .as_ref()
-            .map(|listed| listed.pane_id.clone())
-            .unwrap_or_else(|| session_name.to_owned()),
-    );
-    cache.handle = Some(pane.clone());
+    store_resolved_pane(cache, pane.clone(), session_name, listed.as_ref()).await;
     Some(pane)
 }
 
@@ -1140,6 +1189,8 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
                 if let Some(created) = pane.created {
                     cache.follow_session(Some(created));
                 }
+                // After bind/follow, which drop the previous generation.
+                cache.cli_live = Some(!pane.dead);
                 listed = Some(pane);
             }
             Err(error) => list_error = Some(error),
@@ -1147,7 +1198,9 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     }
 
     let facts_alive = facts.is_some_and(|facts| !facts.dead);
-    let cli_alive = listed.as_ref().is_some_and(|pane| !pane.dead);
+    // A skipped check is not a dead pane. Keep the last confirmation for this
+    // generation until the next listing, or until the selection changes.
+    let cli_alive = cache.cli_live == Some(true);
     // The registry's live bit comes from the SDK session list and can lag a
     // session created after this process connected. The CLI listing is the
     // same source `rmux list-panes` shows, so a live pane there is previewable
@@ -1159,7 +1212,8 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
         cache.captured = None;
         let detail =
             list_error.unwrap_or_else(|| "session is not in the live RMUX list".to_owned());
-        cache.remember_error(&session_name, detail);
+        cache.capture_error = None;
+        cache.set_sdk_error(&session_name, detail);
         cache.state = PreviewState::Unavailable;
         return;
     }
@@ -1172,9 +1226,18 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
         // owning rmux window so the agent receives SIGWINCH. Target the
         // session name: a cached pane id belongs to the previous process
         // after a same-name recreate, and a never-attached window is 80x24
-        // until this runs.
-        let _ = resize_window(&session_name, width, height);
-        cache.size = Some((width, height));
+        // until this runs. Remember the size only after the resize lands, and
+        // wait out a failed attempt so the event loop does not retry it on
+        // every frame.
+        let retry_due = cache
+            .resize_attempted_at
+            .is_none_or(|at| now.duration_since(at) >= RESOLVE_BACKOFF);
+        if retry_due {
+            cache.resize_attempted_at = Some(now);
+            if resize_window(&session_name, width, height) {
+                cache.size = Some((width, height));
+            }
+        }
     }
     if app.preview_scroll > 0 {
         if cache.history.is_none() {
@@ -1194,6 +1257,7 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
             match list_primary_pane(&session_name) {
                 Ok(pane) => {
                     cache.bind_pane_id(&pane.pane_id);
+                    cache.cli_live = Some(!pane.dead);
                     listed = Some(pane);
                 }
                 Err(error) => list_error = Some(error),
@@ -1204,12 +1268,7 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
         // info snapshot does not include them.
         match resolve_primary_pane(rmux, &session_name, listed.as_ref()).await {
             Ok(pane) => {
-                cache.target = listed
-                    .as_ref()
-                    .map(|pane| pane.pane_id.clone())
-                    .or_else(|| cache.pane_id.clone())
-                    .or_else(|| Some(session_name.clone()));
-                cache.handle = Some(pane);
+                store_resolved_pane(cache, pane, &session_name, listed.as_ref()).await;
             }
             Err(error) => {
                 let detail = match list_error {
@@ -1218,8 +1277,8 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
                     }
                     _ => error,
                 };
-                cache.remember_error(&session_name, detail);
-                cache.failures = cache.failures.saturating_add(1);
+                cache.set_sdk_error(&session_name, detail);
+                cache.count_confirmed_failure();
             }
         }
     }
@@ -1231,6 +1290,8 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
                     snapshot, height,
                 )));
                 cache.captured = None;
+                cache.sdk_error = None;
+                cache.capture_error = None;
                 cache.error = None;
                 cache.failures = 0;
                 cache.state = PreviewState::Live;
@@ -1242,7 +1303,7 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
                 // after the backoff instead of reconnecting.
                 cache.invalidate_handle();
                 cache.resolve_attempted_at = Some(now);
-                cache.remember_error(
+                cache.set_sdk_error(
                     &session_name,
                     format!(
                         "pane snapshot was unresolved (revision {})",
@@ -1253,8 +1314,8 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
             Err(error) => {
                 cache.invalidate_handle();
                 cache.resolve_attempted_at = Some(now);
-                cache.remember_error(&session_name, format!("pane snapshot failed: {error}"));
-                cache.failures = cache.failures.saturating_add(1);
+                cache.set_sdk_error(&session_name, format!("pane snapshot failed: {error}"));
+                cache.count_confirmed_failure();
             }
         }
     }
@@ -1262,16 +1323,12 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     match capture_visible(&session_name) {
         Ok(lines) => {
             cache.captured = Some(lines);
+            cache.capture_error = None;
             cache.pane = None;
             cache.state = PreviewState::Captured;
         }
         Err(error) => {
-            let detail = match cache.error.clone() {
-                Some(sdk) if !sdk.is_empty() && sdk != error => format!("{sdk}; {error}"),
-                Some(sdk) if !sdk.is_empty() => sdk,
-                _ => error,
-            };
-            cache.remember_error(&session_name, detail);
+            cache.set_capture_error(&session_name, error);
             cache.captured = None;
             cache.pane = None;
             cache.state = PreviewState::Unavailable;
@@ -1299,6 +1356,28 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
 }
 
 /// True when neither the registry nor a fresh pane listing can see the session.
+async fn store_resolved_pane(
+    cache: &mut PreviewCache,
+    pane: Pane,
+    session_name: &str,
+    listed: Option<&PrimaryPane>,
+) {
+    // The id on the handle we just opened, not the id cached for the previous
+    // generation. A failed listing must not leave wheel and paste input aimed
+    // at a pane that no longer exists.
+    let resolved_id = pane.id().await.ok().flatten().map(|id| id.to_string());
+    if listed.is_none()
+        && let Some(id) = resolved_id.clone()
+    {
+        cache.pane_id = Some(id);
+    }
+    cache.target = listed
+        .map(|pane| pane.pane_id.clone())
+        .or(resolved_id)
+        .or_else(|| Some(session_name.to_owned()));
+    cache.handle = Some(pane);
+}
+
 fn preview_blocked(runtime_live: bool, cli_alive: bool, facts_alive: bool) -> bool {
     !runtime_live && !cli_alive && !facts_alive
 }
@@ -1322,6 +1401,17 @@ fn bind_decision(previous: Option<&str>, next: &str, holding: bool) -> PaneBind 
             pane_id: next.to_owned(),
             drop_handle: holding,
         }
+    }
+}
+
+fn compose_preview_error(sdk: Option<&str>, capture: Option<&str>) -> Option<String> {
+    let sdk = sdk.filter(|error| !error.is_empty());
+    let capture = capture.filter(|error| !error.is_empty());
+    match (sdk, capture) {
+        (Some(sdk), Some(capture)) if sdk != capture => Some(format!("{sdk}; {capture}")),
+        (Some(sdk), _) => Some(sdk.to_owned()),
+        (_, Some(capture)) => Some(capture.to_owned()),
+        _ => None,
     }
 }
 
@@ -1715,12 +1805,22 @@ fn command_error(output: &std::process::Output) -> String {
     }
 }
 
-async fn send_terminal_event(rmux: &Rmux, app: &App, cache: &mut PreviewCache, event: Event) {
+/// Returns true when a key or paste was dropped because the pane handle is
+/// still inside the preview lookup backoff. The preview itself keeps backing
+/// off; the caller tells the user the event was not delivered.
+async fn send_terminal_event(
+    rmux: &Rmux,
+    app: &App,
+    cache: &mut PreviewCache,
+    event: Event,
+) -> bool {
     let Some(runtime) = app.current_session() else {
-        return;
+        return false;
     };
+    let deliverable =
+        matches!(event, Event::Paste(_)) || matches!(event, Event::Key(key) if accepts_key(&key));
     let Some(pane) = cached_primary_pane(rmux, &runtime.rmux_session, cache).await else {
-        return;
+        return deliverable;
     };
     let result = match event {
         Event::Paste(text) => {
@@ -1763,15 +1863,16 @@ async fn send_terminal_event(rmux: &Rmux, app: &App, cache: &mut PreviewCache, e
             } else if let Some(token) = rmux_key_token(key) {
                 pane.send_key(token).await.map(|_| ())
             } else {
-                return;
+                return false;
             }
         }
-        Event::Mouse(_) => return,
-        _ => return,
+        Event::Mouse(_) => return false,
+        _ => return false,
     };
     if result.is_err() {
         cache.invalidate_handle();
     }
+    false
 }
 
 async fn primary_pane(rmux: &Rmux, session_name: &str) -> Option<Pane> {
@@ -2785,15 +2886,64 @@ mod tests {
 
     #[test]
     fn preview_errors_are_remembered_once_until_the_message_changes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = LogDirGuard::set(temp.path());
         let mut cache = PreviewCache::default();
-        cache.remember_error("ai-digger", "pane %34: session not found");
+        cache.set_sdk_error("ai-digger", "pane %34: session not found");
         assert_eq!(cache.error.as_deref(), Some("pane %34: session not found"));
-        cache.remember_error("ai-digger", "pane %34: session not found");
-        cache.remember_error("ai-digger", "rmux capture-pane: no server running");
+        cache.set_sdk_error("ai-digger", "pane %34: session not found");
+        cache.set_capture_error("ai-digger", "rmux capture-pane: no server running");
         assert_eq!(
             cache.error.as_deref(),
-            Some("rmux capture-pane: no server running")
+            Some("pane %34: session not found; rmux capture-pane: no server running")
         );
+        // The same capture error must not be appended onto the composed text.
+        cache.set_capture_error("ai-digger", "rmux capture-pane: no server running");
+        assert_eq!(
+            cache.error.as_deref(),
+            Some("pane %34: session not found; rmux capture-pane: no server running")
+        );
+        let log = std::fs::read_to_string(temp.path().join("agk-tui.log")).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            2,
+            "a duplicate error must not append another log line: {log}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_pane_stays_previewable_until_the_next_listing() {
+        let mut cache = PreviewCache::default();
+        cache.cli_live = Some(true);
+        assert!(!preview_blocked(false, cache.cli_live == Some(true), false));
+        cache.history = Some(vec!["old process".into()]);
+        cache.reconnected_at = Some(Instant::now());
+        let cooldown = cache.reconnected_at;
+        cache.invalidate_generation();
+        assert_eq!(cache.cli_live, None);
+        assert!(cache.history.is_none());
+        assert_eq!(cache.reconnected_at, cooldown);
+        cache.reconnected_at = cooldown;
+        cache.clear();
+        assert_eq!(
+            cache.reconnected_at, cooldown,
+            "changing sessions must not reset the shared reconnect cooldown"
+        );
+    }
+
+    struct LogDirGuard;
+
+    impl LogDirGuard {
+        fn set(path: &std::path::Path) -> Self {
+            LOG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(path.to_owned()));
+            Self
+        }
+    }
+
+    impl Drop for LogDirGuard {
+        fn drop(&mut self) {
+            LOG_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 
     #[test]

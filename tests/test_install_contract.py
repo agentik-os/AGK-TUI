@@ -71,6 +71,7 @@ def test_install_records_the_commit_agk_version_reads():
     launcher = (ROOT / "bin" / "agk").read_text(encoding="utf-8")
 
     assert '>"$install_root/.agk-commit"' in source
+    assert 'rm -f -- "$install_root/.agk-commit"' in source
     assert 'cat "$install_root/.agk-commit"' in launcher
     assert "AGK-TUI" in launcher
 

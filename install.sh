@@ -210,6 +210,8 @@ if [ -n "$agk_commit" ]; then
     agk_commit="$agk_commit-modified"
   fi
   printf '%s\n' "$agk_commit" >"$install_root/.agk-commit"
+else
+  rm -f -- "$install_root/.agk-commit"
 fi
 install -m 0755 "$repo_root/scripts/agk_control.py" "$install_root/scripts/agk_control.py"
 install -m 0755 "$repo_root/scripts/provider.sh" "$install_root/scripts/provider.sh"
