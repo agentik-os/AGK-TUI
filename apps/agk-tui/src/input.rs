@@ -772,7 +772,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
         },
         Overlay::NewKind { mut selected } => match key.code {
             KeyCode::Esc => Action::None,
-            KeyCode::Char(choice @ '1'..='6') if !compact && printable(key.modifiers) => {
+            KeyCode::Char(choice @ '1'..='7') if !compact && printable(key.modifiers) => {
                 let index = choice as usize - '1' as usize;
                 app.overlay = Overlay::NewName {
                     kind: SessionKind::ALL[index],
@@ -1477,6 +1477,7 @@ mod tests {
             ('4', SessionKind::OpenCode),
             ('5', SessionKind::OpenRouter),
             ('6', SessionKind::Shell),
+            ('7', SessionKind::Unlock),
         ] {
             let mut app = app();
             app.overlay = Overlay::NewKind { selected: 0 };

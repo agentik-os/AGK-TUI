@@ -32,7 +32,9 @@ use crossterm::{
 };
 use data::RegistryClient;
 use input::Action;
-use model::{App, Density, Focus, Mode, Overlay, SessionOrigin, SessionTarget, View, density};
+use model::{
+    App, Density, Focus, Mode, Overlay, SessionKind, SessionOrigin, SessionTarget, View, density,
+};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_rmux::PaneState;
 use rmux_sdk::{Pane, PaneCursor, PaneSnapshot, Rmux};
@@ -724,7 +726,7 @@ async fn run(
                     }
                 }
                 Action::CreateSession { kind, name } => {
-                    match create_session(kind.slug(), &name, app.session_origin.as_ref()) {
+                    match create_session(kind, &name, app.session_origin.as_ref()) {
                         Ok(message) => {
                             app.session_origin = None;
                             app.status = Some(format!("{message} · opening provider terminal…"));
@@ -1121,7 +1123,7 @@ fn capture_history(target: &str) -> Option<Vec<String>> {
     )
 }
 
-fn create_session(kind: &str, name: &str, origin: Option<&SessionOrigin>) -> Result<String> {
+fn create_session(kind: SessionKind, name: &str, origin: Option<&SessionOrigin>) -> Result<String> {
     let output = Command::new("agk")
         .args(create_session_arguments(kind, name, origin))
         .output()
@@ -1142,8 +1144,15 @@ fn create_session(kind: &str, name: &str, origin: Option<&SessionOrigin>) -> Res
     })
 }
 
-fn create_session_arguments(kind: &str, name: &str, origin: Option<&SessionOrigin>) -> Vec<String> {
-    let mut arguments = vec!["new".to_owned(), kind.to_owned(), name.to_owned()];
+fn create_session_arguments(
+    kind: SessionKind,
+    name: &str,
+    origin: Option<&SessionOrigin>,
+) -> Vec<String> {
+    let mut arguments = vec!["new".to_owned(), kind.slug().to_owned(), name.to_owned()];
+    if let Some(profile) = kind.hermes_profile() {
+        arguments.extend(["--profile".to_owned(), profile.to_owned()]);
+    }
     if let Some(origin) = origin {
         arguments.extend([
             "--cwd".to_owned(),
@@ -2264,7 +2273,7 @@ mod tests {
             cwd: "/home/a/projects/AGK-TUI".into(),
         };
         assert_eq!(
-            create_session_arguments("claude", "fix-copy", Some(&origin)),
+            create_session_arguments(SessionKind::Claude, "fix-copy", Some(&origin)),
             [
                 "new",
                 "claude",
@@ -2276,8 +2285,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            create_session_arguments("hermes", "anywhere", None),
+            create_session_arguments(SessionKind::Hermes, "anywhere", None),
             ["new", "hermes", "anywhere"]
+        );
+        // Unlock Agent is a Hermes session pinned to the local unlock profile.
+        assert_eq!(
+            create_session_arguments(SessionKind::Unlock, "uncensored", None),
+            ["new", "hermes", "uncensored", "--profile", "unlock-agent"]
         );
 
         // The name field starts with a free name derived from the project.

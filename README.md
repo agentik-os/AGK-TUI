@@ -172,11 +172,34 @@ Supported session kinds are:
 - Claude Code;
 - OpenCode;
 - Hermes with OpenRouter;
-- a normal login shell.
+- a normal login shell;
+- Unlock Agent: Hermes on a local, uncensored model (see below).
 
 On desktop, `1` through `5` are optional direct provider shortcuts only while
 the Sessions content panel owns focus. On compact/mobile layouts, numbers are
 reserved exclusively for the main menu.
+
+#### Unlock Agent (local uncensored model)
+
+**Unlock Agent** (`n`, then `7`) opens a Hermes session on the `unlock-agent`
+profile. It is the same as `agk new hermes NAME --profile unlock-agent`. The
+profile runs an abliterated (uncensored) open-weight model through Ollama on
+this machine. It has no Claude account and no cloud fallback, so prompts and
+answers never leave the machine. Install it once per host:
+
+```bash
+ollama pull hf.co/OBLITERATUS/Qwen3.8-27B-OBLITERATED:Q4_K_M   # ~17 GB
+ollama pull qwen3.8:27b        # supplies a chat template with tool calls
+scripts/install-unlock-agent.sh   # or: scripts/install-unlock-agent.sh --pull
+```
+
+The script creates the Ollama alias `qwen-unlocked`, writes the Hermes profile
+with telemetry off, and adds an `unlock-agent` command (`unlock-agent chat -q
+"hello" --oneshot`). The abliterated GGUF ships a template without tool
+support, so the alias reuses the stock `qwen3.8:27b` template; the weights are
+shared, so this costs no extra disk. To use another model, set
+`AGK_UNLOCK_MODEL` and `AGK_UNLOCK_TEMPLATE`. Run the script before choosing
+Unlock Agent in the menu on a new host.
 
 `x` asks before closing the selected session: `Enter` or `y` confirms, any
 other key keeps it running. Closing stops its RMUX process and archives the
