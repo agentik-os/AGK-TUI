@@ -135,6 +135,8 @@ pub enum SessionKind {
     OpenRouter,
     OpenCode,
     Shell,
+    /// Hermes on the local `unlock-agent` profile (abliterated local model).
+    Unlock,
 }
 
 /// The project a new session is being created in.
@@ -186,14 +188,23 @@ impl From<&RuntimeRecord> for SessionTarget {
 }
 
 impl SessionKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Hermes,
         Self::Codex,
         Self::Claude,
         Self::OpenCode,
         Self::OpenRouter,
         Self::Shell,
+        Self::Unlock,
     ];
+
+    /// Hermes profile the session runs on, when the kind pins one.
+    pub const fn hermes_profile(self) -> Option<&'static str> {
+        match self {
+            Self::Unlock => Some("unlock-agent"),
+            _ => None,
+        }
+    }
 
     pub const fn slug(self) -> &'static str {
         match self {
@@ -203,6 +214,8 @@ impl SessionKind {
             Self::OpenRouter => "openrouter",
             Self::OpenCode => "opencode",
             Self::Shell => "shell",
+            // A Hermes session; `hermes_profile` selects the unlock profile.
+            Self::Unlock => "hermes",
         }
     }
 
@@ -214,6 +227,7 @@ impl SessionKind {
             Self::OpenRouter => "OpenRouter",
             Self::OpenCode => "OpenCode",
             Self::Shell => "Terminal",
+            Self::Unlock => "Unlock Agent",
         }
     }
 }

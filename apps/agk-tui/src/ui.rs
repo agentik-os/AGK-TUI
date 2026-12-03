@@ -1863,7 +1863,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pa
     if size != Density::Compact {
         lines.push(help_key(
             "1/2/3/4/5",
-            "New Hermes / Codex / Claude Code / OpenCode / Hermes OpenRouter",
+            "New Hermes / Codex / Claude Code / OpenCode / Hermes OpenRouter (n: + Terminal, Unlock Agent)",
             colors,
         ));
     }
@@ -2031,7 +2031,7 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
             )
         }
         Overlay::NewKind { selected } => (
-            centered(area, 46, 9),
+            centered(area, 46, SessionKind::ALL.len() as u16 + 3),
             " NEW SESSION · TYPE ",
             SessionKind::ALL
                 .iter()
