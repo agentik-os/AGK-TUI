@@ -333,7 +333,10 @@ pub fn handle_key_for_layout(
             {
                 app.select_previous_provider();
             } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Runtime
+                && matches!(
+                    app.settings_section(),
+                    SettingsSection::Runtime | SettingsSection::Sessions
+                )
             {
                 return settings_left(app);
             } else {
@@ -353,7 +356,10 @@ pub fn handle_key_for_layout(
             {
                 app.select_next_provider();
             } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Runtime
+                && matches!(
+                    app.settings_section(),
+                    SettingsSection::Runtime | SettingsSection::Sessions
+                )
             {
                 return settings_right(app);
             } else {
@@ -1114,6 +1120,15 @@ fn toggle_preview(app: &mut App) -> Action {
     Action::PersistPreferences
 }
 
+fn toggle_session_order(app: &mut App) -> Action {
+    app.toggle_session_order();
+    app.status = Some(format!(
+        "Session order: {}",
+        app.preferences.session_order.name()
+    ));
+    Action::PersistPreferences
+}
+
 fn activate_settings(app: &mut App) -> Action {
     match app.settings_section() {
         SettingsSection::Appearance => {
@@ -1136,6 +1151,7 @@ fn activate_settings(app: &mut App) -> Action {
 
 fn settings_left(app: &mut App) -> Action {
     match app.settings_section() {
+        SettingsSection::Sessions => toggle_session_order(app),
         SettingsSection::Appearance => {
             app.preview_previous_theme();
             Action::None
@@ -1154,6 +1170,7 @@ fn settings_left(app: &mut App) -> Action {
 
 fn settings_right(app: &mut App) -> Action {
     match app.settings_section() {
+        SettingsSection::Sessions => toggle_session_order(app),
         SettingsSection::Appearance => {
             app.preview_next_theme();
             Action::None
@@ -1857,6 +1874,39 @@ mod tests {
             Action::EnterTerminal
         );
         assert_eq!(app.view, View::Sessions);
+    }
+
+    #[test]
+    fn settings_sessions_arrows_persist_the_list_order() {
+        let mut app = app();
+        app.set_view(View::Settings);
+        app.settings_section = 2;
+        app.focus = Focus::Detail;
+        assert_eq!(app.settings_section(), SettingsSection::Sessions);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Down), true),
+            Action::PersistPreferences
+        );
+        assert_eq!(
+            app.preferences.session_order,
+            crate::theme::SessionOrder::Created
+        );
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Up), true),
+            Action::PersistPreferences
+        );
+        assert_eq!(
+            app.preferences.session_order,
+            crate::theme::SessionOrder::Activity
+        );
+        // Enter still toggles the live preview, not the order.
+        let preview = app.preferences.split_preview;
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_ne!(app.preferences.split_preview, preview);
+        assert_eq!(
+            app.preferences.session_order,
+            crate::theme::SessionOrder::Activity
+        );
     }
 
     #[test]

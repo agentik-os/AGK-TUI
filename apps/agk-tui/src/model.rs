@@ -7,7 +7,9 @@ use crate::{
     },
     selection::{PreviewGrid, Selection},
     system_info::FooterSnapshot,
-    theme::{CustomColors, Palette, Preferences, ResolvedPalette, TerminalProfile, Theme},
+    theme::{
+        CustomColors, Palette, Preferences, ResolvedPalette, SessionOrder, TerminalProfile, Theme,
+    },
 };
 use ratatui::layout::Rect;
 
@@ -425,6 +427,7 @@ impl App {
     pub fn set_snapshot(&mut self, snapshot: RegistrySnapshot) {
         let identity = self.current_key();
         self.snapshot = snapshot;
+        self.order_sessions();
         self.provider_selected = self
             .provider_selected
             .min(self.snapshot.providers.len().saturating_sub(1));
@@ -441,6 +444,41 @@ impl App {
             self.preview_max_scroll = 0;
         }
         self.remember_current_session();
+    }
+
+    /// Orders the Sessions list by the user's `session_order` preference.
+    /// The registry delivers it by recent activity; a fixed order sorts by
+    /// creation time so a session that moves keeps its place.
+    fn order_sessions(&mut self) {
+        let runtimes = &mut self.snapshot.runtimes;
+        match self.preferences.session_order {
+            SessionOrder::Activity => runtimes.sort_by(|left, right| {
+                right
+                    .last_activity
+                    .total_cmp(&left.last_activity)
+                    .then_with(|| left.name.cmp(&right.name))
+            }),
+            SessionOrder::Created => runtimes.sort_by(|left, right| {
+                right
+                    .created_at
+                    .total_cmp(&left.created_at)
+                    .then_with(|| left.name.cmp(&right.name))
+            }),
+        }
+    }
+
+    /// Switches the Sessions order and re-sorts now, keeping the selection.
+    pub fn toggle_session_order(&mut self) {
+        self.preferences.session_order = self.preferences.session_order.toggled();
+        let identity = self.current_key();
+        self.order_sessions();
+        if let Some(position) = identity.as_ref().and_then(|key| {
+            self.visible_keys()
+                .iter()
+                .position(|candidate| candidate == key)
+        }) {
+            self.selected = position;
+        }
     }
 
     pub fn visible_len(&self) -> usize {
@@ -1183,5 +1221,98 @@ mod tests {
         let owner = app.current_os_agent().expect("OS owner");
         assert_eq!(owner.id, "mission-specialist");
         assert_eq!(owner.profile.as_deref(), Some("mission-os"));
+    }
+}
+
+#[cfg(test)]
+mod session_order_tests {
+    use super::*;
+    use crate::data::RuntimeRecord;
+
+    fn timed(name: &str, created_at: f64, last_activity: f64) -> RuntimeRecord {
+        RuntimeRecord {
+            id: format!("runtime-{name}"),
+            name: name.into(),
+            title: None,
+            kind: "claude".into(),
+            environment: "mission".into(),
+            client: None,
+            project: None,
+            mission: None,
+            native_session: None,
+            hermes_profile: None,
+            rmux_session: name.into(),
+            cwd: "/work".into(),
+            status: "running".into(),
+            created_at,
+            last_activity,
+            tokens: 0,
+            model_usage: Vec::new(),
+            managed: true,
+            live: true,
+        }
+    }
+
+    fn names(app: &App) -> Vec<&str> {
+        app.filtered_sessions()
+            .map(|run| run.name.as_str())
+            .collect()
+    }
+
+    fn snapshot(runtimes: Vec<RuntimeRecord>) -> RegistrySnapshot {
+        RegistrySnapshot {
+            runtimes,
+            ..RegistrySnapshot::default()
+        }
+    }
+
+    #[test]
+    fn activity_order_lifts_the_session_that_moved() {
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(snapshot(vec![
+            timed("old", 1.0, 50.0),
+            timed("new", 3.0, 10.0),
+            timed("mid", 2.0, 30.0),
+        ]));
+        assert_eq!(names(&app), ["old", "mid", "new"]);
+    }
+
+    #[test]
+    fn fixed_order_keeps_places_when_a_session_moves() {
+        let mut app = App::new(Preferences {
+            session_order: SessionOrder::Created,
+            ..Preferences::default()
+        });
+        app.set_snapshot(snapshot(vec![
+            timed("old", 1.0, 50.0),
+            timed("new", 3.0, 10.0),
+            timed("mid", 2.0, 30.0),
+        ]));
+        assert_eq!(names(&app), ["new", "mid", "old"]);
+        // "old" becomes the most active one: nothing moves.
+        app.set_snapshot(snapshot(vec![
+            timed("old", 1.0, 99.0),
+            timed("new", 3.0, 10.0),
+            timed("mid", 2.0, 30.0),
+        ]));
+        assert_eq!(names(&app), ["new", "mid", "old"]);
+    }
+
+    #[test]
+    fn toggling_resorts_immediately_and_keeps_the_selected_session() {
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(snapshot(vec![
+            timed("old", 1.0, 50.0),
+            timed("new", 3.0, 10.0),
+        ]));
+        assert_eq!(names(&app), ["old", "new"]);
+        app.selected = 1; // "new"
+        app.toggle_session_order();
+        assert_eq!(app.preferences.session_order, SessionOrder::Created);
+        assert_eq!(names(&app), ["new", "old"]);
+        assert_eq!(app.selected_session_name(), Some("new"));
+        app.toggle_session_order();
+        assert_eq!(names(&app), ["old", "new"]);
+        assert_eq!(app.selected_session_name(), Some("new"));
     }
 }
