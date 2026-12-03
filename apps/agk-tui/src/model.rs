@@ -1233,6 +1233,7 @@ mod session_order_tests {
         RuntimeRecord {
             id: format!("runtime-{name}"),
             name: name.into(),
+            title: None,
             kind: "claude".into(),
             environment: "mission".into(),
             client: None,
