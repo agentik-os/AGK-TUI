@@ -2030,30 +2030,39 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
                 lines,
             )
         }
-        Overlay::NewKind { selected } => (
-            centered(area, 46, SessionKind::ALL.len() as u16 + 3),
-            " NEW SESSION · TYPE ",
-            SessionKind::ALL
-                .iter()
-                .enumerate()
-                .map(|(index, kind)| {
-                    Line::from(vec![
-                        Span::styled(
-                            if index == *selected { "▶ " } else { "  " },
-                            Style::default().fg(colors.accent),
-                        ),
-                        Span::styled(
-                            if compact {
-                                kind.label().to_owned()
-                            } else {
-                                format!("{}. {}", index + 1, kind.label())
-                            },
-                            Style::default().fg(colors.text),
-                        ),
-                    ])
-                })
-                .collect(),
-        ),
+        Overlay::NewKind { selected } => {
+            let rect = centered(area, 46, SessionKind::ALL.len() as u16 + 3);
+            // A terminal too short for every type scrolls the list so the
+            // selected type stays on screen.
+            let rows = usize::from(rect.height.saturating_sub(2)).max(1);
+            let first = picker_first_row(*selected, rows);
+            (
+                rect,
+                " NEW SESSION · TYPE ",
+                SessionKind::ALL
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(rows)
+                    .map(|(index, kind)| {
+                        Line::from(vec![
+                            Span::styled(
+                                if index == *selected { "▶ " } else { "  " },
+                                Style::default().fg(colors.accent),
+                            ),
+                            Span::styled(
+                                if compact {
+                                    kind.label().to_owned()
+                                } else {
+                                    format!("{}. {}", index + 1, kind.label())
+                                },
+                                Style::default().fg(colors.text),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
         Overlay::NewName { kind, value } => (
             centered(area, 56, 7),
             " NEW SESSION · NAME ",
@@ -2337,6 +2346,11 @@ fn status_color(status: &str, colors: Palette) -> Color {
     }
 }
 
+/// First row a list of `rows` visible rows shows so `selected` is on screen.
+fn picker_first_row(selected: usize, rows: usize) -> usize {
+    selected.saturating_sub(rows.saturating_sub(1))
+}
+
 fn centered(area: Rect, width_percent: u16, height: u16) -> Rect {
     let width = area
         .width
@@ -2502,6 +2516,26 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn the_type_picker_keeps_the_selected_type_visible_in_short_terminals() {
+        let last = SessionKind::ALL.len() - 1;
+        // 80x8: the dialog has room for only six of the seven types.
+        let mut app = test_app();
+        app.overlay = Overlay::NewKind { selected: last };
+        let screen = render(app, 80, 8);
+        assert!(screen.contains("Unlock Agent"), "{screen}");
+        // At a normal height every type is listed.
+        let mut app = test_app();
+        app.overlay = Overlay::NewKind { selected: 0 };
+        let screen = render(app, 100, 30);
+        for kind in SessionKind::ALL {
+            assert!(screen.contains(kind.label()), "missing {}", kind.label());
+        }
+        assert_eq!(picker_first_row(0, 6), 0);
+        assert_eq!(picker_first_row(6, 6), 1);
+        assert_eq!(picker_first_row(3, 1), 3);
     }
 
     #[test]
