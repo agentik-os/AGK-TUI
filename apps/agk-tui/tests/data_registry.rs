@@ -1739,3 +1739,42 @@ fn claude_code_signed_in_through_the_macos_keychain_is_ready() {
     );
     assert!(ready(&paths));
 }
+
+#[test]
+fn session_titles_are_read_when_the_registry_has_them() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let runtime = runtime_db(&paths.runtime_db, true);
+    for (id, name) in [("RT-T", "operator-titled"), ("RT-U", "operator-plain")] {
+        insert_runtime(
+            &runtime, id, name, "claude", "operator", None, None, None, "running", 10.0, None, None,
+        );
+    }
+    // A legacy registry without the column still loads, untitled.
+    let snapshot = RegistryClient::new("operator", paths.clone()).load(&[]);
+    assert!(snapshot.runtimes.iter().all(|item| item.title.is_none()));
+
+    runtime
+        .execute_batch(
+            "ALTER TABLE runtime_sessions ADD COLUMN title TEXT;
+             UPDATE runtime_sessions SET title='Ship the release' WHERE id='RT-T';
+             UPDATE runtime_sessions SET title='   ' WHERE id='RT-U';",
+        )
+        .unwrap();
+    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let titled = snapshot
+        .runtimes
+        .iter()
+        .find(|item| item.id == "RT-T")
+        .unwrap();
+    assert_eq!(titled.title.as_deref(), Some("Ship the release"));
+    assert_eq!(titled.display_name(), "Ship the release");
+    assert_eq!(titled.name, "operator-titled");
+    let plain = snapshot
+        .runtimes
+        .iter()
+        .find(|item| item.id == "RT-U")
+        .unwrap();
+    assert_eq!(plain.title, None);
+    assert_eq!(plain.display_name(), "operator-plain");
+}

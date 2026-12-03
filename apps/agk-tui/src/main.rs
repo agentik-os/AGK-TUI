@@ -773,6 +773,26 @@ async fn run(
                         app.status = Some(format!("Session rename failed: {error:#}"));
                     }
                 },
+                Action::SetTitle { target, title } => match set_session_title(&target, &title) {
+                    Ok(message) => {
+                        app.status = Some(message);
+                        refresh_requested = true;
+                    }
+                    Err(error) => {
+                        app.status = Some(format!("Session title failed: {error:#}"));
+                    }
+                },
+                Action::AutoTitle { target } => match spawn_auto_title(&target) {
+                    Ok(()) => {
+                        app.status = Some(format!(
+                            "Titling {} from its work (local model); it appears on the next refresh",
+                            target.name
+                        ));
+                    }
+                    Err(error) => {
+                        app.status = Some(format!("Auto-title failed: {error:#}"));
+                    }
+                },
                 Action::CloseSession { target } => {
                     if app.current_rmux_session.as_deref() == Some(target.rmux_session.as_str()) {
                         app.status = Some(
@@ -1235,6 +1255,41 @@ fn rename_session(target: &SessionTarget, name: &str) -> Result<String> {
         anyhow::bail!(command_error(&output));
     }
     Ok(format!("Renamed {} to {name}", target.name))
+}
+
+fn set_session_title(target: &SessionTarget, title: &str) -> Result<String> {
+    let mut command = Command::new("agk");
+    command.args(["title", &target.name]);
+    if title.is_empty() {
+        command.arg("--clear");
+    } else {
+        command.args(["--", title]);
+    }
+    let output = command.output().context("set session title")?;
+    if !output.status.success() {
+        anyhow::bail!(command_error(&output));
+    }
+    Ok(if title.is_empty() {
+        format!("Cleared the title of {}", target.name)
+    } else {
+        format!("Titled {} · {title}", target.name)
+    })
+}
+
+/// A model call takes seconds, so it runs detached and the next refresh shows
+/// the result instead of freezing the interface.
+fn spawn_auto_title(target: &SessionTarget) -> Result<()> {
+    let mut child = Command::new("agk")
+        .args(["autotitle", "--force", &target.name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("start agk autotitle")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn close_session(target: &SessionTarget) -> Result<String> {
@@ -1794,6 +1849,7 @@ mod tests {
         RuntimeRecord {
             id: format!("runtime-{name}"),
             name: name.into(),
+            title: None,
             kind: "hermes".into(),
             environment: "operator".into(),
             client: None,

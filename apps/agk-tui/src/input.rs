@@ -13,12 +13,36 @@ pub enum Action {
     Refresh,
     PersistPreferences,
     EnterTerminal,
-    InstallProvider { id: String },
-    OpenAgent { id: String, session: String },
-    ResumeConversation { target: SessionTarget },
-    CreateSession { kind: SessionKind, name: String },
-    RenameSession { target: SessionTarget, name: String },
-    CloseSession { target: SessionTarget },
+    InstallProvider {
+        id: String,
+    },
+    OpenAgent {
+        id: String,
+        session: String,
+    },
+    ResumeConversation {
+        target: SessionTarget,
+    },
+    CreateSession {
+        kind: SessionKind,
+        name: String,
+    },
+    RenameSession {
+        target: SessionTarget,
+        name: String,
+    },
+    /// Set (or clear, when empty) the display title; the RMUX id is kept.
+    SetTitle {
+        target: SessionTarget,
+        title: String,
+    },
+    /// Ask `agk autotitle` for a fresh title from what the session is doing.
+    AutoTitle {
+        target: SessionTarget,
+    },
+    CloseSession {
+        target: SessionTarget,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,7 +280,13 @@ pub fn handle_key_for_layout(
             close_selected_session(app)
         }
         KeyCode::Char('r') if app.view == View::Sessions && app.focus != Focus::Nav => {
+            title_selected_session(app)
+        }
+        KeyCode::Char('R') if app.view == View::Sessions && app.focus != Focus::Nav => {
             rename_selected_session(app)
+        }
+        KeyCode::Char('a') if app.view == View::Sessions && app.focus != Focus::Nav => {
+            auto_title_selected_session(app)
         }
         KeyCode::Char('r') | KeyCode::F(5) => Action::Refresh,
         KeyCode::Tab => {
@@ -501,6 +531,15 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
                     .take(80usize.saturating_sub(value.len())),
             );
         }
+        Overlay::TitleSession { value, .. } => {
+            let room = TITLE_MAX.saturating_sub(value.chars().count());
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            value.extend(
+                text.chars()
+                    .filter(|character| !character.is_control())
+                    .take(room),
+            );
+        }
         Overlay::CustomTheme {
             working,
             selected,
@@ -608,6 +647,40 @@ fn rename_selected_session(app: &mut App) -> Action {
         target,
     };
     Action::None
+}
+
+/// Same bound as TITLE_MAX in scripts/agk_control.py.
+const TITLE_MAX: usize = 60;
+
+fn title_selected_session(app: &mut App) -> Action {
+    let Some(target) = app.current_session_target() else {
+        app.status = Some("No session selected".into());
+        return Action::None;
+    };
+    if !target.managed {
+        app.status = Some(format!(
+            "{} is not in the AGK registry; only registered sessions keep a title",
+            target.name
+        ));
+        return Action::None;
+    }
+    app.overlay = Overlay::TitleSession {
+        value: target.title.clone().unwrap_or_default(),
+        target,
+    };
+    Action::None
+}
+
+fn auto_title_selected_session(app: &mut App) -> Action {
+    let Some(target) = app.current_session_target() else {
+        app.status = Some("No session selected".into());
+        return Action::None;
+    };
+    if !target.managed {
+        app.status = Some(format!("{} is not in the AGK registry", target.name));
+        return Action::None;
+    }
+    Action::AutoTitle { target }
 }
 
 fn valid_session_name(name: &str) -> bool {
@@ -850,6 +923,35 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             }
             _ => {
                 app.overlay = Overlay::RenameSession { target, value };
+                Action::None
+            }
+        },
+        Overlay::TitleSession { target, mut value } => match key.code {
+            KeyCode::Esc => Action::None,
+            KeyCode::Backspace => {
+                value.pop();
+                app.overlay = Overlay::TitleSession { target, value };
+                Action::None
+            }
+            KeyCode::Char(character)
+                if printable(key.modifiers)
+                    && !character.is_control()
+                    && value.chars().count() < TITLE_MAX =>
+            {
+                value.push(character);
+                app.overlay = Overlay::TitleSession { target, value };
+                Action::None
+            }
+            KeyCode::Enter => {
+                let title = value.trim().to_owned();
+                if target.title.as_deref().unwrap_or("") == title {
+                    Action::None
+                } else {
+                    Action::SetTitle { target, title }
+                }
+            }
+            _ => {
+                app.overlay = Overlay::TitleSession { target, value };
                 Action::None
             }
         },
@@ -1145,6 +1247,7 @@ mod tests {
             runtimes: vec![RuntimeRecord {
                 id: "runtime-moon".into(),
                 name: "moon".into(),
+                title: None,
                 kind: "hermes".into(),
                 environment: "mission".into(),
                 client: None,
@@ -1564,7 +1667,8 @@ mod tests {
         );
         assert_eq!(app.overlay, Overlay::None);
 
-        handle_key(&mut app, key(KeyCode::Char('r')), true);
+        // R renames the RMUX id itself (r now sets a title).
+        handle_key(&mut app, key(KeyCode::Char('R')), true);
         assert_eq!(
             app.overlay,
             Overlay::RenameSession {
@@ -1584,6 +1688,48 @@ mod tests {
                 target,
                 name: "renamed-session".into()
             }
+        );
+    }
+
+    #[test]
+    fn r_sets_a_free_text_title_and_a_asks_for_an_auto_title() {
+        let mut app = app();
+        add_session(&mut app);
+        let target = app.current_session_target().unwrap();
+
+        handle_key(&mut app, key(KeyCode::Char('r')), true);
+        assert_eq!(
+            app.overlay,
+            Overlay::TitleSession {
+                target: target.clone(),
+                value: String::new()
+            }
+        );
+        // Titles take spaces, capitals and punctuation, unlike RMUX ids.
+        for character in "Ship AGK: v2!".chars() {
+            handle_key(&mut app, key(KeyCode::Char(character)), true);
+        }
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::SetTitle {
+                target: target.clone(),
+                title: "Ship AGK: v2!".into()
+            }
+        );
+        assert_eq!(app.overlay, Overlay::None);
+
+        // Pasted text is flattened to one line and capped.
+        handle_key(&mut app, key(KeyCode::Char('r')), true);
+        handle_paste(&mut app, &format!("line one\nline two {}", "x".repeat(80)));
+        let Overlay::TitleSession { value, .. } = &app.overlay else {
+            panic!("title dialog closed on paste");
+        };
+        assert!(value.starts_with("line one line two") && value.chars().count() == TITLE_MAX);
+        handle_key(&mut app, key(KeyCode::Esc), true);
+
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('a')), true),
+            Action::AutoTitle { target }
         );
     }
 
@@ -1648,6 +1794,7 @@ mod tests {
         app.snapshot.runtimes.push(RuntimeRecord {
             id: "runtime-weekly".into(),
             name: "operator-research-agent-weekly".into(),
+            title: None,
             kind: "hermes".into(),
             environment: "operator".into(),
             client: None,

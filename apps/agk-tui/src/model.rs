@@ -148,6 +148,7 @@ pub struct SessionOrigin {
 pub struct SessionTarget {
     pub id: String,
     pub name: String,
+    pub title: Option<String>,
     pub rmux_session: String,
     pub managed: bool,
     pub native_session: Option<String>,
@@ -174,6 +175,7 @@ impl From<&RuntimeRecord> for SessionTarget {
         Self {
             id: runtime.id.clone(),
             name: runtime.name.clone(),
+            title: runtime.title.clone(),
             rmux_session: runtime.rmux_session.clone(),
             managed: runtime.managed,
             native_session: runtime.native_session.clone(),
@@ -240,6 +242,11 @@ pub enum Overlay {
         value: String,
     },
     RenameSession {
+        target: SessionTarget,
+        value: String,
+    },
+    /// Free-text display title; the RMUX id is untouched.
+    TitleSession {
         target: SessionTarget,
         value: String,
     },
@@ -701,6 +708,7 @@ impl App {
                 &self.query,
                 &[
                     &item.name,
+                    item.title.as_deref().unwrap_or(""),
                     &item.kind,
                     &item.status,
                     item.project.as_deref().unwrap_or(""),
@@ -1000,6 +1008,7 @@ mod tests {
         RuntimeRecord {
             id: format!("runtime-{name}"),
             name: name.into(),
+            title: None,
             kind: "hermes".into(),
             environment: "mission".into(),
             client: None,

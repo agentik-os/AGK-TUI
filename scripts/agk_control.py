@@ -13,6 +13,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,7 +128,10 @@ def trust_claude_workspace(home: Path, cwd: Path) -> None:
 
 
 def session_detail_lines(row: sqlite3.Row) -> list[str]:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    title = row["title"] if "title" in keys else None
     return [
+        f"Title         {title or '—'}",
         f"Type          {str(row['type']).upper()}",
         f"Status        {str(row['status']).upper()}",
         f"Environment   {str(row['environment']).upper()}",
@@ -511,6 +516,12 @@ class RuntimeRegistry:
             "hermes_profile": "TEXT",
             "command_json": "TEXT NOT NULL DEFAULT '[]'",
             "exit_code": "INTEGER",
+            # Human display title, independent of the RMUX identifier that
+            # scripts address. "manual" titles are never overwritten by
+            # autotitle; "auto" ones are refreshed as the work moves on.
+            "title": "TEXT",
+            "title_source": "TEXT",
+            "title_updated_at": "REAL",
         }
         for name, sql_type in additions.items():
             if name not in columns:
@@ -601,6 +612,28 @@ class RuntimeRegistry:
           view=excluded.view,selected=excluded.selected,filter=excluded.filter,updated_at=excluded.updated_at
         """, (self.env.name, view, selected, query, time.time()))
         self.db.commit()
+
+    def set_title(self, row: sqlite3.Row, title: str | None, source: str = "manual") -> sqlite3.Row:
+        """Set (or clear, with an empty title) the display title of a runtime.
+
+        The RMUX identifier is untouched, so launch scripts and nudges that
+        address the session by name keep working. last_activity is not
+        bumped: titling a session is not activity in it.
+        """
+        if source not in TITLE_SOURCES:
+            raise ValueError(f"title source must be one of {sorted(TITLE_SOURCES)}")
+        text = clean_title(title or "")
+        if (title or "").strip() and not text:
+            raise ValueError("title has no printable characters")
+        self.db.execute(
+            "UPDATE runtime_sessions SET title=?,title_source=?,title_updated_at=? WHERE id=?",
+            (text or None, source if text else None, time.time(), row["id"]),
+        )
+        self.db.commit()
+        updated = self.get(row["id"])
+        self.event(updated, "runtime.titled",  # type: ignore[arg-type]
+                   {"title": text or None, "source": source, "previous": row["title"]})
+        return updated  # type: ignore[return-value]
 
     def rename(self, row: sqlite3.Row, name: str) -> sqlite3.Row:
         if not NAME_RE.fullmatch(name):
@@ -1011,6 +1044,230 @@ def claude_transcript_exists(home: Path, session_id: str) -> bool:
         return any((home / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
     except OSError:
         return False
+
+
+# Session titles ---------------------------------------------------------------
+#
+# A title says what a session is doing ("Rename AGK-TUI sessions"), while the
+# RMUX name stays the stable address scripts use ("claude-x-152603"). Manual
+# titles are kept forever; autotitle fills and refreshes the others from the
+# session's own record (Claude transcript, else its terminal) with a local
+# Ollama model, so no session content leaves the machine.
+
+TITLE_MAX = 60
+TITLE_SOURCES = {"manual", "auto"}
+AUTOTITLE_REFRESH_S = 15 * 60
+AUTOTITLE_STATES = {"running", "working", "idle", "waiting", "attention"}
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,79}$")
+TITLE_PROMPT = (
+    "You name terminal work sessions in a session manager. Read the context and reply with "
+    "only a title of 3 to 7 words (at most 50 characters) saying what the session is working "
+    "on now. When user requests are listed, base the title on the most recent ones: they are "
+    "the current task, and earlier requests or the starting title are only background that may "
+    "be finished. Name the piece of work, not the wording of one message. Write it in English, "
+    "Title Case, with no quotes, no emoji and no trailing period."
+)
+
+
+@dataclass(frozen=True)
+class TitleSource:
+    direct: str | None     # a title to use as is (one the user gave the conversation)
+    context: str           # text for the title model; empty when there is none
+    stamp: float           # when the underlying record last changed
+    fallback: str | None   # used when no model is available
+
+
+def clean_title(value: str) -> str:
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value))
+    text = " ".join(text.split()).strip(" \"'`*#.·:-")
+    if len(text) > TITLE_MAX:
+        text = text[: TITLE_MAX - 1].rstrip() + "…"
+    return text
+
+
+def claude_transcripts(home: Path, session_id: str, command_json: str | None = None) -> list[Path]:
+    """Transcript files for a Claude session, including a CLAUDE_CONFIG_DIR launch."""
+    if not SESSION_ID_RE.fullmatch(session_id or ""):
+        return []
+    roots = [home / ".claude"]
+    try:
+        command = json.loads(command_json or "[]")
+    except (TypeError, ValueError):
+        command = []
+    for item in command if isinstance(command, list) else []:
+        if isinstance(item, str) and item.startswith("CLAUDE_CONFIG_DIR="):
+            roots.insert(0, Path(item.split("=", 1)[1]).expanduser())
+    found: list[Path] = []
+    for root in roots:
+        try:
+            found.extend(path for path in (root / "projects").glob(f"*/{session_id}.jsonl")
+                         if path.is_file())
+        except OSError:
+            continue
+    return found
+
+
+def claude_title_context(path: Path, max_prompts: int = 6) -> tuple[str | None, str | None, list[str]]:
+    """(title the user set with /rename, Claude's own title, user prompts oldest first)."""
+    custom = ai = None
+    prompts: list[str] = []
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if '"custom-title"' not in line and '"ai-title"' not in line and '"user"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            kind = entry.get("type") if isinstance(entry, dict) else None
+            if kind == "custom-title" and entry.get("customTitle"):
+                custom = str(entry["customTitle"])
+            elif kind == "ai-title" and entry.get("aiTitle"):
+                ai = str(entry["aiTitle"])
+            elif kind == "user" and not entry.get("isMeta"):
+                content = (entry.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    content = " ".join(
+                        str(part.get("text") or "") for part in content
+                        if isinstance(part, dict) and part.get("type") == "text")
+                text = " ".join(str(content or "").split())[:400]
+                # Tool results carry no text part; tags are system or command wrappers.
+                if text and not text.startswith("<") and (not prompts or prompts[-1] != text):
+                    prompts.append(text)
+    recent = prompts[-max_prompts:]
+    if prompts and prompts[0] not in recent:
+        recent = [prompts[0], *recent]
+    return custom, ai, recent
+
+
+def title_source(registry: "RuntimeRegistry", row: sqlite3.Row) -> TitleSource:
+    cwd = str(row["cwd"] or "")
+    if row["type"] == "claude" and row["native_session"]:
+        paths = claude_transcripts(registry.env.home, str(row["native_session"]), row["command_json"])
+        if paths:
+            path = max(paths, key=lambda item: item.stat().st_mtime)
+            custom, ai, prompts = claude_title_context(path)
+            stamp = path.stat().st_mtime
+            if custom:
+                return TitleSource(custom, "", stamp, custom)
+            parts = [f"Working folder: {cwd}"]
+            if ai:
+                parts.append(f"Title the conversation got at its start: {ai}")
+            if prompts:
+                parts.append("User requests, oldest first (the last one is the current task):")
+                parts.extend(f"- {prompt}" for prompt in prompts)
+            fallback = ai or (" ".join(prompts[-1].split()[:8]) if prompts else None)
+            return TitleSource(None, "\n".join(parts), stamp, fallback)
+    lines = [line for line in registry.runtime.snapshot(str(row["rmux_session"]), 40) if line.strip()]
+    if not lines or lines[0] == "Runtime unavailable" or lines == ["(no terminal output yet)"]:
+        return TitleSource(None, "", 0.0, None)
+    context = (f"Session type: {row['type']}\nWorking folder: {cwd}\n"
+               "Last lines of its terminal:\n" + "\n".join(lines[-60:]))
+    # A terminal has no change stamp of its own; the refresh interval throttles it.
+    return TitleSource(None, context, time.time(), None)
+
+
+def ollama_url(path: str) -> str:
+    host = os.environ.get("OLLAMA_HOST") or "127.0.0.1:11434"
+    host = host.replace("0.0.0.0", "127.0.0.1")
+    return (host if host.startswith(("http://", "https://")) else f"http://{host}").rstrip("/") + path
+
+
+def _ollama(path: str, body: dict[str, object] | None = None, timeout: float = 5.0) -> dict:
+    request = urllib.request.Request(
+        ollama_url(path), data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (local Ollama)
+        return json.loads(response.read().decode("utf-8"))
+
+
+def title_model() -> str | None:
+    """AGK_TITLE_MODEL, else the smallest local Ollama chat model."""
+    if os.environ.get("AGK_TITLE_MODEL"):
+        return os.environ["AGK_TITLE_MODEL"]
+    try:
+        models = _ollama("/api/tags").get("models", [])
+    except (OSError, ValueError):
+        return None
+    usable = [item for item in models
+              if isinstance(item, dict) and "embed" not in str(item.get("name", "")).lower()]
+    if not usable:
+        return None
+    return str(min(usable, key=lambda item: int(item.get("size") or 0))["name"])
+
+
+def llm_title(context: str, model: str) -> str | None:
+    body: dict[str, object] = {
+        "model": model, "stream": False, "think": False, "keep_alive": "2m",
+        "options": {"temperature": 0.2, "num_predict": 256},
+        "messages": [{"role": "system", "content": TITLE_PROMPT},
+                     {"role": "user", "content": context[-6000:]}],
+    }
+    try:
+        reply = _ollama("/api/chat", body, timeout=180)
+    except urllib.error.HTTPError as error:
+        if error.code != 400:
+            return None
+        body.pop("think")  # models without a thinking switch reject the option
+        try:
+            reply = _ollama("/api/chat", body, timeout=180)
+        except (OSError, ValueError):
+            return None
+    except (OSError, ValueError):
+        return None
+    content = str((reply.get("message") or {}).get("content") or "")
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S)
+    line = next((item.strip() for item in content.splitlines() if item.strip()), "")
+    line = re.sub(r"^(title|titre)\s*:\s*", "", line, flags=re.I)
+    return clean_title(line) or None
+
+
+def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bool = False,
+              refresh: bool = False, dry_run: bool = False, model: str | None = None,
+              now: float | None = None) -> list[tuple[str, str, str | None]]:
+    """Title each row from what it is doing; returns (name, outcome, title).
+
+    Manual titles are kept unless force is set. An auto title is recomputed
+    only when its record changed and at most every AUTOTITLE_REFRESH_S;
+    refresh (or force) skips that throttle.
+    """
+    refresh = refresh or force
+    now = time.time() if now is None else now
+    resolved: list[str | None] = [model] if model else []
+    results: list[tuple[str, str, str | None]] = []
+    for row in rows:
+        name, current = str(row["name"]), row["title"]
+        updated = float(row["title_updated_at"] or 0)
+        if row["title_source"] == "manual" and not force:
+            results.append((name, "manual", current))
+            continue
+        if not refresh and current and now - updated < AUTOTITLE_REFRESH_S:
+            results.append((name, "recent", current))
+            continue
+        source = title_source(registry, row)
+        if not refresh and current and source.stamp <= updated:
+            results.append((name, "unchanged", current))
+            continue
+        title = clean_title(source.direct or "") or None
+        if not title and source.context:
+            if not resolved:
+                resolved.append(title_model())
+            title = llm_title(source.context, resolved[0]) if resolved[0] else None
+        title = title or clean_title(source.fallback or "") or None
+        if not title:
+            results.append((name, "no-context", current))
+            continue
+        if dry_run:
+            results.append((name, "would-title", title))
+            continue
+        if title != current or row["title_source"] != "auto":
+            registry.set_title(row, title, "auto")
+        else:
+            registry.db.execute("UPDATE runtime_sessions SET title_updated_at=? WHERE id=?",
+                                (time.time(), row["id"]))
+            registry.db.commit()
+        results.append((name, "titled", title))
+    return results
 
 
 def launch_command(
@@ -1692,6 +1949,14 @@ def main() -> int:
     purge.add_argument("target")
     purge.add_argument("--yes", action="store_true")
     rename = sub.add_parser("rename"); rename.add_argument("target"); rename.add_argument("name")
+    title_p = sub.add_parser("title", help="show or set a session's display title (the RMUX name is kept)")
+    title_p.add_argument("target"); title_p.add_argument("title", nargs="*")
+    title_p.add_argument("--clear", action="store_true", help="remove the title")
+    auto_p = sub.add_parser("autotitle", help="title sessions from what they are doing (local Ollama)")
+    auto_p.add_argument("targets", nargs="*", help="sessions to title; default: every active one")
+    auto_p.add_argument("--force", action="store_true", help="also replace manual and recent titles")
+    auto_p.add_argument("--dry-run", action="store_true", help="print titles without saving them")
+    auto_p.add_argument("--model", help="Ollama model (default: AGK_TITLE_MODEL, else the smallest local one)")
     fork = sub.add_parser("fork"); fork.add_argument("target"); fork.add_argument("name")
     sub.add_parser("reconcile")
     sub.add_parser("projects"); sub.add_parser("agents"); sub.add_parser("os"); sub.add_parser("mcp"); sub.add_parser("skills"); sub.add_parser("rules"); sub.add_parser("system")
@@ -1703,7 +1968,9 @@ def main() -> int:
         curses.wrapper(tui_v2, registry); return 0
     if args.command in {"status", "sessions"}:
         print(f"AGK-TUI · {env.name.upper()}\nRMUX {run('rmux','-V').stdout.strip()}")
-        for row in registry.rows(): print(f"{row['status']:<12} {row['type']:<9} {row['name']}  {row['project'] or '—'}")
+        for row in registry.rows():
+            label = " · ".join(filter(None, [row["title"], row["project"]])) or "—"
+            print(f"{row['status']:<12} {row['type']:<9} {row['name']:<26} {label}")
         return 0
     if args.command == "doctor": return doctor(env, registry)
     if args.command == "new":
@@ -1771,6 +2038,27 @@ def main() -> int:
         row = registry.restart_frontend(require_runtime(registry, args.target)); print(f"Restarted frontend {row['name']}"); return 0
     if args.command == "rename":
         row = registry.rename(require_runtime(registry, args.target), args.name); print(f"Renamed to {row['name']}"); return 0
+    if args.command == "title":
+        row = require_runtime(registry, args.target)
+        text = " ".join(args.title).strip()
+        if args.clear:
+            registry.set_title(row, None); print(f"Cleared the title of {row['name']}"); return 0
+        if not text:
+            print(row["title"] or "—"); return 0
+        try:
+            row = registry.set_title(row, text)
+        except ValueError as error:
+            print(f"Title not set: {error}", file=sys.stderr); return 1
+        print(f"{row['name']} · {row['title']}"); return 0
+    if args.command == "autotitle":
+        rows = ([require_runtime(registry, target) for target in args.targets] if args.targets
+                else [row for row in registry.rows() if row["status"] in AUTOTITLE_STATES])
+        # Naming sessions asks for a fresh title now; manual ones still need --force.
+        for name, outcome, title in autotitle(registry, rows, force=args.force,
+                                              refresh=bool(args.targets),
+                                              dry_run=args.dry_run, model=args.model):
+            print(f"{outcome:<12} {name:<26} {title or '—'}")
+        return 0
     if args.command == "fork":
         row = registry.fork(require_runtime(registry, args.target), args.name); print(f"Forked {row['name']} from {row['parent_session_id']}"); return 0
     if args.command == "reconcile":
