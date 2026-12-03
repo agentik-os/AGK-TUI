@@ -175,10 +175,10 @@ Supported session kinds are:
 - a normal login shell;
 - Unlock Agent: Hermes on a local, uncensored model (see below).
 
-The list shows the most recently active session first by default, so a
-session that moves rises to the top. **Settings → Sessions → List order**
-(`↑`/`↓`) switches to a fixed order, newest created first, in which sessions
-keep their place. The choice is saved as `session_order=activity|created` in
+The list keeps a fixed order by default, newest created first, so a session
+stays where you left it while it works. **Settings → Sessions → List order**
+(`↑`/`↓`) switches to most recently active first, in which a session that
+moves rises to the top. The choice is saved as `session_order=activity|created` in
 `~/.config/agk/tui.conf`.
 
 On desktop, `1` through `5` are optional direct provider shortcuts only while
@@ -224,26 +224,25 @@ header show, with the RMUX name kept underneath. Titles live in
 - `r` sets a free-text title (spaces and capitals allowed, 60 characters);
   an empty title clears it. `agk title SESSION "Ship the release"` does the
   same from a shell.
-- `a` asks for an automatic title from what the session is doing. It runs
-  `agk autotitle --force SESSION`, so it replaces a title you set by hand
-  too: pressing it is an explicit request. `agk autotitle` titles every
-  active session; name sessions to refresh only those.
+- `a` asks for a new automatic title (`agk autotitle SESSION`). It replaces
+  an auto title only: a title you set by hand is kept (`agk autotitle --force
+  SESSION` replaces it too). `agk autotitle` names every active session that
+  has no title yet; name sessions to retitle only those.
 - `R` still renames the RMUX id itself, for when the address must change.
 
-Auto titles read the session's own record: for Claude Code its transcript
-(a title set with `/rename` is used as is; otherwise the latest requests,
-with Claude's starting title as background), for every other provider the
-last lines of its terminal. A **local Ollama model** writes the title
+**A title is given once and then kept.** Auto titles are short and plain
+(2 to 5 words, such as "AGK-TUI Session Titles") and describe what the
+session was started for: for Claude Code its first requests (a title set with
+`/rename` is used as is and counts as a manual title), for every other
+provider the lines of its terminal when it is first named. Later prompts never
+rename a session. A **local Ollama model** writes the title
 (`AGK_TITLE_MODEL`, else the smallest installed chat model), so no session
 content leaves the machine, unless `OLLAMA_HOST` points at a remote server:
 title requests then send that session context to it. Without Ollama, the
-Claude title or latest request is used. A title you set by hand is never
-replaced by the scheduled or plain `agk autotitle` runs (only `--force`,
-which `a` uses, does). An auto title is recomputed at most every 15 minutes,
-and only when the work moved on: for Claude Code when its transcript changed,
-for other sessions when the text of their terminal changed (an idle terminal
-is not sent to the model again). Naming sessions (`agk autotitle SESSION`,
-or `a`) skips both checks and titles them now. On macOS the bootstrap installs a
+Claude title or first request is used. A title you set by hand (`r`,
+`agk title`, or Claude's `/rename`) is never replaced automatically, by the
+scheduled run, by `a` or by a plain `agk autotitle`; only `--force` does.
+The scheduled run only names sessions that have no title yet. On macOS the bootstrap installs a
 LaunchAgent (`com.agentik.agk-autotitle`, every 10 minutes, log
 `~/Library/Logs/agk-autotitle.log`); skip it with `--no-autotitle`, or manage
 it with `scripts/install-autotitle-agent.sh [--interval S] [--uninstall]`.

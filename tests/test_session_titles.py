@@ -106,7 +106,7 @@ def test_transcripts_reject_glob_ids_and_follow_claude_config_dir(tmp_path):
     assert agk.claude_transcripts(tmp_path, NATIVE, command) == [path]
 
 
-def test_autotitle_uses_the_model_keeps_manual_and_throttles(tmp_path, monkeypatch):
+def test_autotitle_names_once_and_keeps_the_title(tmp_path, monkeypatch):
     registry, _ = _registry(tmp_path, monkeypatch)
     row = _claude(registry, tmp_path)
     manual = registry.set_title(_claude(registry, tmp_path, "claude-x-000001"), "Mine")
@@ -122,9 +122,19 @@ def test_autotitle_uses_the_model_keeps_manual_and_throttles(tmp_path, monkeypat
     titled = registry.get(row["id"])
     assert titled["title_source"] == "auto"
 
-    # Within the refresh window nothing is recomputed, unless asked for.
-    assert agk.autotitle(registry, [titled])[0][1] == "recent"
+    # New prompts never rename it: the title is kept, with no model call.
+    _transcript(tmp_path, [{"type": "user", "message": {"content": "Rename the sessions"}},
+                           {"type": "user", "message": {"content": "Now fix the video export"}}])
+    assert agk.autotitle(registry, [titled]) == [("claude-x-152603", "kept", "Rename Sessions")]
+    assert len(seen) == 1
+    # Asking for it (TUI `a`, or naming the session) gives a new auto title.
     assert agk.autotitle(registry, [titled], refresh=True)[0][1] == "titled"
+    assert len(seen) == 2
+    # The title comes from the first requests, not the latest one.
+    assert seen[1][0].index("Rename the sessions") < seen[1][0].index("Now fix the video export")
+    # refresh alone never replaces a manual title; force does.
+    assert agk.autotitle(registry, [registry.get(manual["id"])], refresh=True)[0] == (
+        "claude-x-000001", "manual", "Mine")
     assert agk.autotitle(registry, [registry.get(manual["id"])], force=True)[0][2] == "Rename Sessions"
 
 
@@ -140,6 +150,20 @@ def test_autotitle_prefers_custom_title_and_falls_back_without_a_model(tmp_path,
     monkeypatch.setattr(agk, "llm_title", lambda *_: (_ for _ in ()).throw(AssertionError("no model call")))
     _transcript(tmp_path, [{"type": "custom-title", "customTitle": "ALTREALITY voice v010"}])
     assert agk.autotitle(registry, [row])[0] == ("claude-x-152603", "titled", "ALTREALITY voice v010")
+    # A Claude /rename is the user's own name: it is kept as a manual title.
+    assert registry.get(row["id"])["title_source"] == "manual"
+
+
+def test_a_claude_rename_replaces_a_kept_auto_title(tmp_path, monkeypatch):
+    registry, _ = _registry(tmp_path, monkeypatch)
+    row = registry.set_title(_claude(registry, tmp_path), "Rename Sessions", "auto")
+    monkeypatch.setattr(agk, "llm_title", lambda *_: (_ for _ in ()).throw(AssertionError("no model call")))
+    _transcript(tmp_path, [{"type": "user", "message": {"content": "go"}}])
+    assert agk.autotitle(registry, [row])[0][1] == "kept"
+    _transcript(tmp_path, [{"type": "custom-title", "customTitle": "My Name"}])
+    assert agk.autotitle(registry, [row]) == [("claude-x-152603", "renamed", "My Name")]
+    stored = registry.get(row["id"])
+    assert (stored["title"], stored["title_source"]) == ("My Name", "manual")
 
 
 def test_autotitle_reads_the_terminal_for_other_sessions(tmp_path, monkeypatch):
@@ -155,7 +179,7 @@ def test_autotitle_reads_the_terminal_for_other_sessions(tmp_path, monkeypatch):
     assert agk.autotitle(empty, [empty.get(row["id"])], refresh=True)[0][1] == "no-context"
 
 
-def test_autotitle_skips_an_unchanged_terminal_after_the_refresh_window(tmp_path, monkeypatch):
+def test_autotitle_keeps_a_terminal_title_when_the_terminal_moves(tmp_path, monkeypatch):
     registry, _ = _registry(tmp_path, monkeypatch, pane="$ make\nbuilt\n")
     row = registry.create(name="agentik-shell-idle", kind="shell", cwd=tmp_path, command=["zsh"])
     monkeypatch.setattr(agk, "title_model", lambda: "tiny")
@@ -163,18 +187,13 @@ def test_autotitle_skips_an_unchanged_terminal_after_the_refresh_window(tmp_path
     monkeypatch.setattr(agk, "llm_title", lambda context, model: calls.append(context) or "Build With Make")
     assert agk.autotitle(registry, [row])[0][1] == "titled"
     titled = registry.get(row["id"])
-    assert titled["title_context_hash"]
 
-    # Past the refresh window, the same terminal text is not sent again.
-    later = float(titled["title_updated_at"]) + agk.AUTOTITLE_REFRESH_S + 1
-    assert agk.autotitle(registry, [titled], now=later)[0][1] == "unchanged"
-    assert len(calls) == 1
-
-    # New output is retitled, and the refresh window still throttles it.
+    # New output, hours later: the title stays and the model is not called.
     moved, _ = _registry(tmp_path, monkeypatch, pane="$ make test\n3 passed\n")
-    assert agk.autotitle(moved, [moved.get(row["id"])])[0][1] == "recent"
-    assert agk.autotitle(moved, [moved.get(row["id"])], now=later)[0][1] == "titled"
-    assert len(calls) == 2
+    later = float(titled["title_updated_at"]) + 24 * 3600
+    assert agk.autotitle(moved, [moved.get(row["id"])], now=later) == [
+        ("agentik-shell-idle", "kept", "Build With Make")]
+    assert len(calls) == 1
 
 
 def test_autotitle_never_overwrites_a_manual_title_saved_during_inference(tmp_path, monkeypatch):
