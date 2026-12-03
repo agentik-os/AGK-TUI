@@ -1,3 +1,4 @@
+mod burst;
 mod data;
 mod input;
 mod model;
@@ -455,6 +456,11 @@ async fn run(
         let mut queued_events = vec![event::read()?];
         while drain_started.elapsed() < INPUT_DRAIN_BUDGET && event::poll(Duration::ZERO)? {
             queued_events.push(event::read()?);
+        }
+        if app.mode == Mode::Terminal && app.focus == Focus::Detail {
+            // A drop or paste the host terminal typed instead of bracketing
+            // reaches the provider as the paste it was (see burst.rs).
+            queued_events = burst::coalesce(queued_events);
         }
 
         for event in queued_events {
