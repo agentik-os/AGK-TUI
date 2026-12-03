@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import curses
+import hashlib
 import json
 import os
 import re
@@ -522,6 +523,9 @@ class RuntimeRegistry:
             "title": "TEXT",
             "title_source": "TEXT",
             "title_updated_at": "REAL",
+            # Hash of the terminal text an auto title was made from, so an
+            # idle terminal is not sent to the model again.
+            "title_context_hash": "TEXT",
         }
         for name, sql_type in additions.items():
             if name not in columns:
@@ -613,23 +617,29 @@ class RuntimeRegistry:
         """, (self.env.name, view, selected, query, time.time()))
         self.db.commit()
 
-    def set_title(self, row: sqlite3.Row, title: str | None, source: str = "manual") -> sqlite3.Row:
+    def set_title(self, row: sqlite3.Row, title: str | None, source: str = "manual", *,
+                  keep_manual: bool = False, context_hash: str | None = None) -> sqlite3.Row | None:
         """Set (or clear, with an empty title) the display title of a runtime.
 
         The RMUX identifier is untouched, so launch scripts and nudges that
         address the session by name keep working. last_activity is not
-        bumped: titling a session is not activity in it.
+        bumped: titling a session is not activity in it. With keep_manual the
+        write is skipped (and None returned) when the stored title is manual,
+        even one saved after row was read.
         """
         if source not in TITLE_SOURCES:
             raise ValueError(f"title source must be one of {sorted(TITLE_SOURCES)}")
         text = clean_title(title or "")
         if (title or "").strip() and not text:
             raise ValueError("title has no printable characters")
-        self.db.execute(
-            "UPDATE runtime_sessions SET title=?,title_source=?,title_updated_at=? WHERE id=?",
-            (text or None, source if text else None, time.time(), row["id"]),
+        cursor = self.db.execute(
+            "UPDATE runtime_sessions SET title=?,title_source=?,title_updated_at=?,title_context_hash=?"
+            " WHERE id=?" + (" AND COALESCE(title_source,'') != 'manual'" if keep_manual else ""),
+            (text or None, source if text else None, time.time(), context_hash, row["id"]),
         )
         self.db.commit()
+        if not cursor.rowcount:
+            return None
         updated = self.get(row["id"])
         self.event(updated, "runtime.titled",  # type: ignore[arg-type]
                    {"title": text or None, "source": source, "previous": row["title"]})
@@ -1052,7 +1062,8 @@ def claude_transcript_exists(home: Path, session_id: str) -> bool:
 # RMUX name stays the stable address scripts use ("claude-x-152603"). Manual
 # titles are kept forever; autotitle fills and refreshes the others from the
 # session's own record (Claude transcript, else its terminal) with a local
-# Ollama model, so no session content leaves the machine.
+# Ollama model, so no session content leaves the machine (unless OLLAMA_HOST
+# names a remote server, which then receives that context).
 
 TITLE_MAX = 60
 TITLE_SOURCES = {"manual", "auto"}
@@ -1075,6 +1086,7 @@ class TitleSource:
     context: str           # text for the title model; empty when there is none
     stamp: float           # when the underlying record last changed
     fallback: str | None   # used when no model is available
+    fingerprint: str | None = None  # hash of a terminal context, which has no stamp
 
 
 def clean_title(value: str) -> str:
@@ -1163,8 +1175,10 @@ def title_source(registry: "RuntimeRegistry", row: sqlite3.Row) -> TitleSource:
         return TitleSource(None, "", 0.0, None)
     context = (f"Session type: {row['type']}\nWorking folder: {cwd}\n"
                "Last lines of its terminal:\n" + "\n".join(lines[-60:]))
-    # A terminal has no change stamp of its own; the refresh interval throttles it.
-    return TitleSource(None, context, time.time(), None)
+    # A terminal has no change stamp of its own: a hash of its text tells
+    # whether it changed, and the refresh interval still throttles it.
+    fingerprint = hashlib.sha256(context.encode("utf-8")).hexdigest()
+    return TitleSource(None, context, time.time(), None, fingerprint)
 
 
 def ollama_url(path: str) -> str:
@@ -1228,8 +1242,8 @@ def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bo
     """Title each row from what it is doing; returns (name, outcome, title).
 
     Manual titles are kept unless force is set. An auto title is recomputed
-    only when its record changed and at most every AUTOTITLE_REFRESH_S;
-    refresh (or force) skips that throttle.
+    only when its record changed (transcript stamp, or terminal text hash)
+    and at most every AUTOTITLE_REFRESH_S; refresh (or force) skips both.
     """
     refresh = refresh or force
     now = time.time() if now is None else now
@@ -1245,7 +1259,9 @@ def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bo
             results.append((name, "recent", current))
             continue
         source = title_source(registry, row)
-        if not refresh and current and source.stamp <= updated:
+        changed = (source.fingerprint != row["title_context_hash"] if source.fingerprint
+                   else source.stamp > updated)
+        if not refresh and current and not changed:
             results.append((name, "unchanged", current))
             continue
         title = clean_title(source.direct or "") or None
@@ -1260,12 +1276,21 @@ def autotitle(registry: "RuntimeRegistry", rows: list[sqlite3.Row], *, force: bo
         if dry_run:
             results.append((name, "would-title", title))
             continue
+        # Inference takes seconds: a manual title saved meanwhile wins
+        # unless force was asked for.
         if title != current or row["title_source"] != "auto":
-            registry.set_title(row, title, "auto")
+            saved = registry.set_title(row, title, "auto", keep_manual=not force,
+                                       context_hash=source.fingerprint)
         else:
-            registry.db.execute("UPDATE runtime_sessions SET title_updated_at=? WHERE id=?",
-                                (time.time(), row["id"]))
+            saved = registry.db.execute(
+                "UPDATE runtime_sessions SET title_updated_at=?,title_context_hash=? WHERE id=?"
+                + ("" if force else " AND COALESCE(title_source,'') != 'manual'"),
+                (time.time(), source.fingerprint, row["id"])).rowcount
             registry.db.commit()
+        if not saved:
+            fresh = registry.get(row["id"])
+            results.append((name, "manual", fresh["title"]) if fresh else (name, "missing", None))
+            continue
         results.append((name, "titled", title))
     return results
 
@@ -2041,7 +2066,8 @@ def main() -> int:
     if args.command == "title":
         row = require_runtime(registry, args.target)
         text = " ".join(args.title).strip()
-        if args.clear:
+        # An explicit empty title clears it; no title at all shows it.
+        if args.clear or (args.title and not text):
             registry.set_title(row, None); print(f"Cleared the title of {row['name']}"); return 0
         if not text:
             print(row["title"] or "—"); return 0

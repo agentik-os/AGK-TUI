@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import plistlib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "scripts" / "agk_control.py"
@@ -148,3 +153,90 @@ def test_autotitle_reads_the_terminal_for_other_sessions(tmp_path, monkeypatch):
 
     empty, _ = _registry(tmp_path, monkeypatch, pane="")
     assert agk.autotitle(empty, [empty.get(row["id"])], refresh=True)[0][1] == "no-context"
+
+
+def test_autotitle_skips_an_unchanged_terminal_after_the_refresh_window(tmp_path, monkeypatch):
+    registry, _ = _registry(tmp_path, monkeypatch, pane="$ make\nbuilt\n")
+    row = registry.create(name="agentik-shell-idle", kind="shell", cwd=tmp_path, command=["zsh"])
+    monkeypatch.setattr(agk, "title_model", lambda: "tiny")
+    calls = []
+    monkeypatch.setattr(agk, "llm_title", lambda context, model: calls.append(context) or "Build With Make")
+    assert agk.autotitle(registry, [row])[0][1] == "titled"
+    titled = registry.get(row["id"])
+    assert titled["title_context_hash"]
+
+    # Past the refresh window, the same terminal text is not sent again.
+    later = float(titled["title_updated_at"]) + agk.AUTOTITLE_REFRESH_S + 1
+    assert agk.autotitle(registry, [titled], now=later)[0][1] == "unchanged"
+    assert len(calls) == 1
+
+    # New output is retitled, and the refresh window still throttles it.
+    moved, _ = _registry(tmp_path, monkeypatch, pane="$ make test\n3 passed\n")
+    assert agk.autotitle(moved, [moved.get(row["id"])])[0][1] == "recent"
+    assert agk.autotitle(moved, [moved.get(row["id"])], now=later)[0][1] == "titled"
+    assert len(calls) == 2
+
+
+def test_autotitle_never_overwrites_a_manual_title_saved_during_inference(tmp_path, monkeypatch):
+    registry, _ = _registry(tmp_path, monkeypatch)
+    row = _claude(registry, tmp_path)
+    _transcript(tmp_path, [{"type": "user", "message": {"content": "Rename the sessions"}}])
+    monkeypatch.setattr(agk, "title_model", lambda: "tiny")
+
+    def slow_model(context, model):
+        # Another connection saves a manual title while the model runs.
+        other = agk.RuntimeRegistry(registry.env)
+        other.set_title(other.get(row["id"]), "Mine")
+        return "Rename Sessions"
+
+    monkeypatch.setattr(agk, "llm_title", slow_model)
+    assert agk.autotitle(registry, [row]) == [("claude-x-152603", "manual", "Mine")]
+    stored = registry.get(row["id"])
+    assert (stored["title"], stored["title_source"]) == ("Mine", "manual")
+    # The same guard covers a re-stamp of an unchanged auto title.
+    registry.set_title(stored, "Rename Sessions", "auto")
+    stale = registry.get(row["id"])
+    assert agk.autotitle(registry, [stale], refresh=True)[0] == ("claude-x-152603", "manual", "Mine")
+    # --force is an explicit request and still replaces it.
+    assert agk.autotitle(registry, [registry.get(row["id"])], force=True)[0] == (
+        "claude-x-152603", "titled", "Rename Sessions")
+    assert registry.get(row["id"])["title_source"] == "auto"
+
+
+def test_title_command_clears_on_an_explicit_empty_title(tmp_path, monkeypatch, capsys):
+    registry, _ = _registry(tmp_path, monkeypatch)
+    row = registry.set_title(_claude(registry, tmp_path), "Ship it")
+    monkeypatch.setattr(agk.Environment, "current", lambda: registry.env)
+    monkeypatch.setattr(agk.RuntimeRegistry, "reconcile", lambda self: (0, []))
+
+    monkeypatch.setattr(sys, "argv", ["agk", "title", row["name"]])
+    assert agk.main() == 0
+    assert capsys.readouterr().out.strip() == "Ship it"  # no title argument shows it
+
+    monkeypatch.setattr(sys, "argv", ["agk", "title", row["name"], ""])
+    assert agk.main() == 0
+    assert registry.get(row["id"])["title"] is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("plutil"), reason="macOS LaunchAgent")
+def test_autotitle_agent_installer_escapes_paths_in_the_plist(tmp_path):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    log = tmp_path / "launchctl.log"
+    (stub / "launchctl").write_text(f'#!/bin/sh\necho "$@" >> "{log}"\nexit 1\n', encoding="utf-8")
+    (stub / "launchctl").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = home / "Tools & <Apps>" / "bin"
+    env = {**os.environ, "HOME": str(home), "PATH": f"{stub}:{os.environ['PATH']}"}
+    subprocess.run(["bash", str(ROOT / "scripts/install-autotitle-agent.sh"), "--bin-dir", str(bin_dir)],
+                   env=env, check=True, capture_output=True)
+    agents = home / "Library/LaunchAgents"
+    plist = agents / "com.agentik.agk-autotitle.plist"
+    with plist.open("rb") as handle:
+        data = plistlib.load(handle)
+    assert data["ProgramArguments"] == [f"{bin_dir}/agk", "autotitle"]
+    assert data["EnvironmentVariables"]["PATH"].startswith(f"{bin_dir}:")
+    assert [item.name for item in agents.iterdir()] == [plist.name]  # no temp file left
+    # The installed agent is unloaded only after the new plist validated.
+    assert log.read_text(encoding="utf-8").splitlines()[0].startswith("bootout ")

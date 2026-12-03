@@ -944,7 +944,9 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             }
             KeyCode::Enter => {
                 let title = value.trim().to_owned();
-                if target.title.as_deref().unwrap_or("") == title {
+                // Saving an unchanged title still makes it manual, so an auto
+                // title the user accepts is never replaced afterwards.
+                if title.is_empty() && target.title.is_none() {
                     Action::None
                 } else {
                     Action::SetTitle { target, title }
@@ -1730,6 +1732,34 @@ mod tests {
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Char('a')), true),
             Action::AutoTitle { target }
+        );
+    }
+
+    #[test]
+    fn accepting_an_unchanged_title_saves_it_as_manual() {
+        let mut app = app();
+        add_session(&mut app);
+        let mut target = app.current_session_target().unwrap();
+
+        // Nothing to save: no title, and none typed.
+        handle_key(&mut app, key(KeyCode::Char('r')), true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+
+        // An automatic title kept as is is still saved, so it becomes manual.
+        target.title = Some("Auto Picked Title".into());
+        app.overlay = Overlay::TitleSession {
+            value: "Auto Picked Title".into(),
+            target: target.clone(),
+        };
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::SetTitle {
+                target,
+                title: "Auto Picked Title".into()
+            }
         );
     }
 
