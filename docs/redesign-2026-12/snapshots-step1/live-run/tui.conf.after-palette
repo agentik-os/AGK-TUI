@@ -1,0 +1,17 @@
+# AGK native TUI preferences
+theme=agentik-light
+colors=auto
+split_preview=true
+refresh_ms=1000
+session_order=created
+hide_list_while_typing=false
+custom_background=#0C0E12
+custom_surface=#171B22
+custom_text=#EFF2F7
+custom_muted=#919AAA
+custom_accent=#8B7CF6
+custom_border=#464E5E
+custom_success=#44BE85
+custom_warning=#E2AF58
+custom_error=#E76070
+custom_info=#5BA9F4

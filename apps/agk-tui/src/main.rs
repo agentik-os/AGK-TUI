@@ -1,6 +1,8 @@
 mod burst;
 mod data;
 mod input;
+mod keymap;
+mod layout;
 mod model;
 mod paste;
 mod selection;
@@ -55,8 +57,10 @@ const PREVIEW_REFRESH_TIME: Duration = Duration::from_millis(100);
 /// Preview cadence while the Sessions list, not the provider, has focus.
 const PREVIEW_IDLE_REFRESH_TIME: Duration = Duration::from_millis(250);
 const FOOTER_CONTEXT_REFRESH_TIME: Duration = Duration::from_millis(250);
+/// Registry refresh cadence. `refresh_ms` in tui.conf is accepted and
+/// ignored; the background refresh is automatic.
+const REGISTRY_REFRESH_TIME: Duration = Duration::from_millis(1000);
 const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
-const DOUBLE_TAB_TIME: Duration = Duration::from_millis(320);
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
 /// Consecutive failed refreshes before the RMUX connection is rebuilt.
 const RECONNECT_AFTER_FAILURES: u32 = 3;
@@ -322,6 +326,8 @@ fn pane_facts() -> Option<std::collections::HashMap<String, data::PaneFacts>> {
 struct RefreshOutcome {
     snapshot: data::RegistrySnapshot,
     pane_facts: std::collections::HashMap<String, data::PaneFacts>,
+    /// Git branch by working directory, for the pane header.
+    branches: std::collections::HashMap<String, String>,
     newest_buffer: Option<terminal::BufferStamp>,
     /// Text of `newest_buffer`, read here so the UI task never runs `rmux`.
     newest_text: Option<String>,
@@ -346,6 +352,9 @@ fn read_refresh(
     // Without fresh facts the modes are unknown, which reads as "plain pane".
     let pane_facts = pane_facts().unwrap_or_default();
     data::apply_pane_facts(&mut snapshot, &pane_facts, unix_now());
+    // The pane header shows the branch of the session's directory; reading
+    // `.git/HEAD` belongs here, off the UI thread.
+    let branches = data::cwd_branches(&snapshot.runtimes);
     let newest_buffer = terminal::newest_buffer();
     let newest_text = newest_buffer
         .as_ref()
@@ -354,6 +363,7 @@ fn read_refresh(
     RefreshOutcome {
         snapshot,
         pane_facts,
+        branches,
         newest_buffer,
         newest_text,
     }
@@ -372,13 +382,15 @@ struct FooterContext {
 /// every disk and spawning `git` costs up to a second; the UI only sends the
 /// context when it changes and copies the latest snapshot when it is ready.
 struct FooterWorker {
-    context: mpsc::Sender<FooterContext>,
+    /// `None` pauses the worker: host metrics are read only while Settings
+    /// is open.
+    context: mpsc::Sender<Option<FooterContext>>,
     latest: Arc<Mutex<Option<system_info::FooterSnapshot>>>,
 }
 
 impl FooterWorker {
     fn start() -> Self {
-        let (context, requests) = mpsc::channel::<FooterContext>();
+        let (context, requests) = mpsc::channel::<Option<FooterContext>>();
         let latest = Arc::new(Mutex::new(None));
         let published = Arc::clone(&latest);
         std::thread::Builder::new()
@@ -393,7 +405,7 @@ impl FooterWorker {
                             while let Ok(newer) = requests.try_recv() {
                                 next = newer;
                             }
-                            current = Some(next);
+                            current = next;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -441,7 +453,6 @@ async fn run(
     let mut status_since = Instant::now();
     let mut last_preview_refresh = Instant::now() - PREVIEW_REFRESH_TIME;
     let mut last_footer_refresh = Instant::now() - FOOTER_CONTEXT_REFRESH_TIME;
-    let mut last_tab_at: Option<Instant> = None;
     let mut preview_refresh_requested = true;
     let mut rendered_layout = None;
     let mut refresh_failures = 0u32;
@@ -453,6 +464,9 @@ async fn run(
     // to the real clipboard itself. The buffer present at startup is old.
     let mut seen_buffer = terminal::newest_buffer();
     let open_request = open_request_path();
+    // Row ages are whole minutes; one redraw when the minute turns keeps
+    // them true on an idle screen without drawing on every tick.
+    let mut drawn_minute = age_minute(unix_now());
 
     'event_loop: loop {
         if app.status != observed_status {
@@ -464,9 +478,8 @@ async fn run(
             observed_status = None;
             dirty = true;
         }
-        let refresh_interval = Duration::from_millis(app.preferences.refresh_ms.max(100));
         if refresh_job.is_none()
-            && (refresh_requested || last_refresh.elapsed() >= refresh_interval)
+            && (refresh_requested || last_refresh.elapsed() >= REGISTRY_REFRESH_TIME)
         {
             // The live list is one fast RPC; the slow disk and CLI reads run
             // on the blocking pool and are applied when they finish.
@@ -526,8 +539,17 @@ async fn run(
             match job.await {
                 Ok(outcome) => {
                     refresh_failures = 0;
-                    app.pane_facts = outcome.pane_facts;
-                    app.set_snapshot(outcome.snapshot);
+                    if app.pane_facts != outcome.pane_facts {
+                        app.pane_facts = outcome.pane_facts;
+                        dirty = true;
+                    }
+                    if app.cwd_branches != outcome.branches {
+                        app.cwd_branches = outcome.branches;
+                        dirty = true;
+                    }
+                    if app.set_snapshot(outcome.snapshot) {
+                        dirty = true;
+                    }
                     let resolution = pending_session
                         .as_ref()
                         .map(|pending| resolve_pending_session(app, pending, Instant::now()));
@@ -537,6 +559,7 @@ async fn run(
                             enter_terminal,
                         }) => {
                             pending_session = None;
+                            dirty = true;
                             if enter_terminal {
                                 app.mode = Mode::Terminal;
                                 app.focus = Focus::Detail;
@@ -580,7 +603,6 @@ async fn run(
             }
             manual_refresh_in_flight = false;
             last_refresh = Instant::now();
-            dirty = true;
         }
 
         if let Some(path) = open_request.as_deref()
@@ -617,11 +639,13 @@ async fn run(
             shown_title = Some(title);
         }
 
-        if last_footer_refresh.elapsed() >= FOOTER_CONTEXT_REFRESH_TIME {
-            let context = footer_context_of(app);
-            if footer_context.as_ref() != Some(&context) {
-                let _ = footer.context.send(context.clone());
-                footer_context = Some(context);
+        // Entering or leaving Settings is sent at once; context changes
+        // inside Settings are throttled.
+        let settings_toggled = footer_context.is_some() != (app.view == View::Settings);
+        if settings_toggled || last_footer_refresh.elapsed() >= FOOTER_CONTEXT_REFRESH_TIME {
+            if let Some(request) = footer_request(app, footer_context.as_ref()) {
+                let _ = footer.context.send(request.clone());
+                footer_context = request;
             }
             last_footer_refresh = Instant::now();
         }
@@ -633,8 +657,8 @@ async fn run(
         let layout = (
             app.mode,
             app.view,
-            app.expanded,
             app.preferences.split_preview,
+            app.preferences.hide_list_while_typing,
             size.width,
             size.height,
         );
@@ -649,8 +673,10 @@ async fn run(
             rendered_layout = Some(layout);
             dirty = true;
         }
-        if app.mode == Mode::Terminal {
-            let pane = ui::terminal_preview_area(size, app.expanded);
+        if app.view == View::Sessions {
+            // One geometry for preview and typing: the rmux window is sized
+            // to exactly the pane the renderer draws.
+            let pane = frame_layout_of(app, size).pane;
             app.preview_width = pane.width;
             app.preview_height = pane.height;
         }
@@ -686,7 +712,14 @@ async fn run(
             preview_cache.clear();
             dirty = true;
         }
-        if dirty || grid_capture_pending || app.selecting() {
+        let minute = age_minute(unix_now());
+        if minute != drawn_minute {
+            drawn_minute = minute;
+            if app.view == View::Sessions {
+                dirty = true;
+            }
+        }
+        if needs_draw(dirty, grid_capture_pending, app.selecting()) {
             let frame = terminal.draw(|frame| ui::draw(frame, app, preview_cache.view()))?;
             if grid_capture_pending || app.selecting() {
                 app.preview_grid = app
@@ -718,10 +751,6 @@ async fn run(
             if !typed.is_empty() && typed_character(&event).is_none() {
                 send_typed(rmux, app, &mut preview_cache, &mut typed).await;
             }
-            let mut terminal_action = None;
-            if !matches!(&event, Event::Key(key) if accepts_key(key) && key.code == KeyCode::Tab) {
-                last_tab_at = None;
-            }
             if let Event::Mouse(mouse) = &event
                 && let Some(wheel) = program_wheel(app, mouse)
             {
@@ -752,118 +781,40 @@ async fn run(
             }
             if app.mode == Mode::Terminal {
                 match &event {
-                    Event::Key(key) if accepts_key(key) && terminal_returns_to_control(key) => {
-                        app.mode = Mode::Control;
-                        app.view = View::Sessions;
-                        app.focus = Focus::List;
-                        app.expanded = false;
-                        app.scroll_preview_live();
-                        preview_cache.invalidate_layout();
-                        preview_refresh_requested = true;
-                        continue;
-                    }
-                    Event::Key(key) if accepts_key(key) && key.code == KeyCode::Tab => {
-                        let double = register_tab(&mut last_tab_at, Instant::now());
-                        let _ = session_tab(app, true, double);
-                        preview_cache.invalidate_layout();
-                        preview_refresh_requested = true;
-                        continue;
-                    }
-                    Event::Key(key)
-                        if accepts_key(key)
-                            && app.focus == Focus::Detail
-                            && !program_owns_screen(app)
-                            && terminal_scroll_key(app, key) =>
-                    {
-                        preview_refresh_requested = true;
-                        continue;
-                    }
-                    Event::Key(key)
-                        if accepts_key(key)
-                            && app.focus == Focus::List
-                            && terminal_sidebar_control_key(key) =>
-                    {
-                        // The visible sidebar remains the Sessions control
-                        // surface while a provider owns the right pane. Route
-                        // its actions through the normal dispatcher so n/x/r
-                        // cannot be swallowed by terminal input handling.
-                        app.mode = Mode::Control;
-                        app.view = View::Sessions;
-                        app.expanded = false;
-                        let size = terminal.size()?;
-                        let detail_available = app.current_session().is_some();
-                        terminal_action = Some(input::handle_key_for_layout(
-                            app,
-                            *key,
-                            detail_available,
-                            density(size.width, size.height) == Density::Compact,
-                        ));
-                        preview_cache.clear();
-                        preview_refresh_requested = true;
-                    }
-                    Event::Key(key)
-                        if accepts_key(key)
-                            && app.focus == Focus::List
-                            && terminal_top_nav_key(app, key) =>
-                    {
-                        preview_cache.clear();
-                        preview_refresh_requested = true;
-                        continue;
-                    }
-                    Event::Key(key) if accepts_key(key) && app.focus == Focus::List => {
-                        let selected_before = app.selected_session_name().map(str::to_owned);
-                        if terminal_sidebar_key(app, key)
-                            && selected_before.as_deref() != app.selected_session_name()
-                        {
-                            preview_cache.clear();
+                    Event::Key(key) if accepts_key(key) => match typing_key_route(app, key) {
+                        TypingKey::LeaveTyping => {
+                            leave_typing(app);
+                            preview_cache.invalidate_layout();
                             preview_refresh_requested = true;
+                            continue;
                         }
-                        continue;
-                    }
+                        TypingKey::Scroll => {
+                            preview_refresh_requested = true;
+                            continue;
+                        }
+                        TypingKey::Forward => {}
+                    },
                     Event::Mouse(mouse) => {
                         let size = terminal.size()?;
-                        match ui::terminal_focus_at(size, app.expanded, mouse.column, mouse.row) {
-                            Some(Focus::List) => {
-                                let selected_before =
-                                    app.selected_session_name().map(str::to_owned);
-                                app.expanded = false;
-                                app.focus = Focus::List;
-                                match mouse.kind {
-                                    MouseEventKind::ScrollUp => {
-                                        for _ in 0..3 {
-                                            app.select_previous();
-                                        }
-                                    }
-                                    MouseEventKind::ScrollDown => {
-                                        for _ in 0..3 {
-                                            app.select_next();
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                if selected_before.as_deref() != app.selected_session_name() {
-                                    preview_cache.clear();
-                                    preview_refresh_requested = true;
-                                }
+                        match typing_mouse(app, mouse, size) {
+                            TypingMouse::Ignore => continue,
+                            TypingMouse::LeftTyping => {
+                                preview_cache.clear();
+                                preview_cache.invalidate_layout();
+                                preview_refresh_requested = true;
                                 continue;
                             }
-                            Some(Focus::Detail) => {
-                                app.focus = Focus::Detail;
-                                match mouse.kind {
-                                    MouseEventKind::ScrollUp => {
-                                        app.scroll_preview_up(3);
-                                        preview_refresh_requested = true;
-                                        continue;
-                                    }
-                                    MouseEventKind::ScrollDown => {
-                                        app.scroll_preview_down(3);
-                                        preview_refresh_requested = true;
-                                        continue;
-                                    }
-                                    _ => {}
-                                }
+                            TypingMouse::Switched => {
+                                preview_cache.clear();
+                                preview_cache.invalidate_layout();
+                                preview_refresh_requested = true;
+                                continue;
                             }
-                            Some(Focus::Nav) | None => continue,
+                            TypingMouse::Scrolled => {
+                                preview_refresh_requested = true;
+                                continue;
+                            }
+                            TypingMouse::Forward => {}
                         }
                     }
                     Event::Resize(_, _) => {
@@ -873,7 +824,9 @@ async fn run(
                     }
                     _ => {}
                 }
-                if terminal_action.is_none() && app.focus == Focus::Detail {
+                // Every other key, Tab and ctrl-r included, goes to the
+                // provider. Ctrl-g is the only key AGK keeps while typing.
+                {
                     if app.preview_scroll > 0 {
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
@@ -889,24 +842,29 @@ async fn run(
                             Some("Provider pane is not ready; that input was not delivered".into());
                     }
                 }
-                if terminal_action.is_none() {
-                    continue;
-                }
+                continue;
             }
 
             let detail_available = detail_available(app);
             let preview_scroll_before = app.preview_scroll;
             let selected_session_before = app.selected_session_name().map(str::to_owned);
-            let action = if let Some(action) = terminal_action {
-                action
-            } else {
+            let action = {
                 match event {
                     Event::Mouse(mouse) => {
-                        let outcome = handle_mouse(app, mouse, terminal.size()?);
+                        let size = terminal.size()?;
+                        let outcome = handle_mouse(app, mouse, size);
                         if outcome.preview_scrolled {
                             preview_refresh_requested = true;
                         }
-                        if outcome.activate_session {
+                        if let Some(key) = outcome.key {
+                            // A second click acts exactly like its key.
+                            input::handle_key_for_layout(
+                                app,
+                                key,
+                                detail_available,
+                                density(size.width, size.height) == Density::Compact,
+                            )
+                        } else if outcome.activate_session {
                             Action::EnterTerminal
                         } else {
                             Action::None
@@ -915,10 +873,10 @@ async fn run(
                     Event::Key(key)
                         if accepts_key(&key)
                             && key.code == KeyCode::Tab
-                            && app.view == View::Sessions =>
+                            && app.view == View::Sessions
+                            && !app.overlay.is_open() =>
                     {
-                        let double = register_tab(&mut last_tab_at, Instant::now());
-                        if session_tab(app, detail_available, double) {
+                        if session_tab(app, detail_available) {
                             Action::EnterTerminal
                         } else {
                             Action::None
@@ -999,6 +957,7 @@ async fn run(
                         Ok(message) => {
                             app.session_origin = None;
                             app.status = Some(format!("{message} · opening provider terminal…"));
+                            app.mark_pending(&name, "starting");
                             pending_session = Some(PendingSession::created(name));
                             refresh_requested = true;
                         }
@@ -1055,6 +1014,7 @@ async fn run(
                 },
                 Action::AutoTitle { target } => match spawn_auto_title(&target) {
                     Ok(()) => {
+                        app.mark_pending(&target.name, "titling");
                         app.status = Some(format!(
                             "Titling {} from its work (local model); it appears on the next refresh",
                             target.name
@@ -1128,6 +1088,40 @@ fn footer_context_of(app: &App) -> FooterContext {
         runtimes: app.snapshot.runtimes.len(),
         directory: footer_directory(app),
     }
+}
+
+/// What to send the footer worker, if anything: the context while Settings
+/// is open, `None` (pause) once it closes.
+fn footer_request(app: &App, previous: Option<&FooterContext>) -> Option<Option<FooterContext>> {
+    if app.view == View::Settings {
+        let context = footer_context_of(app);
+        (previous != Some(&context)).then_some(Some(context))
+    } else {
+        previous.is_some().then_some(None)
+    }
+}
+
+/// The whole minute of a unix time; the session ages change only when it
+/// does.
+fn age_minute(now: f64) -> u64 {
+    (now.max(0.0) / 60.0) as u64
+}
+
+/// Draw only when something on screen changed, while a grid capture for
+/// copy is pending, or while the pointer is selecting.
+fn needs_draw(dirty: bool, grid_capture_pending: bool, selecting: bool) -> bool {
+    dirty || grid_capture_pending || selecting
+}
+
+fn frame_layout_of(app: &App, size: ratatui::layout::Size) -> layout::FrameLayout {
+    layout::frame_layout(
+        size,
+        app.view,
+        app.mode,
+        app.focus,
+        app.preferences.split_preview,
+        app.preferences.hide_list_while_typing,
+    )
 }
 
 fn footer_model_usage(app: &App) -> Option<&data::ModelUsageRecord> {
@@ -2514,68 +2508,247 @@ fn copy_to_clipboard(app: &mut App, text: &str, verb: &str) {
 struct MouseOutcome {
     preview_scrolled: bool,
     activate_session: bool,
+    /// A key the click stands for: a second click on the selected row is
+    /// Enter, so it goes through the same dispatch as the key.
+    key: Option<KeyEvent>,
 }
 
+fn enter_key() -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+}
+
+/// Mouse handling in LIST mode. Every target comes from `frame_layout`,
+/// `header_hits` and the list offset the renderer wrote back.
 fn handle_mouse(
     app: &mut App,
     mouse: MouseEvent,
     terminal_size: ratatui::layout::Size,
 ) -> MouseOutcome {
     let mut outcome = MouseOutcome::default();
-    if !matches!(
+    let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+    let wheel = matches!(
         mouse.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-    ) && !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-    {
+    );
+    if !click && !wheel {
         return outcome;
     }
-    if let Some(focus) = ui::focus_at(app, terminal_size, mouse.column, mouse.row) {
-        // The top navigation is a direct horizontal axis, never a focus stop.
-        // Panel focus remains stable when the user merely clicks its chrome.
-        if focus != Focus::Nav {
-            app.focus = focus;
-            outcome.activate_session = app.view == View::Sessions
-                && focus == Focus::Detail
-                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+    let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+    if app.overlay.is_open() {
+        if click {
+            let area = ratatui::layout::Rect::new(0, 0, terminal_size.width, terminal_size.height);
+            if let Some((_, index)) = ui::overlay_rows(area, app)
+                .into_iter()
+                .find(|(rect, _)| rect.contains(point))
+            {
+                if ui::overlay_selected(app) == Some(index) {
+                    outcome.key = Some(enter_key());
+                } else {
+                    ui::set_overlay_selected(app, index);
+                }
+            }
         }
+        return outcome;
     }
-    match mouse.kind {
-        MouseEventKind::ScrollUp if app.focus == Focus::List => {
-            for _ in 0..3 {
-                app.select_previous();
+    let frame = frame_layout_of(app, terminal_size);
+    if mouse.row == frame.header.y {
+        if click {
+            let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
+                .into_iter()
+                .find(|(range, _)| range.contains(&mouse.column));
+            if let Some((_, top)) = hit {
+                app.set_top_view(top);
+            } else if frame.compact {
+                app.focus = Focus::List;
             }
         }
-        MouseEventKind::ScrollDown if app.focus == Focus::List => {
-            for _ in 0..3 {
-                app.select_next();
+        return outcome;
+    }
+    if frame.list.width > 0 && frame.list.contains(point) {
+        app.focus = Focus::List;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                for _ in 0..3 {
+                    app.select_previous();
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                for _ in 0..3 {
+                    app.select_next();
+                }
+            }
+            _ => {
+                let rows = ui::list_rows(app, frame.list);
+                let (len, current) = if app.view == View::Settings {
+                    (model::SettingsSection::ALL.len(), app.settings_section)
+                } else {
+                    (app.visible_len(), app.selected)
+                };
+                if let Some(index) = layout::row_at(
+                    rows,
+                    mouse.row,
+                    app.list_offset.get(),
+                    ui::list_row_height(app),
+                )
+                .filter(|index| *index < len)
+                {
+                    if index == current {
+                        outcome.key = Some(enter_key());
+                    } else {
+                        app.select_index(index);
+                    }
+                }
             }
         }
-        MouseEventKind::ScrollUp if app.view == View::Sessions => {
-            app.scroll_preview_up(3);
-            outcome.preview_scrolled = true;
+        return outcome;
+    }
+    if frame.detail.width > 0 && frame.detail.contains(point) {
+        app.focus = Focus::Detail;
+        outcome.activate_session = click && app.view == View::Sessions;
+        match mouse.kind {
+            MouseEventKind::ScrollUp if app.view == View::Sessions => {
+                app.scroll_preview_up(3);
+                outcome.preview_scrolled = true;
+            }
+            MouseEventKind::ScrollDown if app.view == View::Sessions => {
+                app.scroll_preview_down(3);
+                outcome.preview_scrolled = true;
+            }
+            MouseEventKind::ScrollUp => app.detail_scroll = app.detail_scroll.saturating_sub(3),
+            MouseEventKind::ScrollDown => {
+                app.detail_scroll = app.detail_scroll.saturating_add(3);
+            }
+            _ => {}
         }
-        MouseEventKind::ScrollDown if app.view == View::Sessions => {
-            app.scroll_preview_down(3);
-            outcome.preview_scrolled = true;
-        }
-        MouseEventKind::ScrollUp => app.detail_scroll = app.detail_scroll.saturating_sub(3),
-        MouseEventKind::ScrollDown => app.detail_scroll = app.detail_scroll.saturating_add(3),
-        _ => {}
     }
     outcome
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypingMouse {
+    /// Nothing to do with this event.
+    Ignore,
+    /// Typing ended (a header click).
+    LeftTyping,
+    /// A row click switched to another session and stayed in typing.
+    Switched,
+    /// The pane history scrolled.
+    Scrolled,
+    /// The event belongs to the provider.
+    Forward,
+}
+
+/// Leaves typing exactly as Ctrl-g does.
+fn leave_typing(app: &mut App) {
+    app.mode = Mode::Control;
+    app.view = View::Sessions;
+    app.focus = Focus::List;
+    app.expanded = false;
+    app.scroll_preview_live();
+}
+
+/// Mouse handling while typing.
+fn typing_mouse(
+    app: &mut App,
+    mouse: &MouseEvent,
+    terminal_size: ratatui::layout::Size,
+) -> TypingMouse {
+    let frame = frame_layout_of(app, terminal_size);
+    let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+    let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+    if mouse.row == frame.header.y {
+        if !click {
+            return TypingMouse::Ignore;
+        }
+        let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
+            .into_iter()
+            .find(|(range, _)| range.contains(&mouse.column));
+        if hit.is_none() && !frame.compact {
+            return TypingMouse::Ignore;
+        }
+        leave_typing(app);
+        if let Some((_, top)) = hit {
+            app.set_top_view(top);
+        }
+        return TypingMouse::LeftTyping;
+    }
+    if frame.list.width > 0 && frame.list.contains(point) {
+        match mouse.kind {
+            // A stray wheel over the list must not end typing or move the
+            // session the keys go to; Ctrl-g, a header click or a row click
+            // are the deliberate ways.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => TypingMouse::Ignore,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let rows = ui::list_rows(app, frame.list);
+                let Some(index) = layout::row_at(
+                    rows,
+                    mouse.row,
+                    app.list_offset.get(),
+                    ui::list_row_height(app),
+                )
+                .filter(|index| *index < app.visible_len()) else {
+                    return TypingMouse::Ignore;
+                };
+                let before = app.selected;
+                if index == before {
+                    return TypingMouse::Ignore;
+                }
+                app.select_index(index);
+                if enter_selected_terminal(app) {
+                    TypingMouse::Switched
+                } else {
+                    // The same refusals as Enter apply; typing stays on the
+                    // session it was on.
+                    app.select_index(before);
+                    TypingMouse::Ignore
+                }
+            }
+            _ => TypingMouse::Ignore,
+        }
+    } else if frame.pane.contains(point) {
+        app.focus = Focus::Detail;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                app.scroll_preview_up(3);
+                TypingMouse::Scrolled
+            }
+            MouseEventKind::ScrollDown => {
+                app.scroll_preview_down(3);
+                TypingMouse::Scrolled
+            }
+            _ => TypingMouse::Forward,
+        }
+    } else {
+        TypingMouse::Ignore
+    }
 }
 
 fn accepts_key(key: &KeyEvent) -> bool {
     matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
 }
 
-fn terminal_returns_to_control(key: &KeyEvent) -> bool {
-    key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypingKey {
+    LeaveTyping,
+    Scroll,
+    Forward,
 }
 
-fn terminal_sidebar_control_key(key: &KeyEvent) -> bool {
-    (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('n' | 'x' | 'r' | 'q')))
-        || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r'))
+/// Where a key goes while typing. Ctrl-g is the only key AGK keeps; the
+/// history keys move the local mirror; everything else, Tab and ctrl-r
+/// included, goes to the provider.
+fn typing_key_route(app: &mut App, key: &KeyEvent) -> TypingKey {
+    if terminal_returns_to_control(key) {
+        TypingKey::LeaveTyping
+    } else if !program_owns_screen(app) && terminal_scroll_key(app, key) {
+        TypingKey::Scroll
+    } else {
+        TypingKey::Forward
+    }
+}
+
+fn terminal_returns_to_control(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// `~/.local/state/agk/open-request-<tty>` for the terminal AGK runs in, if it has one.
@@ -2629,8 +2802,19 @@ fn enter_selected_terminal(app: &mut App) -> bool {
             Some("This session is running AGK; recursive terminal mode is disabled".into());
         return false;
     }
-    if !app.current_session().is_some_and(|runtime| runtime.live) {
-        app.status = Some("This provider terminal is not live; press R to restart it".into());
+    if let Some(runtime) = app.current_session().filter(|runtime| !runtime.live) {
+        app.status = Some(
+            if runtime.native_session.is_some() {
+                "This session has ended; press Enter to resume it"
+            } else {
+                "This session has ended; archive it with x"
+            }
+            .into(),
+        );
+        return false;
+    }
+    if app.current_session().is_none() {
+        app.status = Some("No session selected".into());
         return false;
     }
     app.mode = Mode::Terminal;
@@ -2641,64 +2825,15 @@ fn enter_selected_terminal(app: &mut App) -> bool {
     true
 }
 
-fn register_tab(last_tab_at: &mut Option<Instant>, now: Instant) -> bool {
-    let double =
-        last_tab_at.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_TAB_TIME);
-    *last_tab_at = (!double).then_some(now);
-    double
-}
-
-/// Returns true when the provider pane owns input after the transition.
-fn session_tab(app: &mut App, detail_available: bool, double: bool) -> bool {
-    if double && detail_available {
-        app.expanded = true;
-        app.focus = Focus::Detail;
-        return true;
-    }
-    if app.expanded {
-        app.expanded = false;
-        app.focus = Focus::List;
-        return false;
-    }
+/// A single Tab on the Sessions list enters the pane. Returns true when
+/// the provider pane owns input after the transition.
+fn session_tab(app: &mut App, detail_available: bool) -> bool {
     app.focus = if app.focus == Focus::List && detail_available {
         Focus::Detail
     } else {
         Focus::List
     };
     app.focus == Focus::Detail
-}
-
-fn terminal_sidebar_key(app: &mut App, key: &KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.select_previous();
-            true
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            app.select_next();
-            true
-        }
-        KeyCode::Enter => {
-            app.expanded = false;
-            app.focus = Focus::Detail;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Left/right stays the global top-menu axis while the session sidebar owns
-/// focus. Provider input keeps both arrows untouched when the live pane owns
-/// focus, so shell and editor cursor movement remains native.
-fn terminal_top_nav_key(app: &mut App, key: &KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Left => app.previous_view(),
-        KeyCode::Right => app.next_view(),
-        _ => return false,
-    }
-    app.mode = Mode::Control;
-    app.expanded = false;
-    true
 }
 
 fn terminal_scroll_key(app: &mut App, key: &KeyEvent) -> bool {
@@ -2836,26 +2971,50 @@ mod tests {
     }
 
     #[test]
-    fn terminal_single_tab_only_alternates_panels_and_double_tab_expands() {
+    fn tab_in_typing_reaches_the_agent() {
         let mut app = App::new(Preferences::default());
-        app.mode = Mode::Terminal;
-        app.focus = Focus::Detail;
-
-        assert!(!session_tab(&mut app, true, false));
-        assert_eq!(app.focus, Focus::List);
-        assert!(!app.expanded);
-
-        assert!(session_tab(&mut app, true, false));
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("live", true)],
+            ..RegistrySnapshot::default()
+        });
+        // In the list a single Tab enters the pane; there is no double Tab.
+        app.focus = Focus::List;
+        assert!(session_tab(&mut app, true));
         assert_eq!(app.focus, Focus::Detail);
+        assert!(!session_tab(&mut app, true));
         assert!(!app.expanded);
-
-        assert!(session_tab(&mut app, true, true));
-        assert_eq!(app.focus, Focus::Detail);
-        assert!(app.expanded);
-
-        assert!(!session_tab(&mut app, true, false));
-        assert_eq!(app.focus, Focus::List);
-        assert!(!app.expanded);
+        assert!(enter_selected_terminal(&mut app));
+        for key in [
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(
+                typing_key_route(&mut app, &key),
+                TypingKey::Forward,
+                "{key:?}"
+            );
+        }
+        assert_eq!(
+            typing_key_route(
+                &mut app,
+                &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
+            ),
+            TypingKey::LeaveTyping
+        );
+        app.preview_height = 20;
+        assert_eq!(
+            typing_key_route(
+                &mut app,
+                &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)
+            ),
+            TypingKey::Scroll
+        );
+        assert_eq!(app.mode, Mode::Terminal);
     }
 
     #[test]
@@ -2867,10 +3026,19 @@ mod tests {
         });
         app.focus = Focus::List;
 
-        assert!(session_tab(&mut app, true, false));
+        assert!(session_tab(&mut app, true));
         assert!(enter_selected_terminal(&mut app));
         assert_eq!(app.focus, Focus::Detail);
         assert_eq!(app.mode, Mode::Terminal);
+    }
+
+    fn click(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     #[test]
@@ -2882,116 +3050,372 @@ mod tests {
         });
         let size = ratatui::layout::Size::new(90, 24);
 
-        let pane = handle_mouse(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 50,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
-            size,
-        );
+        let pane = handle_mouse(&mut app, click(50, 10), size);
         assert_eq!(app.focus, Focus::Detail);
         assert!(pane.activate_session);
 
+        // Row 1 is blank: a click there changes nothing.
         app.focus = Focus::List;
-        let nav = handle_mouse(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 2,
-                row: 1,
-                modifiers: KeyModifiers::NONE,
-            },
-            size,
-        );
+        let blank = handle_mouse(&mut app, click(2, 1), size);
         assert_eq!(app.focus, Focus::List);
-        assert!(!nav.activate_session);
+        assert!(!blank.activate_session);
     }
 
     #[test]
-    fn only_two_rapid_consecutive_tabs_form_a_double_tab() {
-        let started = Instant::now();
-        let mut previous = None;
-        assert!(!register_tab(&mut previous, started));
-        assert!(register_tab(
-            &mut previous,
-            started + DOUBLE_TAB_TIME.saturating_sub(Duration::from_millis(1))
-        ));
-        assert!(previous.is_none());
-        assert!(!register_tab(
-            &mut previous,
-            started + DOUBLE_TAB_TIME + Duration::from_millis(10)
-        ));
-        assert!(!register_tab(
-            &mut previous,
-            started + DOUBLE_TAB_TIME.saturating_mul(3)
-        ));
+    fn click_maps_rows_and_view_names() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let hits = layout::header_hits(120, View::Sessions, false);
+        assert_eq!(
+            hits.iter()
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>(),
+            [7..15, 18..26, 29..36]
+        );
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: (0..20)
+                .map(|index| runtime(&format!("s{index:02}"), true))
+                .collect(),
+            ..RegistrySnapshot::default()
+        });
+        // Header names switch views; Library opens at its last section.
+        handle_mouse(&mut app, click(30, 0), size);
+        assert_eq!(app.view, View::Agents);
+        handle_mouse(&mut app, click(8, 0), size);
+        assert_eq!(app.view, View::Sessions);
+        // Rows are two lines; the renderer's offset shifts the mapping.
+        app.list_offset.set(3);
+        let outcome = handle_mouse(&mut app, click(5, 2 + 2 * 2), size);
+        assert_eq!(app.selected, 5);
+        assert_eq!(outcome.key, None);
+        // A second click on the selected row stands for Enter.
+        let outcome = handle_mouse(&mut app, click(5, 2 + 2 * 2 + 1), size);
+        assert_eq!(outcome.key, Some(enter_key()));
+        assert_eq!(
+            layout::row_at(ratatui::layout::Rect::new(0, 2, 49, 26), 7, 3, 2),
+            Some(5)
+        );
     }
 
-    #[test]
-    fn terminal_sidebar_selects_a_session_then_returns_to_direct_input() {
+    fn ctrl_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
+    }
+
+    /// Typing on the first live session, as after Enter.
+    fn typing_app() -> App {
         let mut app = App::new(Preferences::default());
         app.set_snapshot(RegistrySnapshot {
             runtimes: vec![runtime("one", true), runtime("two", true)],
             ..RegistrySnapshot::default()
         });
-        app.focus = Focus::List;
+        assert!(enter_selected_terminal(&mut app));
+        app
+    }
 
-        assert!(terminal_sidebar_key(
-            &mut app,
-            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+    /// Rewritten: the sidebar actions are reached with Ctrl-g, then the key.
+    #[test]
+    fn terminal_sidebar_routes_session_actions_out_of_provider_input() {
+        let plain = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        let mut app = typing_app();
+        for character in ['n', 'x', 'r', 'q', 'a', 'R'] {
+            assert_eq!(
+                typing_key_route(&mut app, &plain(character)),
+                TypingKey::Forward
+            );
+        }
+        for (character, expected) in [
+            ('n', "NewKind"),
+            ('x', "ConfirmClose"),
+            ('r', "TitleSession"),
+            ('R', "RenameSession"),
+            ('q', "ConfirmQuit"),
+        ] {
+            let mut app = typing_app();
+            assert_eq!(
+                typing_key_route(&mut app, &ctrl_g()),
+                TypingKey::LeaveTyping
+            );
+            leave_typing(&mut app);
+            input::handle_key_for_layout(&mut app, plain(character), true, false);
+            assert!(
+                format!("{:?}", app.overlay).starts_with(expected),
+                "{character}"
+            );
+        }
+        let mut app = typing_app();
+        leave_typing(&mut app);
+        assert!(matches!(
+            input::handle_key_for_layout(&mut app, plain('a'), true, false),
+            Action::AutoTitle { .. }
         ));
+        assert_eq!(
+            input::handle_key_for_layout(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                true,
+                false
+            ),
+            Action::Reload
+        );
+    }
+
+    /// Rewritten: Ctrl-g, then the arrows move across the three views.
+    #[test]
+    fn terminal_sidebar_arrows_move_the_global_top_menu_without_a_middle_step() {
+        let mut app = typing_app();
+        leave_typing(&mut app);
+        assert_eq!(
+            (app.mode, app.view, app.focus),
+            (Mode::Control, View::Sessions, Focus::List)
+        );
+        let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        input::handle_key_for_layout(&mut app, arrow(KeyCode::Right), true, false);
+        assert_eq!((app.view, app.focus), (View::Projects, Focus::List));
+        input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
+        assert_eq!(app.view, View::Sessions);
+        input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
+        assert_eq!(app.view, View::Agents);
+        // A view name clicked while typing leaves typing and switches.
+        let mut app = typing_app();
+        let size = ratatui::layout::Size::new(120, 30);
+        assert_eq!(
+            typing_mouse(&mut app, &click(30, 0), size),
+            TypingMouse::LeftTyping
+        );
+        assert_eq!((app.mode, app.view), (Mode::Control, View::Agents));
+    }
+
+    /// Rewritten: Ctrl-g, ↓ selects, Enter returns to direct input.
+    #[test]
+    fn terminal_sidebar_selects_a_session_then_returns_to_direct_input() {
+        let mut app = typing_app();
+        leave_typing(&mut app);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        input::handle_key_for_layout(&mut app, key(KeyCode::Down), true, false);
         assert_eq!(app.selected_session_name(), Some("two"));
-        assert!(terminal_sidebar_key(
-            &mut app,
-            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-        ));
-        assert_eq!(app.focus, Focus::Detail);
+        assert_eq!(
+            input::handle_key_for_layout(&mut app, key(KeyCode::Enter), true, false),
+            Action::EnterTerminal
+        );
+        assert!(enter_selected_terminal(&mut app));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::Detail));
         assert!(!app.expanded);
     }
 
     #[test]
-    fn terminal_sidebar_routes_session_actions_out_of_provider_input() {
-        for character in ['n', 'x', 'r', 'q'] {
-            assert!(terminal_sidebar_control_key(&KeyEvent::new(
-                KeyCode::Char(character),
-                KeyModifiers::NONE,
-            )));
-        }
-        assert!(terminal_sidebar_control_key(&KeyEvent::new(
-            KeyCode::Char('r'),
-            KeyModifiers::CONTROL,
-        )));
-        assert!(!terminal_sidebar_control_key(&KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-        )));
+    fn a_row_click_while_typing_switches_session_and_stays_typing() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![
+                runtime("one", true),
+                runtime("two", true),
+                runtime("off", false),
+            ],
+            ..RegistrySnapshot::default()
+        });
+        // Rows sort by name here: off, one, two.
+        assert!(app.select_session_by_name("one"));
+        assert!(enter_selected_terminal(&mut app));
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 6), size),
+            TypingMouse::Switched
+        );
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.selected_session_name(), Some("two"));
+        // A session that is not live is refused and the selection stays.
+        let before = app.selected;
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 2), size),
+            TypingMouse::Ignore
+        );
+        assert_eq!(app.selected, before);
+        assert_eq!(app.mode, Mode::Terminal);
+        // A header click leaves typing and opens that view.
+        assert_eq!(
+            typing_mouse(&mut app, &click(19, 0), size),
+            TypingMouse::LeftTyping
+        );
+        assert_eq!(app.mode, Mode::Control);
+        assert_eq!(app.view, View::Projects);
     }
 
     #[test]
-    fn terminal_sidebar_arrows_move_the_global_top_menu_without_a_middle_step() {
+    fn a_library_click_with_a_filter_lands_on_the_row_drawn() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let size = ratatui::layout::Size::new(120, 30);
         let mut app = App::new(Preferences::default());
-        app.mode = Mode::Terminal;
-        app.view = View::Sessions;
-        app.focus = Focus::List;
+        app.set_snapshot(RegistrySnapshot {
+            mcp_servers: (0..32)
+                .map(|index| data::CapabilityRecord {
+                    name: format!("server-{index:02}"),
+                    sources: vec!["Claude".into()],
+                    transport: "stdio".into(),
+                    status: "configured".into(),
+                    toolkits: Vec::new(),
+                })
+                .collect(),
+            ..RegistrySnapshot::default()
+        });
+        app.set_view(View::Mcp);
+        app.query = "server-1".into();
+        app.reset_selection();
+        let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app, ui::SessionPreview::Unavailable(None)))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row_text = |y: u16| {
+            (0..size.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let y_of = |needle: &str| (0..size.height).find(|y| row_text(*y).contains(needle));
+        // The filter is drawn as the first list row, the items under it.
+        let filter = y_of("/server-1").expect("the inline filter row");
+        let eleven = y_of("server-11").expect("server-11 is drawn");
+        assert_eq!(
+            eleven,
+            filter + 2,
+            "server-10 then server-11 under the filter"
+        );
+        // A click on the filter row selects nothing.
+        handle_mouse(&mut app, click(5, filter), size);
+        assert_eq!(app.selected, 0);
+        // A click on the row that reads server-11 selects server-11.
+        handle_mouse(&mut app, click(5, eleven), size);
+        assert_eq!(
+            app.current_mcp().map(|record| record.name.as_str()),
+            Some("server-11")
+        );
+    }
 
-        assert!(terminal_top_nav_key(
-            &mut app,
-            &KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)
-        ));
-        assert_eq!(app.mode, Mode::Control);
-        assert_eq!(app.view, View::Projects);
-        assert_eq!(app.focus, Focus::List);
+    #[test]
+    fn the_wheel_over_the_list_never_ends_typing_or_switches_session() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: (0..8)
+                .map(|index| runtime(&format!("s{index}"), true))
+                .collect(),
+            ..RegistrySnapshot::default()
+        });
+        assert!(app.select_session_by_name("s1"));
+        assert!(enter_selected_terminal(&mut app));
+        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+            assert_eq!(
+                typing_mouse(&mut app, &mouse(kind, 5, 6), size),
+                TypingMouse::Ignore
+            );
+            assert_eq!(app.mode, Mode::Terminal);
+            assert_eq!(app.selected_session_name(), Some("s1"));
+        }
+    }
 
-        app.mode = Mode::Terminal;
-        assert!(terminal_top_nav_key(
+    #[test]
+    fn an_expired_pending_mark_redraws_an_unchanged_snapshot() {
+        let mut app = App::new(Preferences::default());
+        let snapshot = RegistrySnapshot {
+            runtimes: vec![runtime("one", true)],
+            ..RegistrySnapshot::default()
+        };
+        assert!(app.set_snapshot(snapshot.clone()));
+        // A `starting` mark on a session that is already live is dropped by
+        // the next snapshot, even an identical one, and that row changes.
+        app.pending_marks.insert(
+            "one".into(),
+            model::PendingMark {
+                word: "starting",
+                since: Instant::now(),
+                title_before: None,
+            },
+        );
+        assert!(app.set_snapshot(snapshot.clone()));
+        assert!(app.pending_marks.is_empty());
+        assert!(!app.set_snapshot(snapshot));
+        assert_eq!(age_minute(119.0), 1);
+        assert_eq!(age_minute(120.0), 2);
+    }
+
+    #[test]
+    fn agk_host_session_is_never_mirrored_or_entered() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("one", true), runtime("agk", true)],
+            ..RegistrySnapshot::default()
+        });
+        let host = app.snapshot.runtimes[1].rmux_session.clone();
+        app.current_rmux_session = Some(host);
+        assert!(enter_selected_terminal(&mut app));
+        // A click on the host row while typing is refused.
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 4), size),
+            TypingMouse::Ignore
+        );
+        assert_eq!(app.selected, 0);
+        app.mode = Mode::Control;
+        app.select_next();
+        assert!(!enter_selected_terminal(&mut app));
+        assert!(!preview_is_visible(&app) || app.selected_is_current_rmux_session());
+        let action = input::handle_key_for_layout(
             &mut app,
-            &KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)
-        ));
-        assert_eq!(app.view, View::Sessions);
-        assert_eq!(app.mode, Mode::Control);
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            true,
+            false,
+        );
+        assert_eq!(action, Action::None);
+        assert!(!app.overlay.is_open());
+    }
+
+    #[test]
+    fn refresh_ms_is_accepted_ignored_and_preserved() {
+        assert_eq!(REGISTRY_REFRESH_TIME, Duration::from_millis(1000));
+        let path = std::env::temp_dir().join(format!("agk-refresh-{}.conf", std::process::id()));
+        std::fs::write(&path, "theme=ares\nrefresh_ms=250\n").unwrap();
+        let preferences = Preferences::load_from(&path).unwrap();
+        assert_eq!(preferences.refresh_ms, 250);
+        preferences.save_to(&path).unwrap();
+        let reloaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(reloaded.refresh_ms, 250);
+        assert_eq!(reloaded.theme, theme::Theme::HermesDark);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn host_metrics_are_read_only_while_settings_is_open() {
+        let mut app = App::new(Preferences::default());
+        assert_eq!(footer_request(&app, None), None);
+        app.set_view(View::Settings);
+        let Some(Some(context)) = footer_request(&app, None) else {
+            panic!("entering Settings sends the context at once");
+        };
+        assert_eq!(footer_request(&app, Some(&context)), None);
+        app.close_settings();
+        assert_eq!(footer_request(&app, Some(&context)), Some(None));
+        assert_eq!(footer_request(&app, None), None);
+    }
+
+    #[test]
+    fn draw_happens_only_when_dirty() {
+        assert!(!needs_draw(false, false, false));
+        assert!(needs_draw(true, false, false));
+        assert!(needs_draw(false, true, false));
+        assert!(needs_draw(false, false, true));
+        let mut app = App::new(Preferences::default());
+        let snapshot = RegistrySnapshot {
+            runtimes: vec![runtime("one", true)],
+            ..RegistrySnapshot::default()
+        };
+        assert!(app.set_snapshot(snapshot.clone()));
+        let counts = app.counts;
+        app.counts.working = 99;
+        assert!(!app.set_snapshot(snapshot));
+        assert_eq!(
+            app.counts.working, 99,
+            "an identical snapshot leaves the cache alone"
+        );
+        app.counts = counts;
     }
 
     #[test]

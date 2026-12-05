@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 3
+
+ ● Fix Stripe webhook retries               now
+   claude · mbc-api · working
+ ○ Ship Dusty 1.2 release notes              2m
+   claude · dusty · complete
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  New session                               │
+ │                                            │
+ │  Agent                                     │
+ │   h   Hermes                        ready  │
+ │   x   Codex                         ready  │
+ │   c   Claude                        ready  │
+ │   o   OpenCode              not installed  │
+ │   r   OpenRouter           setup required  │
+ │   t   Terminal                login shell  │
+ │   u   Unlock Agent        local, no cloud  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+
+
+
+
+
+ LIST  ↑↓ or letter picks agent   ⏎ next

@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 3  ○ 0
+
+ ● agktest                                  now
+   agk-tui · AGK-TUI · working
+ ● dummy-a                                  now
+   sleep · AGK-TUI · working
+ ● dummy-b                                  now
+   shell · AGK-TUI · working
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ LIST  ⏎ type   n new

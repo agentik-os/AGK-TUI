@@ -1782,3 +1782,41 @@ fn session_titles_are_read_when_the_registry_has_them() {
     assert_eq!(plain.title, None);
     assert_eq!(plain.display_name(), "operator-plain");
 }
+
+#[test]
+fn session_branches_are_read_from_the_repository_containing_the_cwd() {
+    let temp = TempDir::new().unwrap();
+    write(
+        temp.path().join("repo/.git/HEAD"),
+        "ref: refs/heads/feature/y\n",
+    );
+    fs::create_dir_all(temp.path().join("repo/src/deep")).unwrap();
+    fs::create_dir_all(temp.path().join("plain")).unwrap();
+    let runtime = |name: &str, cwd: PathBuf, live: bool, native: Option<&str>| {
+        serde_json::from_value::<data::RuntimeRecord>(serde_json::json!({
+            "id": name, "name": name, "kind": "claude", "environment": "operator",
+            "client": null, "project": null, "mission": null,
+            "native_session": native, "rmux_session": name,
+            "cwd": cwd.display().to_string(), "status": "interrupted",
+            "created_at": 1.0, "last_activity": 1.0, "tokens": 0,
+            "managed": true, "live": live,
+        }))
+        .unwrap()
+    };
+    let deep = temp.path().join("repo/src/deep");
+    let runtimes = vec![
+        runtime("in-repo", deep.clone(), false, Some("native-1")),
+        runtime("outside", temp.path().join("plain"), true, None),
+    ];
+    let branches = data::cwd_branches(&runtimes);
+    assert_eq!(
+        branches
+            .get(&deep.display().to_string())
+            .map(String::as_str),
+        Some("feature/y")
+    );
+    assert_eq!(branches.len(), 1);
+    // Enter resumes only a session that is not live and has a provider session.
+    assert!(runtimes[0].resumable());
+    assert!(!runtimes[1].resumable());
+}

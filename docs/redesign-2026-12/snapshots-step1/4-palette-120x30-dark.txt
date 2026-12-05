@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                      ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   claude · mbc-api ·│                                                                            │
+ ○ Ship Dusty 1.2 rel│  › ▌Search sessions, actions, views, themes, settings                      │
+   claude · dusty · c│                                                                            │
+ ● AGK-TUI input thre│  This session · Ship Dusty 1.2 release notes                               │
+   codex · AGK-TUI · │   Set title…                                                            r  │
+ ● Nova episode 4 sho│   Auto-title with the local model                                       a  │
+   hermes · altrealit│   Rename session id…                                                    R  │
+ ○ Sort Agentik and M│   Close and archive…                                                    x  │
+   claude · email · i│   Open and type                                                         ⏎  │
+ ● video-ops mirror c│                                                                            │
+   codex · video-ops │  Create                                                                    │
+ ○ Wave 3 checkpoint │   New session…                                                          n  │
+   hermes · Agentik-H│                                                                            │
+ ○ unlock-notes      │  Go to                                                                     │
+   unlock · ~ · idle │   Sessions                                                              1  │
+ ⊘ Raycast audio rout│   Projects                                                              2  │
+   claude · raycast ·│   Library                                                               3  │
+                     │   Library: Agents                                                          │
+                     │   Library: OS                                                              │
+                     │   Library: MCP                                                             │
+                     │   Library: Skills                                                          │
+                     │   Library: Rules                                                           │
+                     │   Settings                                                              ,  │
+                     │                                                                            │
+                     ╰────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close

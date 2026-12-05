@@ -110,6 +110,13 @@ impl RuntimeRecord {
     pub fn display_name(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.name)
     }
+
+    /// True when Enter resumes this session: it is not live and it has a
+    /// provider session to resume. The row, the pane line and Enter all use
+    /// this one rule, so a hint never promises what Enter refuses.
+    pub fn resumable(&self) -> bool {
+        !self.live && self.native_session.is_some()
+    }
 }
 
 /// Token accounting for one model/provider pair. Cache and reasoning tokens
@@ -3033,6 +3040,31 @@ fn git_branch(git: &Path) -> Option<String> {
         Some(branch) => Some(branch.to_owned()),
         None => Some(format!("detached {}", head.get(..7)?)),
     }
+}
+
+/// The branch checked out in the repository that contains `directory`,
+/// read from the nearest `.git` up the tree without starting git.
+pub fn branch_containing(directory: &Path) -> Option<String> {
+    directory
+        .ancestors()
+        .find_map(git_directory)
+        .and_then(|git| git_branch(&git))
+}
+
+/// The branch of every distinct working directory in `runtimes`. Runs in
+/// the background refresh; directories outside a repository are left out.
+pub fn cwd_branches(runtimes: &[RuntimeRecord]) -> HashMap<String, String> {
+    let mut branches = HashMap::new();
+    for runtime in runtimes {
+        let cwd = runtime.cwd.trim();
+        if cwd.is_empty() || branches.contains_key(cwd) {
+            continue;
+        }
+        if let Some(branch) = branch_containing(Path::new(cwd)) {
+            branches.insert(cwd.to_owned(), branch);
+        }
+    }
+    branches
 }
 
 /// Adds detected projects that the control registry does not already own.

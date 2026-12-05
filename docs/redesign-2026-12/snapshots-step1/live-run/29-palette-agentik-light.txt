@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● agktest                                   now │ dummy-a  dummy-a · feat/redesign-2                    preview · 69×25
+   agk-tui · AGK-TUI · working                   │
+ ● dummy-a                                   now │
+   sleep · AGK-TUI · working                     │
+ ● dummy-b                                   now │
+   shell · AGK-TUI · working                     │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands        Theme saved: Agentik Light

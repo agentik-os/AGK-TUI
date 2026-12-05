@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library   Settings                                           ● 4 working   ○ 3 idle   OLED
+
+ Appearance             │ Theme
+ Providers              │
+ Sessions               │  Auto
+ Runtime                │  Dark
+ System                 │  Light
+ Help                   │  Custom
+ About                  │
+                        │ Warm paper neutrals with one blue accent.
+                        │ Uses the terminal background with themed content and controls.
+                        │ Terminal · background #F6F5F3 · light · colour depth auto (24-bit)
+                        │ Older themes stay in the command palette (ctrl-p).
+                        │ Saved theme
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+
+ LIST  ↑↓ row   ←→ change   ⏎ save   esc revert and close   C customize   D depth

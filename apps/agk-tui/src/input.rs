@@ -1,7 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
-    model::{App, Focus, Overlay, SessionKind, SessionTarget, SettingsSection, View},
+    keymap::{self, Cmd},
+    model::{
+        App, Focus, Overlay, SESSIONS_ROWS, SessionKind, SessionTarget, SettingsSection, View,
+    },
     theme::{CustomColors, RgbColor, Theme},
 };
 
@@ -48,106 +51,205 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaletteCommand {
     Open(View),
+    OpenLibrary,
     OpenSettings(SettingsSection),
+    Keys,
+    Title,
+    AutoTitle,
+    RenameId,
+    Close,
+    OpenSession,
     NewSession,
     TogglePreview,
+    HideList,
+    ListOrder,
+    Theme(Theme),
+    ColorDepth,
     Refresh,
+    Reload,
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaletteItem {
-    pub label: &'static str,
+    /// The group label drawn above the first item of a group.
+    pub group: String,
+    pub label: String,
+    /// Shortcut column, taken from the keymap table.
     pub hint: &'static str,
     pub command: PaletteCommand,
 }
 
-const PALETTE_ITEMS: [PaletteItem; 14] = [
+fn item(
+    group: &str,
+    label: impl Into<String>,
+    cmd: Option<Cmd>,
+    command: PaletteCommand,
+) -> PaletteItem {
     PaletteItem {
-        label: "Open Sessions",
-        hint: "1",
-        command: PaletteCommand::Open(View::Sessions),
-    },
-    PaletteItem {
-        label: "Open Projects & Missions",
-        hint: "2",
-        command: PaletteCommand::Open(View::Projects),
-    },
-    PaletteItem {
-        label: "Open Agents",
-        hint: "3",
-        command: PaletteCommand::Open(View::Agents),
-    },
-    PaletteItem {
-        label: "Open Agentik OS",
-        hint: "4",
-        command: PaletteCommand::Open(View::Os),
-    },
-    PaletteItem {
-        label: "Open MCP servers",
-        hint: "5",
-        command: PaletteCommand::Open(View::Mcp),
-    },
-    PaletteItem {
-        label: "Open Skills",
-        hint: "6",
-        command: PaletteCommand::Open(View::Skills),
-    },
-    PaletteItem {
-        label: "Open Rules",
-        hint: "7",
-        command: PaletteCommand::Open(View::Rules),
-    },
-    PaletteItem {
-        label: "Open Settings",
-        hint: "8",
-        command: PaletteCommand::Open(View::Settings),
-    },
-    PaletteItem {
-        label: "Open System Settings",
-        hint: "s",
-        command: PaletteCommand::OpenSettings(SettingsSection::System),
-    },
-    PaletteItem {
-        label: "Open Help",
-        hint: "?",
-        command: PaletteCommand::OpenSettings(SettingsSection::Help),
-    },
-    PaletteItem {
-        label: "New session",
-        hint: "n",
-        command: PaletteCommand::NewSession,
-    },
-    PaletteItem {
-        label: "Toggle live preview",
-        hint: "v",
-        command: PaletteCommand::TogglePreview,
-    },
-    PaletteItem {
-        label: "Refresh registries",
-        hint: "r",
-        command: PaletteCommand::Refresh,
-    },
-    PaletteItem {
-        label: "Detach AGK",
-        hint: "q",
-        command: PaletteCommand::Quit,
-    },
-];
+        group: group.to_owned(),
+        label: label.into(),
+        hint: cmd.and_then(keymap::key_for).unwrap_or(""),
+        command,
+    }
+}
 
-pub fn palette_items(query: &str) -> Vec<PaletteItem> {
+/// Every palette command available now, filtered by `query`. The list is
+/// built from state already in memory; nothing is read.
+pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    if app.view == View::Sessions
+        && let Some(runtime) = app.current_session()
+    {
+        let group = format!("This session · {}", runtime.display_name());
+        items.extend([
+            item(
+                &group,
+                "Set title…",
+                Some(Cmd::Title),
+                PaletteCommand::Title,
+            ),
+            item(
+                &group,
+                "Auto-title with the local model",
+                Some(Cmd::AutoTitle),
+                PaletteCommand::AutoTitle,
+            ),
+            item(
+                &group,
+                "Rename session id…",
+                Some(Cmd::RenameId),
+                PaletteCommand::RenameId,
+            ),
+            item(
+                &group,
+                "Close and archive…",
+                Some(Cmd::Close),
+                PaletteCommand::Close,
+            ),
+            item(
+                &group,
+                "Open and type",
+                Some(Cmd::Open),
+                PaletteCommand::OpenSession,
+            ),
+        ]);
+    }
+    let create = match app.project_origin() {
+        Some(origin) => format!("New session in {}…", origin.project),
+        None => "New session…".to_owned(),
+    };
+    items.push(item(
+        "Create",
+        create,
+        Some(Cmd::New),
+        PaletteCommand::NewSession,
+    ));
+    items.extend([
+        item(
+            "Go to",
+            "Sessions",
+            Some(Cmd::ViewSessions),
+            PaletteCommand::Open(View::Sessions),
+        ),
+        item(
+            "Go to",
+            "Projects",
+            Some(Cmd::ViewProjects),
+            PaletteCommand::Open(View::Projects),
+        ),
+        item(
+            "Go to",
+            "Library",
+            Some(Cmd::ViewLibrary),
+            PaletteCommand::OpenLibrary,
+        ),
+    ]);
+    for section in View::LIBRARY {
+        items.push(item(
+            "Go to",
+            format!("Library: {}", section.label()),
+            None,
+            PaletteCommand::Open(section),
+        ));
+    }
+    items.extend([
+        item(
+            "Go to",
+            "Settings",
+            Some(Cmd::Settings),
+            PaletteCommand::Open(View::Settings),
+        ),
+        item(
+            "Go to",
+            "Health",
+            Some(Cmd::Health),
+            PaletteCommand::OpenSettings(SettingsSection::System),
+        ),
+        item("Go to", "Keys", Some(Cmd::Keys), PaletteCommand::Keys),
+        item(
+            "View",
+            "Toggle preview",
+            Some(Cmd::TogglePreview),
+            PaletteCommand::TogglePreview,
+        ),
+        item(
+            "View",
+            "Hide list while typing",
+            Some(Cmd::HideList),
+            PaletteCommand::HideList,
+        ),
+        item(
+            "View",
+            format!(
+                "List order: {}",
+                match app.preferences.session_order.toggled() {
+                    crate::theme::SessionOrder::Created => "fixed",
+                    crate::theme::SessionOrder::Activity => "by activity",
+                }
+            ),
+            None,
+            PaletteCommand::ListOrder,
+        ),
+    ]);
+    for theme in Theme::ALL {
+        items.push(item(
+            "Theme",
+            format!("Theme: {}", theme.name()),
+            None,
+            PaletteCommand::Theme(theme),
+        ));
+    }
+    items.extend([
+        item(
+            "Colour depth",
+            format!("Colour depth: {}", app.preferences.color_mode.name()),
+            Some(Cmd::ColorDepth),
+            PaletteCommand::ColorDepth,
+        ),
+        item(
+            "System",
+            "Rescan",
+            Some(Cmd::Rescan),
+            PaletteCommand::Refresh,
+        ),
+        item(
+            "System",
+            "Reload AGK",
+            Some(Cmd::Reload),
+            PaletteCommand::Reload,
+        ),
+        item("System", "Quit AGK", Some(Cmd::Quit), PaletteCommand::Quit),
+    ]);
     let terms = query
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
-    PALETTE_ITEMS
-        .iter()
-        .copied()
-        .filter(|item| {
-            let haystack = format!("{} {}", item.label, item.hint).to_ascii_lowercase();
-            terms.iter().all(|term| haystack.contains(term))
-        })
-        .collect()
+    items.retain(|item| {
+        let haystack = format!("{} {} {}", item.group, item.label, item.hint).to_ascii_lowercase();
+        terms.iter().all(|term| haystack.contains(term))
+    });
+    items
 }
 
 #[cfg(test)]
@@ -171,6 +273,8 @@ pub fn handle_key_for_layout(
     }
 
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('p') {
+        // Opened on a project, Create starts the session in that project.
+        app.session_origin = app.project_origin();
         app.overlay = Overlay::Palette {
             query: String::new(),
             selected: 0,
@@ -187,13 +291,8 @@ pub fn handle_key_for_layout(
     if !plain {
         return Action::None;
     }
-
-    // The top menu is a global horizontal axis, not a separate keyboard
-    // focus stop. A mouse click may still mark it focused, but the very next
-    // content key acts immediately instead of requiring an activation step.
-    if app.focus == Focus::Nav && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) {
-        app.focus = Focus::List;
-    }
+    let settings_detail = app.view == View::Settings && app.focus == Focus::Detail;
+    let appearance = settings_detail && app.settings_section() == SettingsSection::Appearance;
 
     match key.code {
         KeyCode::Char('q') => {
@@ -202,33 +301,25 @@ pub fn handle_key_for_layout(
             app.overlay = Overlay::ConfirmQuit;
             Action::None
         }
-        KeyCode::Char('1') if !compact && app.view == View::Sessions && app.focus != Focus::Nav => {
-            new_session_name(app, SessionKind::Hermes)
-        }
-        KeyCode::Char('2') if !compact && app.view == View::Sessions && app.focus != Focus::Nav => {
-            new_session_name(app, SessionKind::Codex)
-        }
-        KeyCode::Char('3') if !compact && app.view == View::Sessions && app.focus != Focus::Nav => {
-            new_session_name(app, SessionKind::Claude)
-        }
-        KeyCode::Char('4') if !compact && app.view == View::Sessions && app.focus != Focus::Nav => {
-            new_session_name(app, SessionKind::OpenCode)
-        }
-        KeyCode::Char('5') if !compact && app.view == View::Sessions && app.focus != Focus::Nav => {
-            new_session_name(app, SessionKind::OpenRouter)
-        }
+        // Digits only switch views; `n` opens the launcher.
         KeyCode::Char('1') => set_view(app, View::Sessions),
         KeyCode::Char('2') => set_view(app, View::Projects),
-        KeyCode::Char('3') => set_view(app, View::Agents),
+        KeyCode::Char('3') => {
+            app.open_library();
+            Action::None
+        }
         KeyCode::Char('4') => set_view(app, View::Os),
         KeyCode::Char('5') => set_view(app, View::Mcp),
         KeyCode::Char('6') => set_view(app, View::Skills),
         KeyCode::Char('7') => set_view(app, View::Rules),
-        KeyCode::Char('8') => set_view(app, View::Settings),
+        KeyCode::Char('8' | ',') => set_view(app, View::Settings),
         KeyCode::Char('s') => open_settings(app, SettingsSection::System),
-        KeyCode::Char(',') => set_view(app, View::Settings),
-        KeyCode::Char('?') => open_settings(app, SettingsSection::Help),
-        KeyCode::Char('/') => {
+        KeyCode::Char('?') => {
+            app.overlay = Overlay::KeySheet { scroll: 0 };
+            Action::None
+        }
+        // Settings has no list to filter, so `/` stays out of it.
+        KeyCode::Char('/') if app.view != View::Settings => {
             app.overlay = Overlay::Search {
                 value: app.query.clone(),
                 original: app.query.clone(),
@@ -261,34 +352,36 @@ pub fn handle_key_for_layout(
             };
             Action::None
         }
-        KeyCode::Char('n') => {
-            // Opened on a project, the session starts in that project.
-            app.session_origin = app.project_origin();
-            if let Some(origin) = &app.session_origin {
-                app.status = Some(format!("New session in {}", origin.project));
-            }
-            app.overlay = Overlay::NewKind { selected: 0 };
-            Action::None
-        }
+        KeyCode::Char('n') => open_launcher(app),
         KeyCode::Char('x') if app.view == View::Os && app.os_conversations.is_some() => {
             close_conversation_target(app, app.current_os_conversation_target())
         }
         KeyCode::Char('x') if app.view == View::Agents && app.agent_conversations.is_some() => {
             close_conversation_target(app, app.current_agent_conversation_target())
         }
-        KeyCode::Char('x') if app.view == View::Sessions && app.focus != Focus::Nav => {
-            close_selected_session(app)
+        KeyCode::Char('x') if app.view == View::Sessions => close_selected_session(app),
+        KeyCode::Char('r') if app.view == View::Sessions => title_selected_session(app),
+        KeyCode::Char('R') if app.view == View::Sessions => rename_selected_session(app),
+        KeyCode::Char('a') if app.view == View::Sessions => auto_title_selected_session(app),
+        KeyCode::Char('r') => {
+            app.status = Some("r sets a session title · F5 rescans".into());
+            Action::None
         }
-        KeyCode::Char('r') if app.view == View::Sessions && app.focus != Focus::Nav => {
-            title_selected_session(app)
+        KeyCode::F(5) => Action::Refresh,
+        KeyCode::Char('z')
+            if app.view == View::Sessions
+                || (settings_detail && app.settings_section() == SettingsSection::Sessions) =>
+        {
+            toggle_hide_list(app)
         }
-        KeyCode::Char('R') if app.view == View::Sessions && app.focus != Focus::Nav => {
-            rename_selected_session(app)
+        KeyCode::Tab if app.view.is_library() => {
+            app.cycle_library_section(true);
+            Action::None
         }
-        KeyCode::Char('a') if app.view == View::Sessions && app.focus != Focus::Nav => {
-            auto_title_selected_session(app)
+        KeyCode::BackTab if app.view.is_library() => {
+            app.cycle_library_section(false);
+            Action::None
         }
-        KeyCode::Char('r') | KeyCode::F(5) => Action::Refresh,
         KeyCode::Tab => {
             app.tab(detail_available);
             Action::None
@@ -297,19 +390,13 @@ pub fn handle_key_for_layout(
             app.back_tab(detail_available);
             Action::None
         }
+        KeyCode::Left if settings_detail => settings_left(app),
+        KeyCode::Right if settings_detail => settings_right(app),
         KeyCode::Left => {
             app.previous_view();
             Action::None
         }
         KeyCode::Right => {
-            app.next_view();
-            Action::None
-        }
-        KeyCode::Char('h') if app.focus == Focus::Nav => {
-            app.previous_view();
-            Action::None
-        }
-        KeyCode::Char('l') if app.focus == Focus::Nav => {
             app.next_view();
             Action::None
         }
@@ -324,21 +411,12 @@ pub fn handle_key_for_layout(
         KeyCode::Up | KeyCode::Char('k') if app.focus == Focus::Detail => {
             if app.view == View::Sessions {
                 app.scroll_preview_up(1);
-            } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Appearance
-            {
+            } else if appearance {
                 app.preview_previous_theme();
-            } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Providers
-            {
+            } else if settings_detail && app.settings_section() == SettingsSection::Providers {
                 app.select_previous_provider();
-            } else if app.view == View::Settings
-                && matches!(
-                    app.settings_section(),
-                    SettingsSection::Runtime | SettingsSection::Sessions
-                )
-            {
-                return settings_left(app);
+            } else if settings_detail && app.settings_section() == SettingsSection::Sessions {
+                app.sessions_row = app.sessions_row.saturating_sub(1);
             } else {
                 app.detail_scroll = app.detail_scroll.saturating_sub(1);
             }
@@ -347,27 +425,20 @@ pub fn handle_key_for_layout(
         KeyCode::Down | KeyCode::Char('j') if app.focus == Focus::Detail => {
             if app.view == View::Sessions {
                 app.scroll_preview_down(1);
-            } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Appearance
-            {
+            } else if appearance {
                 app.preview_next_theme();
-            } else if app.view == View::Settings
-                && app.settings_section() == SettingsSection::Providers
-            {
+            } else if settings_detail && app.settings_section() == SettingsSection::Providers {
                 app.select_next_provider();
-            } else if app.view == View::Settings
-                && matches!(
-                    app.settings_section(),
-                    SettingsSection::Runtime | SettingsSection::Sessions
-                )
-            {
-                return settings_right(app);
+            } else if settings_detail && app.settings_section() == SettingsSection::Sessions {
+                app.sessions_row = (app.sessions_row + 1).min(SESSIONS_ROWS.len() - 1);
             } else {
                 app.detail_scroll = app.detail_scroll.saturating_add(1);
             }
             Action::None
         }
-        KeyCode::PageUp if app.focus == Focus::Detail => {
+        // In the Library the list keeps the focus; these keys reach the
+        // detail without leaving it.
+        KeyCode::PageUp if app.focus == Focus::Detail || app.view.is_library() => {
             if app.view == View::Sessions {
                 app.scroll_preview_up(app.preview_height.max(8));
             } else {
@@ -375,7 +446,7 @@ pub fn handle_key_for_layout(
             }
             Action::None
         }
-        KeyCode::PageDown if app.focus == Focus::Detail => {
+        KeyCode::PageDown if app.focus == Focus::Detail || app.view.is_library() => {
             if app.view == View::Sessions {
                 app.scroll_preview_down(app.preview_height.max(8));
             } else {
@@ -383,7 +454,7 @@ pub fn handle_key_for_layout(
             }
             Action::None
         }
-        KeyCode::Home if app.focus == Focus::Detail => {
+        KeyCode::Home if app.focus == Focus::Detail || app.view.is_library() => {
             if app.view == View::Sessions {
                 app.scroll_preview_home();
             } else {
@@ -404,42 +475,14 @@ pub fn handle_key_for_layout(
             Action::None
         }
         KeyCode::Char('v') if app.view == View::Sessions => toggle_preview(app),
-        KeyCode::Char('h') if app.view == View::Settings && app.focus == Focus::Detail => {
-            settings_left(app)
-        }
-        KeyCode::Char('l') if app.view == View::Settings && app.focus == Focus::Detail => {
-            settings_right(app)
-        }
-        KeyCode::Char('e')
-            if app.view == View::Settings
-                && app.focus == Focus::Detail
-                && app.settings_section() == SettingsSection::Appearance
-                && app.theme == Theme::Custom =>
-        {
+        KeyCode::Char('h') if settings_detail => settings_left(app),
+        KeyCode::Char('l') if settings_detail => settings_right(app),
+        KeyCode::Char('e' | 'E') if appearance && app.theme == Theme::Custom => {
             open_custom_theme_editor(app)
         }
-        KeyCode::Char('c')
-            if app.view == View::Settings
-                && app.focus == Focus::Detail
-                && app.settings_section() == SettingsSection::Appearance =>
-        {
-            customize_current_theme(app)
-        }
-        KeyCode::Char('d')
-            if app.view == View::Settings
-                && app.focus == Focus::Detail
-                && app.settings_section() == SettingsSection::Appearance =>
-        {
-            app.preferences.color_mode = app.preferences.color_mode.next();
-            app.status = Some(format!(
-                "Color depth: {}",
-                app.preferences.color_mode.name()
-            ));
-            Action::PersistPreferences
-        }
-        KeyCode::Char(' ') if app.view == View::Settings && app.focus == Focus::Detail => {
-            activate_settings(app)
-        }
+        KeyCode::Char('c' | 'C') if appearance => customize_current_theme(app),
+        KeyCode::Char('d' | 'D') if appearance => cycle_color_depth(app),
+        KeyCode::Char(' ') if settings_detail => activate_settings(app),
         KeyCode::Enter if app.view == View::Settings && app.focus == Focus::List => {
             app.focus = Focus::Detail;
             Action::None
@@ -482,6 +525,16 @@ pub fn handle_key_for_layout(
             app.focus = Focus::Detail;
             Action::None
         }
+        KeyCode::Esc if app.view == View::Settings => {
+            // Esc first reverts a theme preview; otherwise it closes Settings.
+            if app.theme != app.committed_theme {
+                app.cancel_theme_preview();
+                app.status = Some("Theme preview reverted".into());
+            } else {
+                app.close_settings();
+            }
+            Action::None
+        }
         KeyCode::Esc if app.view == View::Os && app.os_conversations.is_some() => {
             app.leave_os_conversations();
             app.status = Some("Returned to OS registry".into());
@@ -493,19 +546,11 @@ pub fn handle_key_for_layout(
             Action::None
         }
         KeyCode::Esc => {
-            if app.view == View::Settings
-                && app.focus == Focus::Detail
-                && app.settings_section() == SettingsSection::Appearance
-            {
-                app.cancel_theme_preview();
-                app.status = Some("Theme preview reverted".into());
-                return Action::None;
-            }
             if app.expanded {
                 app.expanded = false;
             } else if !app.query.is_empty() {
                 app.query.clear();
-                app.selected = 0;
+                app.reset_selection();
             } else {
                 app.focus = Focus::List;
             }
@@ -515,12 +560,44 @@ pub fn handle_key_for_layout(
     }
 }
 
+/// Opens the launcher. Opened on a project, the session starts there.
+fn open_launcher(app: &mut App) -> Action {
+    app.session_origin = app.project_origin();
+    if let Some(origin) = &app.session_origin {
+        app.status = Some(format!("New session in {}", origin.project));
+    }
+    app.overlay = Overlay::NewKind { selected: 0 };
+    Action::None
+}
+
+fn toggle_hide_list(app: &mut App) -> Action {
+    app.preferences.hide_list_while_typing = !app.preferences.hide_list_while_typing;
+    app.status = Some(
+        if app.preferences.hide_list_while_typing {
+            "While typing: hide the list"
+        } else {
+            "While typing: keep the list"
+        }
+        .into(),
+    );
+    Action::PersistPreferences
+}
+
+fn cycle_color_depth(app: &mut App) -> Action {
+    app.preferences.color_mode = app.preferences.color_mode.next();
+    app.status = Some(format!(
+        "Colour depth: {}",
+        app.preferences.color_mode.name()
+    ));
+    Action::PersistPreferences
+}
+
 pub fn handle_paste(app: &mut App, text: &str) -> Action {
     match &mut app.overlay {
         Overlay::Search { value, .. } => {
             value.extend(text.chars().filter(|character| !character.is_control()));
             app.query.clone_from(value);
-            app.selected = 0;
+            app.reset_selection();
             app.scroll_preview_live();
         }
         Overlay::Palette { query, selected } => {
@@ -569,18 +646,11 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
             }
         }
         Overlay::NewKind { .. }
+        | Overlay::KeySheet { .. }
         | Overlay::ConfirmClose { .. }
         | Overlay::ConfirmQuit
         | Overlay::None => {}
     }
-    Action::None
-}
-
-fn new_session_name(app: &mut App, kind: SessionKind) -> Action {
-    app.overlay = Overlay::NewName {
-        kind,
-        value: String::new(),
-    };
     Action::None
 }
 
@@ -709,20 +779,20 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
         } => match key.code {
             KeyCode::Esc => {
                 app.query = original;
-                app.selected = 0;
+                app.reset_selection();
                 app.scroll_preview_live();
                 Action::None
             }
             KeyCode::Enter => {
                 app.query = value;
-                app.selected = 0;
+                app.reset_selection();
                 app.scroll_preview_live();
                 Action::None
             }
             KeyCode::Backspace => {
                 value.pop();
                 app.query.clone_from(&value);
-                app.selected = 0;
+                app.reset_selection();
                 app.scroll_preview_live();
                 app.overlay = Overlay::Search { value, original };
                 Action::None
@@ -730,7 +800,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             KeyCode::Char(character) if printable(key.modifiers) => {
                 value.push(character);
                 app.query.clone_from(&value);
-                app.selected = 0;
+                app.reset_selection();
                 app.scroll_preview_live();
                 app.overlay = Overlay::Search { value, original };
                 Action::None
@@ -751,13 +821,13 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 Action::None
             }
             KeyCode::Down => {
-                selected = (selected + 1).min(palette_items(&query).len().saturating_sub(1));
+                selected = (selected + 1).min(palette_items(app, &query).len().saturating_sub(1));
                 app.overlay = Overlay::Palette { query, selected };
                 Action::None
             }
             KeyCode::Backspace => {
                 query.pop();
-                selected = selected.min(palette_items(&query).len().saturating_sub(1));
+                selected = selected.min(palette_items(app, &query).len().saturating_sub(1));
                 app.overlay = Overlay::Palette { query, selected };
                 Action::None
             }
@@ -767,10 +837,10 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 app.overlay = Overlay::Palette { query, selected };
                 Action::None
             }
-            KeyCode::Enter => palette_items(&query)
+            KeyCode::Enter => palette_items(app, &query)
                 .get(selected)
-                .map(|item| execute_palette(app, item.command))
-                .unwrap_or(Action::None),
+                .map(|item| item.command)
+                .map_or(Action::None, |command| execute_palette(app, command)),
             _ => {
                 app.overlay = Overlay::Palette { query, selected };
                 Action::None
@@ -782,6 +852,17 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 let index = choice as usize - '1' as usize;
                 app.overlay = Overlay::NewName {
                     kind: SessionKind::ALL[index],
+                    value: app.suggested_session_name(),
+                };
+                Action::None
+            }
+            // The launcher has no text field, so these letters cannot collide
+            // with typing.
+            KeyCode::Char(letter)
+                if printable(key.modifiers) && kind_for_letter(letter).is_some() =>
+            {
+                app.overlay = Overlay::NewName {
+                    kind: kind_for_letter(letter).expect("checked above"),
                     value: app.suggested_session_name(),
                 };
                 Action::None
@@ -901,6 +982,23 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 Action::None
             }
         },
+        Overlay::KeySheet { scroll } => {
+            // The renderer publishes the last useful scroll for the size on
+            // screen, so extra ↓ presses never pile up past the end.
+            let max = app.key_sheet_max_scroll.get();
+            let next = match key.code {
+                KeyCode::Esc | KeyCode::Char('?') => return Action::None,
+                KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+                KeyCode::PageUp => scroll.saturating_sub(8),
+                KeyCode::PageDown => scroll.saturating_add(8),
+                _ => scroll,
+            };
+            app.overlay = Overlay::KeySheet {
+                scroll: next.min(max),
+            };
+            Action::None
+        }
         Overlay::ConfirmQuit => match key.code {
             KeyCode::Enter | KeyCode::Char('q' | 'y' | 'Y') => Action::Quit,
             _ => Action::None,
@@ -1080,16 +1178,57 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
 fn execute_palette(app: &mut App, command: PaletteCommand) -> Action {
     match command {
         PaletteCommand::Open(view) => set_view(app, view),
+        PaletteCommand::OpenLibrary => {
+            app.open_library();
+            Action::None
+        }
         PaletteCommand::OpenSettings(section) => open_settings(app, section),
+        PaletteCommand::Keys => {
+            app.overlay = Overlay::KeySheet { scroll: 0 };
+            Action::None
+        }
+        PaletteCommand::Title => title_selected_session(app),
+        PaletteCommand::AutoTitle => auto_title_selected_session(app),
+        PaletteCommand::RenameId => rename_selected_session(app),
+        PaletteCommand::Close => close_selected_session(app),
+        PaletteCommand::OpenSession => {
+            open_conversation_target(app, app.current_session().map(SessionTarget::from))
+        }
         PaletteCommand::NewSession => {
-            app.session_origin = None;
+            // `session_origin` was recorded when the palette opened.
             app.overlay = Overlay::NewKind { selected: 0 };
             Action::None
         }
         PaletteCommand::TogglePreview => toggle_preview(app),
+        PaletteCommand::HideList => toggle_hide_list(app),
+        PaletteCommand::ListOrder => toggle_session_order(app),
+        PaletteCommand::Theme(theme) => {
+            app.theme = theme;
+            app.commit_theme();
+            Action::PersistPreferences
+        }
+        PaletteCommand::ColorDepth => cycle_color_depth(app),
         PaletteCommand::Refresh => Action::Refresh,
-        PaletteCommand::Quit => Action::Quit,
+        PaletteCommand::Reload => {
+            app.status = Some("Reloading AGK…".into());
+            Action::Reload
+        }
+        // Quit asks first, exactly like `q`.
+        PaletteCommand::Quit => {
+            app.overlay = Overlay::ConfirmQuit;
+            Action::None
+        }
     }
+}
+
+/// The launcher letters, in `SessionKind::ALL` order.
+pub const LAUNCHER_LETTERS: [char; 7] = ['h', 'x', 'c', 'o', 'r', 't', 'u'];
+
+fn kind_for_letter(letter: char) -> Option<SessionKind> {
+    LAUNCHER_LETTERS
+        .iter()
+        .position(|candidate| *candidate == letter)
+        .map(|index| SessionKind::ALL[index])
 }
 
 fn set_view(app: &mut App, view: View) -> Action {
@@ -1141,7 +1280,7 @@ fn activate_settings(app: &mut App) -> Action {
                     id: provider.id.clone(),
                 })
         }
-        SettingsSection::Sessions => toggle_preview(app),
+        SettingsSection::Sessions => change_sessions_row(app),
         SettingsSection::Runtime => Action::Refresh,
         SettingsSection::System => Action::Refresh,
         SettingsSection::Help => Action::None,
@@ -1149,9 +1288,19 @@ fn activate_settings(app: &mut App) -> Action {
     }
 }
 
+/// Changes the focused row of Settings › Sessions. Every row holds two
+/// values, so ⏎, space, ← and → all flip it.
+fn change_sessions_row(app: &mut App) -> Action {
+    match app.sessions_row {
+        0 => toggle_preview(app),
+        1 => toggle_session_order(app),
+        _ => toggle_hide_list(app),
+    }
+}
+
 fn settings_left(app: &mut App) -> Action {
     match app.settings_section() {
-        SettingsSection::Sessions => toggle_session_order(app),
+        SettingsSection::Sessions => change_sessions_row(app),
         SettingsSection::Appearance => {
             app.preview_previous_theme();
             Action::None
@@ -1160,17 +1309,13 @@ fn settings_left(app: &mut App) -> Action {
             app.select_previous_provider();
             Action::None
         }
-        SettingsSection::Runtime => {
-            cycle_refresh(app, false);
-            Action::PersistPreferences
-        }
         _ => Action::None,
     }
 }
 
 fn settings_right(app: &mut App) -> Action {
     match app.settings_section() {
-        SettingsSection::Sessions => toggle_session_order(app),
+        SettingsSection::Sessions => change_sessions_row(app),
         SettingsSection::Appearance => {
             app.preview_next_theme();
             Action::None
@@ -1178,10 +1323,6 @@ fn settings_right(app: &mut App) -> Action {
         SettingsSection::Providers => {
             app.select_next_provider();
             Action::None
-        }
-        SettingsSection::Runtime => {
-            cycle_refresh(app, true);
-            Action::PersistPreferences
         }
         _ => Action::None,
     }
@@ -1193,7 +1334,16 @@ fn customize_current_theme(app: &mut App) -> Action {
     let base = app
         .theme
         .base_palette(app.preferences.custom_colors, app.terminal);
-    let Some(seed) = CustomColors::from_palette(base) else {
+    // Auto seeds Custom from the colours the terminal reported, so tuning
+    // starts from the terminal's own look.
+    let seed = match (app.theme, app.terminal.background) {
+        (Theme::Auto, Some(background)) => Some(CustomColors::from_terminal(
+            background,
+            app.terminal.foreground,
+        )),
+        _ => CustomColors::from_palette(base),
+    };
+    let Some(seed) = seed else {
         app.status =
             Some("This terminal did not report its colors; pick a fixed theme to customize".into());
         return Action::None;
@@ -1221,20 +1371,6 @@ fn open_custom_theme_editor(app: &mut App) -> Action {
         fresh: true,
     };
     Action::None
-}
-
-fn cycle_refresh(app: &mut App, forwards: bool) {
-    const VALUES: [u64; 4] = [250, 500, 1_000, 2_000];
-    let index = VALUES
-        .iter()
-        .position(|value| *value == app.preferences.refresh_ms)
-        .unwrap_or(2);
-    app.preferences.refresh_ms = if forwards {
-        VALUES[(index + 1) % VALUES.len()]
-    } else {
-        VALUES[(index + VALUES.len() - 1) % VALUES.len()]
-    };
-    app.status = Some(format!("Refresh every {} ms", app.preferences.refresh_ms));
 }
 
 fn printable(modifiers: KeyModifiers) -> bool {
@@ -1342,7 +1478,7 @@ mod tests {
         ];
         for (character, view) in cases {
             let mut app = app();
-            app.focus = Focus::Nav;
+            app.focus = Focus::List;
             handle_key(&mut app, key(KeyCode::Char(character)), true);
             assert_eq!(app.view, view);
         }
@@ -1486,30 +1622,6 @@ mod tests {
     }
 
     #[test]
-    fn new_session_provider_numbers_match_the_session_shortcuts() {
-        for (choice, expected) in [
-            ('1', SessionKind::Hermes),
-            ('2', SessionKind::Codex),
-            ('3', SessionKind::Claude),
-            ('4', SessionKind::OpenCode),
-            ('5', SessionKind::OpenRouter),
-            ('6', SessionKind::Shell),
-            ('7', SessionKind::Unlock),
-        ] {
-            let mut app = app();
-            app.overlay = Overlay::NewKind { selected: 0 };
-            handle_key(&mut app, key(KeyCode::Char(choice)), true);
-            assert_eq!(
-                app.overlay,
-                Overlay::NewName {
-                    kind: expected,
-                    value: String::new(),
-                }
-            );
-        }
-    }
-
-    #[test]
     fn invalid_new_session_name_keeps_the_dialog_open_with_feedback() {
         let mut app = app();
         app.overlay = Overlay::NewName {
@@ -1596,28 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_session_shortcuts_open_the_correct_name_dialog() {
-        for (key_code, expected) in [
-            (KeyCode::Char('1'), SessionKind::Hermes),
-            (KeyCode::Char('2'), SessionKind::Codex),
-            (KeyCode::Char('3'), SessionKind::Claude),
-            (KeyCode::Char('4'), SessionKind::OpenCode),
-            (KeyCode::Char('5'), SessionKind::OpenRouter),
-        ] {
-            let mut app = app();
-            app.focus = Focus::List;
-            handle_key(&mut app, key(key_code), true);
-            assert_eq!(
-                app.overlay,
-                Overlay::NewName {
-                    kind: expected,
-                    value: String::new(),
-                }
-            );
-        }
-    }
-
-    #[test]
     fn compact_layout_reserves_numbers_for_the_main_menu() {
         let mut app = app();
         app.focus = Focus::List;
@@ -1649,7 +1739,6 @@ mod tests {
         assert_eq!(app.focus, Focus::List);
         assert_eq!(app.selected, 0);
 
-        app.focus = Focus::Nav;
         handle_key(&mut app, key(KeyCode::Down), true);
         assert_eq!(app.focus, Focus::List);
         assert_eq!(app.selected, 0);
@@ -1786,27 +1875,31 @@ mod tests {
         let mut app = app();
         add_session(&mut app);
 
-        app.focus = Focus::Nav;
+        app.focus = Focus::List;
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Enter), true),
             Action::EnterTerminal
         );
 
-        app.focus = Focus::List;
+        // Left and right walk the three header views.
         handle_key(&mut app, key(KeyCode::Right), true);
         assert_eq!(app.view, View::Projects);
         assert_eq!(app.focus, Focus::List);
 
         app.set_view(View::Sessions);
         handle_key(&mut app, key(KeyCode::Left), true);
-        assert_eq!(app.view, View::Settings);
+        assert_eq!(app.view, View::Agents);
         assert_eq!(app.focus, Focus::List);
 
+        // In the Settings content they change the value instead; in the
+        // Settings list they leave Settings for the neighbouring view.
         app.set_view(View::Settings);
         app.focus = Focus::Detail;
         handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(app.view, View::Settings);
+        app.focus = Focus::List;
+        handle_key(&mut app, key(KeyCode::Right), true);
         assert_eq!(app.view, View::Sessions);
-        assert_eq!(app.focus, Focus::List);
     }
 
     #[test]
@@ -1883,8 +1976,13 @@ mod tests {
         app.settings_section = 2;
         app.focus = Focus::Detail;
         assert_eq!(app.settings_section(), SettingsSection::Sessions);
+        // ↑↓ move the row cursor: Live preview, List order, While typing.
+        assert_eq!(app.sessions_row, 0);
+        assert_eq!(handle_key(&mut app, key(KeyCode::Down), true), Action::None);
+        assert_eq!(app.sessions_row, 1);
+        // ←→ and h l change the focused row: the list order.
         assert_eq!(
-            handle_key(&mut app, key(KeyCode::Down), true),
+            handle_key(&mut app, key(KeyCode::Right), true),
             Action::PersistPreferences
         );
         assert_eq!(
@@ -1892,16 +1990,21 @@ mod tests {
             crate::theme::SessionOrder::Activity
         );
         assert_eq!(
-            handle_key(&mut app, key(KeyCode::Up), true),
+            handle_key(&mut app, key(KeyCode::Char('h')), true),
             Action::PersistPreferences
         );
         assert_eq!(
             app.preferences.session_order,
             crate::theme::SessionOrder::Created
         );
-        // Enter still toggles the live preview, not the order.
+        // Enter on the first row toggles the live preview, not the order.
+        handle_key(&mut app, key(KeyCode::Up), true);
+        assert_eq!(app.sessions_row, 0);
         let preview = app.preferences.split_preview;
-        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::PersistPreferences
+        );
         assert_ne!(app.preferences.split_preview, preview);
         assert_eq!(
             app.preferences.session_order,
@@ -1910,17 +2013,56 @@ mod tests {
     }
 
     #[test]
-    fn settings_runtime_vertical_arrows_persist_refresh_cadence() {
+    fn settings_sessions_while_typing_row_toggles_with_enter_or_space() {
         let mut app = app();
         app.set_view(View::Settings);
-        app.settings_section = 3;
+        app.settings_section = 2;
         app.focus = Focus::Detail;
-        let initial = app.preferences.refresh_ms;
+        handle_key(&mut app, key(KeyCode::Down), true);
+        handle_key(&mut app, key(KeyCode::Down), true);
+        handle_key(&mut app, key(KeyCode::Down), true);
+        assert_eq!(app.sessions_row, 2, "the cursor stops on the last row");
+        assert!(!app.preferences.hide_list_while_typing);
         assert_eq!(
-            handle_key(&mut app, key(KeyCode::Down), true),
+            handle_key(&mut app, key(KeyCode::Enter), true),
             Action::PersistPreferences
         );
-        assert_ne!(app.preferences.refresh_ms, initial);
+        assert!(app.preferences.hide_list_while_typing);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char(' ')), true),
+            Action::PersistPreferences
+        );
+        assert!(!app.preferences.hide_list_while_typing);
+        // The other rows did not move.
+        assert!(app.preferences.split_preview);
+        assert_eq!(
+            app.preferences.session_order,
+            crate::theme::SessionOrder::Created
+        );
+    }
+
+    #[test]
+    fn enter_resumes_only_what_the_row_and_pane_promise() {
+        let mut app = app();
+        add_session(&mut app);
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[0].live = false;
+        snapshot.runtimes[0].managed = true;
+        snapshot.runtimes[0].native_session = None;
+        snapshot.runtimes[0].status = "interrupted".into();
+        app.set_snapshot(snapshot.clone());
+        assert!(!app.current_session().unwrap().resumable());
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        snapshot.runtimes[0].native_session = Some("native-1".into());
+        app.set_snapshot(snapshot);
+        assert!(app.current_session().unwrap().resumable());
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::ResumeConversation { .. }
+        ));
     }
 
     #[test]
@@ -1993,5 +2135,527 @@ mod tests {
                 .as_deref()
                 .is_some_and(|status| status.contains("preserved"))
         );
+    }
+    #[test]
+    fn launcher_digits_and_letters_pick_the_same_kinds() {
+        for (index, expected) in SessionKind::ALL.iter().enumerate() {
+            let digit = char::from(b'1' + index as u8);
+            for choice in [digit, LAUNCHER_LETTERS[index]] {
+                let mut app = app();
+                app.overlay = Overlay::NewKind { selected: 0 };
+                handle_key(&mut app, key(KeyCode::Char(choice)), true);
+                assert_eq!(
+                    app.overlay,
+                    Overlay::NewName {
+                        kind: *expected,
+                        value: String::new(),
+                    },
+                    "{choice}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn digits_switch_views_and_never_create_sessions() {
+        let cases = [
+            ('1', View::Sessions),
+            ('2', View::Projects),
+            ('3', View::Agents),
+            ('4', View::Os),
+            ('5', View::Mcp),
+            ('6', View::Skills),
+            ('7', View::Rules),
+            ('8', View::Settings),
+        ];
+        for compact in [false, true] {
+            for (character, view) in cases {
+                let mut app = app();
+                add_session(&mut app);
+                app.focus = Focus::List;
+                handle_key_for_layout(&mut app, key(KeyCode::Char(character)), true, compact);
+                assert_eq!(app.view, view, "{character} compact={compact}");
+                assert_eq!(app.overlay, Overlay::None, "{character} compact={compact}");
+            }
+        }
+        // `3` reopens the Library at the last section used.
+        let mut app = app();
+        app.set_view(View::Rules);
+        app.set_view(View::Sessions);
+        handle_key(&mut app, key(KeyCode::Char('3')), true);
+        assert_eq!(app.view, View::Rules);
+    }
+
+    #[test]
+    fn z_hides_the_list_while_typing_and_persists() {
+        let mut app = app();
+        add_session(&mut app);
+        assert!(!app.preferences.hide_list_while_typing);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('z')), true),
+            Action::PersistPreferences
+        );
+        assert!(app.preferences.hide_list_while_typing);
+        let size = ratatui::layout::Size::new(120, 30);
+        let typing = crate::layout::frame_layout(
+            size,
+            View::Sessions,
+            crate::model::Mode::Terminal,
+            Focus::Detail,
+            true,
+            app.preferences.hide_list_while_typing,
+        );
+        assert_eq!((typing.pane.x, typing.pane.width), (0, 120));
+        let listing = crate::layout::frame_layout(
+            size,
+            View::Sessions,
+            crate::model::Mode::Control,
+            Focus::List,
+            true,
+            app.preferences.hide_list_while_typing,
+        );
+        assert_eq!(listing.list.width, 49, "the list stays in LIST mode");
+        // Settings › Sessions toggles it back.
+        app.set_view(View::Settings);
+        app.settings_section = 2;
+        app.focus = Focus::Detail;
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('z')), true),
+            Action::PersistPreferences
+        );
+        assert!(!app.preferences.hide_list_while_typing);
+    }
+
+    #[test]
+    fn r_is_title_everywhere_and_f5_is_the_only_rescan() {
+        for view in [View::Projects, View::Agents, View::Mcp, View::Settings] {
+            let mut app = app();
+            app.set_view(view);
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::Char('r')), true),
+                Action::None
+            );
+            if view != View::Settings {
+                assert_eq!(
+                    app.status.as_deref(),
+                    Some("r sets a session title · F5 rescans")
+                );
+            }
+        }
+        for view in [
+            View::Sessions,
+            View::Projects,
+            View::Agents,
+            View::Os,
+            View::Mcp,
+            View::Skills,
+            View::Rules,
+            View::Settings,
+        ] {
+            let mut app = app();
+            app.set_view(view);
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::F(5)), true),
+                Action::Refresh
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_letters_work_in_both_cases() {
+        for letter in ['c', 'C'] {
+            let mut app = app();
+            app.theme = Theme::AgentikDark;
+            app.set_view(View::Settings);
+            app.focus = Focus::Detail;
+            handle_key(&mut app, key(KeyCode::Char(letter)), true);
+            assert!(
+                matches!(app.overlay, Overlay::CustomTheme { .. }),
+                "{letter}"
+            );
+        }
+        for letter in ['e', 'E'] {
+            let mut app = app();
+            app.set_view(View::Settings);
+            app.theme = Theme::Custom;
+            app.focus = Focus::Detail;
+            handle_key(&mut app, key(KeyCode::Char(letter)), true);
+            assert!(
+                matches!(app.overlay, Overlay::CustomTheme { .. }),
+                "{letter}"
+            );
+        }
+        for letter in ['d', 'D'] {
+            let mut app = app();
+            app.set_view(View::Settings);
+            app.focus = Focus::Detail;
+            let before = app.preferences.color_mode;
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::Char(letter)), true),
+                Action::PersistPreferences
+            );
+            assert_ne!(app.preferences.color_mode, before, "{letter}");
+        }
+    }
+
+    #[test]
+    fn library_tab_cycles_sections_and_keeps_conversation_flows() {
+        let mut app = app();
+        add_os_agent(&mut app);
+        handle_key(&mut app, key(KeyCode::Char('3')), true);
+        let mut seen = vec![app.view];
+        for _ in 0..5 {
+            handle_key(&mut app, key(KeyCode::Tab), true);
+            seen.push(app.view);
+        }
+        assert_eq!(
+            seen,
+            [
+                View::Agents,
+                View::Os,
+                View::Mcp,
+                View::Skills,
+                View::Rules,
+                View::Agents
+            ]
+        );
+        handle_key(&mut app, key(KeyCode::BackTab), true);
+        assert_eq!(app.view, View::Rules);
+        assert_eq!(app.focus, Focus::List);
+        // PgDn reaches the detail without leaving the list.
+        handle_key(&mut app, key(KeyCode::PageDown), true);
+        assert_eq!(app.detail_scroll, 8);
+        assert_eq!(app.focus, Focus::List);
+        // Enter in Agents still lists conversations; n, x and Esc still work.
+        app.set_view(View::Agents);
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert!(app.agent_conversations.is_some());
+        handle_key(&mut app, key(KeyCode::Char('n')), true);
+        assert!(matches!(app.overlay, Overlay::NewAgentConversation { .. }));
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert!(app.agent_conversations.is_none());
+        // Tab inside a conversation list leaves it, exactly as Esc would.
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert!(app.agent_conversations.is_some());
+        handle_key(&mut app, key(KeyCode::Tab), true);
+        assert_eq!(app.view, View::Os);
+        assert!(app.agent_conversations.is_none());
+    }
+
+    #[test]
+    fn settings_runtime_no_longer_changes_the_cadence() {
+        let mut app = app();
+        app.set_view(View::Settings);
+        app.settings_section = 3;
+        app.focus = Focus::Detail;
+        let initial = app.preferences.refresh_ms;
+        assert_eq!(handle_key(&mut app, key(KeyCode::Down), true), Action::None);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Right), true),
+            Action::None
+        );
+        assert_eq!(app.preferences.refresh_ms, initial);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::Refresh
+        );
+    }
+
+    #[test]
+    fn settings_esc_reverts_a_preview_then_closes() {
+        let mut app = app();
+        app.set_view(View::Projects);
+        handle_key(&mut app, key(KeyCode::Char(',')), true);
+        assert_eq!(app.view, View::Settings);
+        app.focus = Focus::Detail;
+        let committed = app.committed_theme;
+        handle_key(&mut app, key(KeyCode::Down), true);
+        assert_ne!(app.theme, committed);
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.theme, committed);
+        assert_eq!(app.view, View::Settings);
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.view, View::Projects);
+        // From the section list Esc closes at once.
+        handle_key(&mut app, key(KeyCode::Char(',')), true);
+        app.focus = Focus::List;
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.view, View::Projects);
+    }
+
+    #[test]
+    fn palette_quit_asks_like_q() {
+        let mut app = app();
+        app.overlay = Overlay::Palette {
+            query: "quit".into(),
+            selected: 0,
+        };
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert_eq!(app.overlay, Overlay::ConfirmQuit);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('q')), true),
+            Action::Quit
+        );
+        let items = palette_items(&app, "quit");
+        assert_eq!(items[0].hint, "q q");
+    }
+
+    fn run_palette(app: &mut App, label: &str) -> Action {
+        let items = palette_items(app, "");
+        let selected = items
+            .iter()
+            .position(|item| item.label == label)
+            .unwrap_or_else(|| panic!("{label}"));
+        app.overlay = Overlay::Palette {
+            query: String::new(),
+            selected,
+        };
+        handle_key(app, key(KeyCode::Enter), true)
+    }
+
+    #[test]
+    fn palette_session_actions_call_the_same_paths_as_keys() {
+        for (label, letter) in [
+            ("Set title…", 'r'),
+            ("Rename session id…", 'R'),
+            ("Close and archive…", 'x'),
+            ("Auto-title with the local model", 'a'),
+            ("Open and type", '\n'),
+        ] {
+            let mut by_key = app();
+            add_session(&mut by_key);
+            let code = if letter == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(letter)
+            };
+            let key_action = handle_key(&mut by_key, key(code), true);
+            let mut by_palette = app();
+            add_session(&mut by_palette);
+            let palette_action = run_palette(&mut by_palette, label);
+            assert_eq!(palette_action, key_action, "{label}");
+            assert_eq!(by_palette.overlay, by_key.overlay, "{label}");
+        }
+        // Hints come from the keymap table.
+        let mut app = app();
+        add_session(&mut app);
+        let items = palette_items(&app, "");
+        let hint = |label: &str| items.iter().find(|item| item.label == label).unwrap().hint;
+        assert_eq!(hint("Set title…"), "r");
+        assert_eq!(hint("Rescan"), "F5");
+        assert_eq!(hint("Keys"), "?");
+        assert_eq!(
+            items.iter().filter(|item| item.group == "Theme").count(),
+            Theme::ALL.len()
+        );
+        // A theme entry previews and commits like Enter in Appearance.
+        assert_eq!(
+            run_palette(&mut app, "Theme: Agentik Light"),
+            Action::PersistPreferences
+        );
+        assert_eq!(app.committed_theme, Theme::AgentikLight);
+    }
+
+    /// The fixture app for a keymap context, or `None` for contexts handled
+    /// outside input.rs (typing, mouse).
+    fn context_app(ctx: u16) -> Option<App> {
+        let mut app = app();
+        add_two_sessions(&mut app);
+        app.theme = Theme::AgentikDark;
+        app.committed_theme = Theme::AgentikDark;
+        match ctx {
+            keymap::SESSIONS => {}
+            keymap::PROJECTS => app.set_view(View::Projects),
+            keymap::LIBRARY => app.set_view(View::Mcp),
+            keymap::SETTINGS => {
+                app.set_view(View::Settings);
+                app.focus = Focus::Detail;
+            }
+            keymap::SETTINGS_NAV => {
+                app.set_view(View::Settings);
+                app.focus = Focus::List;
+            }
+            keymap::PICKER => app.overlay = Overlay::NewKind { selected: 0 },
+            keymap::PALETTE => {
+                app.overlay = Overlay::Palette {
+                    query: String::new(),
+                    selected: 0,
+                }
+            }
+            keymap::SEARCH => {
+                app.overlay = Overlay::Search {
+                    value: "moon".into(),
+                    original: String::new(),
+                }
+            }
+            keymap::CONFIRM => app.overlay = Overlay::ConfirmQuit,
+            keymap::FIELD => {
+                app.overlay = Overlay::TitleSession {
+                    target: app.current_session_target().unwrap(),
+                    value: "Moon".into(),
+                }
+            }
+            keymap::KEYSHEET => app.overlay = Overlay::KeySheet { scroll: 0 },
+            keymap::EDITOR => {
+                let colors = app.preferences.custom_colors;
+                app.overlay = Overlay::CustomTheme {
+                    original: colors,
+                    working: colors,
+                    selected: 0,
+                    value: colors.get(0).hex(),
+                    fresh: true,
+                };
+            }
+            _ => return None,
+        }
+        Some(app)
+    }
+
+    fn add_two_sessions(app: &mut App) {
+        add_session(app);
+        let mut snapshot = app.snapshot.clone();
+        let mut second = snapshot.runtimes[0].clone();
+        second.id = "runtime-sun".into();
+        second.name = "sun".into();
+        second.created_at = 0.5;
+        snapshot.runtimes.push(second);
+        snapshot.mcp_servers = (0..3)
+            .map(|index| crate::data::CapabilityRecord {
+                name: format!("server-{index}"),
+                sources: Vec::new(),
+                transport: "stdio".into(),
+                status: "configured".into(),
+                toolkits: Vec::new(),
+            })
+            .collect();
+        snapshot.providers = vec![crate::data::ProviderRecord {
+            id: "codex".into(),
+            name: "Codex".into(),
+            installed: true,
+            configured: false,
+            command: "codex".into(),
+        }];
+        app.set_snapshot(snapshot);
+    }
+
+    #[test]
+    fn keymap_matches_dispatch() {
+        use keymap::Cmd;
+        let contexts = [
+            keymap::SESSIONS,
+            keymap::PROJECTS,
+            keymap::LIBRARY,
+            keymap::SETTINGS,
+            keymap::SETTINGS_NAV,
+            keymap::PICKER,
+            keymap::PALETTE,
+            keymap::SEARCH,
+            keymap::CONFIRM,
+            keymap::FIELD,
+            keymap::KEYSHEET,
+            keymap::EDITOR,
+        ];
+        let mut checked = 0;
+        for binding in keymap::KEYMAP {
+            for ctx in contexts
+                .iter()
+                .copied()
+                .filter(|ctx| binding.ctx & ctx != 0)
+            {
+                for sequence in keymap::parse_keys(binding.keys) {
+                    let Some(mut app) = context_app(ctx) else {
+                        continue;
+                    };
+                    if binding.cmd == Cmd::ThemeEdit {
+                        app.theme = Theme::Custom;
+                    }
+                    if ctx == keymap::SETTINGS {
+                        // The first section the binding acts in.
+                        app.settings_section = SettingsSection::ALL
+                            .iter()
+                            .position(|section| keymap::in_settings_section(binding.cmd, *section))
+                            .unwrap_or_default();
+                    }
+                    let before_scroll = app.detail_scroll;
+                    if binding.cmd == Cmd::Back && ctx & keymap::LIST != 0 {
+                        app.query = "moon".into();
+                    }
+                    let before_view = app.view;
+                    let before_selected = app.selected;
+                    let before_section = app.settings_section;
+                    let before_theme = app.theme;
+                    let before_overlay = app.overlay.clone();
+                    let before_split = app.preferences.split_preview;
+                    let before_hide = app.preferences.hide_list_while_typing;
+                    let before_depth = app.preferences.color_mode;
+                    let mut action = Action::None;
+                    for key in &sequence {
+                        action = handle_key(&mut app, *key, true);
+                    }
+                    let label = format!("{:?} {:?} ctx {ctx}", binding.cmd, binding.keys);
+                    let ok = match binding.cmd {
+                        Cmd::Open if ctx == keymap::SESSIONS => action == Action::EnterTerminal,
+                        Cmd::Open => app.focus == Focus::Detail,
+                        Cmd::NextSection => app.view == View::Skills,
+                        Cmd::Select if ctx == keymap::SETTINGS => app.theme != before_theme,
+                        Cmd::Select if ctx == keymap::SETTINGS_NAV => {
+                            app.settings_section != before_section
+                        }
+                        Cmd::Select if ctx == keymap::PALETTE || ctx == keymap::EDITOR => {
+                            app.overlay != before_overlay
+                        }
+                        Cmd::Select | Cmd::PickAgent if ctx & keymap::LIST != 0 => {
+                            app.selected != before_selected || app.visible_len() < 2
+                        }
+                        Cmd::Scroll if ctx == keymap::SETTINGS => {
+                            app.detail_scroll != before_scroll
+                        }
+                        Cmd::PickAgent | Cmd::Scroll => app.overlay != before_overlay,
+                        Cmd::Install => matches!(action, Action::InstallProvider { .. }),
+                        Cmd::New => matches!(app.overlay, Overlay::NewKind { .. }),
+                        Cmd::Title => matches!(app.overlay, Overlay::TitleSession { .. }),
+                        Cmd::AutoTitle => matches!(action, Action::AutoTitle { .. }),
+                        Cmd::RenameId => matches!(app.overlay, Overlay::RenameSession { .. }),
+                        Cmd::Close => matches!(app.overlay, Overlay::ConfirmClose { .. }),
+                        Cmd::Filter => matches!(app.overlay, Overlay::Search { .. }),
+                        Cmd::Rescan => action == Action::Refresh,
+                        Cmd::Palette => matches!(app.overlay, Overlay::Palette { .. }),
+                        Cmd::Keys => matches!(app.overlay, Overlay::KeySheet { .. }),
+                        Cmd::TogglePreview => app.preferences.split_preview != before_split,
+                        Cmd::HideList => app.preferences.hide_list_while_typing != before_hide,
+                        Cmd::ViewSessions => app.view == View::Sessions,
+                        Cmd::ViewProjects => app.view == View::Projects,
+                        Cmd::ViewLibrary => app.view.is_library(),
+                        Cmd::ViewSection => app.view.is_library() && app.view != View::Agents,
+                        Cmd::PrevNextView => app.view != before_view,
+                        Cmd::Settings => app.view == View::Settings,
+                        Cmd::Health => {
+                            app.view == View::Settings
+                                && app.settings_section() == SettingsSection::System
+                        }
+                        Cmd::Back if ctx & keymap::ANY_SETTINGS != 0 => app.view != View::Settings,
+                        Cmd::Back => app.query.is_empty(),
+                        Cmd::Reload => action == Action::Reload,
+                        Cmd::Quit => action == Action::Quit,
+                        Cmd::Change => app.theme != before_theme,
+                        Cmd::Save => action == Action::PersistPreferences,
+                        Cmd::ThemeCustomize | Cmd::ThemeEdit => {
+                            matches!(app.overlay, Overlay::CustomTheme { .. })
+                        }
+                        Cmd::ColorDepth => app.preferences.color_mode != before_depth,
+                        Cmd::Confirm => app.overlay != before_overlay || action != Action::None,
+                        Cmd::Cancel => app.overlay == Overlay::None,
+                        _ => true,
+                    };
+                    assert!(ok, "{label}: action {action:?}, overlay {:?}", app.overlay);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 60, "only {checked} bindings checked");
     }
 }

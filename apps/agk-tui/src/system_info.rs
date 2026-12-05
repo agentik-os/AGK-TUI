@@ -224,6 +224,7 @@ pub fn format_token_total(total: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn format_optional_token_total(total: Option<u64>) -> String {
     total
         .map(format_token_total)

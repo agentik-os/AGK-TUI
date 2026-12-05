@@ -32,6 +32,68 @@ pub struct Palette {
     pub warning: Color,
     pub error: Color,
     pub info: Color,
+    /// Third text level: ages, hints, the dimmed screen behind an overlay.
+    pub faint: Color,
+    /// The one rule AGK draws: the column between the list and the pane.
+    pub hairline: Color,
+    /// The TYPING chip, the only filled control in the frame.
+    pub chip_bg: Color,
+    pub chip_fg: Color,
+}
+
+/// The fifteen roles every older theme defines. The four newer roles
+/// (faint, hairline, chip) are derived from them so older themes keep their
+/// look and still fill every role the new frame uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LegacyRoles {
+    background: Color,
+    surface: Color,
+    surface_alt: Color,
+    text: Color,
+    text_muted: Color,
+    accent: Color,
+    accent_alt: Color,
+    selection_bg: Color,
+    selection_text: Color,
+    border: Color,
+    border_focused: Color,
+    success: Color,
+    warning: Color,
+    error: Color,
+    info: Color,
+}
+
+impl From<LegacyRoles> for Palette {
+    fn from(roles: LegacyRoles) -> Self {
+        let rgb = |color: Color| RgbColor::from_color(color);
+        let faint = match (rgb(roles.text_muted), rgb(roles.background)) {
+            (Some(muted), Some(background)) => blend(muted, background, 40).color(),
+            _ => Color::DarkGray,
+        };
+        let chip_fg =
+            rgb(roles.accent).map_or(Color::Black, |accent| contrast_text(accent).color());
+        Self {
+            background: roles.background,
+            surface: roles.surface,
+            surface_alt: roles.surface_alt,
+            text: roles.text,
+            text_muted: roles.text_muted,
+            accent: roles.accent,
+            accent_alt: roles.accent_alt,
+            selection_bg: roles.selection_bg,
+            selection_text: roles.selection_text,
+            border: roles.border,
+            border_focused: roles.border_focused,
+            success: roles.success,
+            warning: roles.warning,
+            error: roles.error,
+            info: roles.info,
+            faint,
+            hairline: roles.border,
+            chip_bg: roles.accent,
+            chip_fg,
+        }
+    }
 }
 
 /// Serializable RGB value used by the in-app custom theme editor.
@@ -163,7 +225,7 @@ impl CustomColors {
 
     pub fn palette(self) -> Palette {
         let selection_bg = blend(self.background, self.accent, 38);
-        Palette {
+        LegacyRoles {
             background: self.background.color(),
             surface: self.surface.color(),
             surface_alt: blend(self.surface, self.text, 12).color(),
@@ -180,6 +242,7 @@ impl CustomColors {
             error: self.error.color(),
             info: self.info.color(),
         }
+        .into()
     }
 }
 
@@ -210,6 +273,10 @@ pub enum Theme {
     /// Follows the real colors reported by the host terminal.
     #[default]
     Auto,
+    /// The Agentik terminal palette on a dark background.
+    AgentikDark,
+    /// The Agentik terminal palette on a light background.
+    AgentikLight,
     ClassicDark,
     ClassicLight,
     HermesDark,
@@ -228,8 +295,10 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Auto,
+        Self::AgentikDark,
+        Self::AgentikLight,
         Self::ClassicDark,
         Self::ClassicLight,
         Self::HermesDark,
@@ -251,6 +320,8 @@ impl Theme {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::AgentikDark => "agentik-dark",
+            Self::AgentikLight => "agentik-light",
             Self::ClassicDark => "classic-dark",
             Self::ClassicLight => "classic-light",
             Self::HermesDark => "hermes-dark",
@@ -272,6 +343,8 @@ impl Theme {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
+            Self::AgentikDark => "Agentik Dark",
+            Self::AgentikLight => "Agentik Light",
             Self::ClassicDark => "Classic Dark",
             Self::ClassicLight => "Classic Light",
             Self::HermesDark => "Hermes Dark",
@@ -292,7 +365,9 @@ impl Theme {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Auto => "Follows your terminal: its real background, text and light/dark mode.",
+            Self::Auto => "Follows the terminal background: the dark or light Agentik palette.",
+            Self::AgentikDark => "Warm neutrals on a near-black canvas with one blue accent.",
+            Self::AgentikLight => "Warm paper neutrals with one blue accent.",
             Self::ClassicDark => "Neutral graphite, crisp white type and a restrained blue accent.",
             Self::ClassicLight => "Clean paper white, charcoal type and quiet professional blue.",
             Self::HermesDark => "Official Hermes gold and bronze on deep navy-black.",
@@ -311,6 +386,30 @@ impl Theme {
         }
     }
 
+    /// The rows of the Appearance picker. The older themes stay loadable
+    /// from tui.conf and are offered in the command palette.
+    pub const PICKER: [Self; 4] = [
+        Self::Auto,
+        Self::AgentikDark,
+        Self::AgentikLight,
+        Self::Custom,
+    ];
+
+    /// Short label used in the Appearance picker.
+    pub const fn picker_label(self) -> &'static str {
+        match self {
+            Self::AgentikDark => "Dark",
+            Self::AgentikLight => "Light",
+            other => other.name(),
+        }
+    }
+
+    /// True for the themes that existed before the Agentik palettes.
+    pub fn is_legacy(self) -> bool {
+        !Self::PICKER.contains(&self)
+    }
+
+    #[cfg(test)]
     pub fn next(self) -> Self {
         let index = Self::ALL
             .iter()
@@ -319,6 +418,7 @@ impl Theme {
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
+    #[cfg(test)]
     pub fn previous(self) -> Self {
         let index = Self::ALL
             .iter()
@@ -332,6 +432,8 @@ impl Theme {
         // Preserve preferences written by the pre-provider AGK themes.
         match slug.to_ascii_lowercase().as_str() {
             "terminal" | "system" | "default" => return Some(Self::Auto),
+            "dark" | "agentik" => return Some(Self::AgentikDark),
+            "light" => return Some(Self::AgentikLight),
             "gold" | "ares" => return Some(Self::HermesDark),
             "ocean" | "nord" => return Some(Self::CodexDark),
             "mono" | "matrix" => return Some(Self::CodexLight),
@@ -370,7 +472,9 @@ impl Theme {
     pub fn palette(self) -> Palette {
         match self {
             Self::Auto => ansi_native_palette(),
-            Self::ClassicDark => Palette {
+            Self::AgentikDark => agentik_palette(&AGENTIK_DARK),
+            Self::AgentikLight => agentik_palette(&AGENTIK_LIGHT),
+            Self::ClassicDark => LegacyRoles {
                 background: Color::Rgb(15, 17, 21),
                 surface: Color::Rgb(22, 25, 30),
                 surface_alt: Color::Rgb(31, 36, 43),
@@ -386,8 +490,9 @@ impl Theme {
                 warning: Color::Rgb(224, 173, 82),
                 error: Color::Rgb(224, 99, 105),
                 info: Color::Rgb(104, 166, 255),
-            },
-            Self::ClassicLight => Palette {
+            }
+            .into(),
+            Self::ClassicLight => LegacyRoles {
                 background: Color::Rgb(250, 250, 249),
                 surface: Color::Rgb(246, 247, 248),
                 surface_alt: Color::Rgb(233, 236, 240),
@@ -403,8 +508,9 @@ impl Theme {
                 warning: Color::Rgb(153, 103, 29),
                 error: Color::Rgb(180, 58, 66),
                 info: Color::Rgb(37, 99, 180),
-            },
-            Self::HermesDark => Palette {
+            }
+            .into(),
+            Self::HermesDark => LegacyRoles {
                 background: Color::Rgb(16, 16, 20),
                 surface: Color::Rgb(26, 26, 46),
                 surface_alt: Color::Rgb(51, 51, 85),
@@ -420,8 +526,9 @@ impl Theme {
                 warning: Color::Rgb(255, 167, 38),
                 error: Color::Rgb(239, 83, 80),
                 info: Color::Rgb(77, 171, 247),
-            },
-            Self::HermesLight => Palette {
+            }
+            .into(),
+            Self::HermesLight => LegacyRoles {
                 background: Color::Rgb(255, 255, 255),
                 surface: Color::Rgb(250, 248, 242),
                 surface_alt: Color::Rgb(240, 232, 216),
@@ -437,8 +544,9 @@ impl Theme {
                 warning: Color::Rgb(149, 97, 21),
                 error: Color::Rgb(193, 66, 64),
                 info: Color::Rgb(55, 123, 179),
-            },
-            Self::ClaudeDark => Palette {
+            }
+            .into(),
+            Self::ClaudeDark => LegacyRoles {
                 background: Color::Rgb(24, 22, 20),
                 surface: Color::Rgb(34, 31, 28),
                 surface_alt: Color::Rgb(50, 44, 39),
@@ -454,8 +562,9 @@ impl Theme {
                 warning: Color::Rgb(224, 167, 88),
                 error: Color::Rgb(222, 94, 91),
                 info: Color::Rgb(117, 155, 194),
-            },
-            Self::ClaudeLight => Palette {
+            }
+            .into(),
+            Self::ClaudeLight => LegacyRoles {
                 background: Color::Rgb(250, 249, 246),
                 surface: Color::Rgb(246, 242, 236),
                 surface_alt: Color::Rgb(234, 226, 215),
@@ -471,8 +580,9 @@ impl Theme {
                 warning: Color::Rgb(151, 99, 30),
                 error: Color::Rgb(178, 55, 55),
                 info: Color::Rgb(58, 105, 151),
-            },
-            Self::CodexDark => Palette {
+            }
+            .into(),
+            Self::CodexDark => LegacyRoles {
                 background: Color::Rgb(13, 17, 18),
                 surface: Color::Rgb(20, 27, 28),
                 surface_alt: Color::Rgb(30, 42, 42),
@@ -488,8 +598,9 @@ impl Theme {
                 warning: Color::Rgb(221, 171, 83),
                 error: Color::Rgb(231, 103, 103),
                 info: Color::Rgb(84, 166, 222),
-            },
-            Self::CodexLight => Palette {
+            }
+            .into(),
+            Self::CodexLight => LegacyRoles {
                 background: Color::Rgb(248, 250, 249),
                 surface: Color::Rgb(240, 246, 243),
                 surface_alt: Color::Rgb(222, 237, 231),
@@ -505,8 +616,9 @@ impl Theme {
                 warning: Color::Rgb(151, 102, 25),
                 error: Color::Rgb(183, 58, 58),
                 info: Color::Rgb(43, 104, 163),
-            },
-            Self::PureBlack => Palette {
+            }
+            .into(),
+            Self::PureBlack => LegacyRoles {
                 background: Color::Rgb(0, 0, 0),
                 surface: Color::Rgb(5, 5, 5),
                 surface_alt: Color::Rgb(15, 15, 15),
@@ -522,8 +634,9 @@ impl Theme {
                 warning: Color::Rgb(242, 194, 105),
                 error: Color::Rgb(244, 112, 124),
                 info: Color::Rgb(126, 184, 255),
-            },
-            Self::PureWhite => Palette {
+            }
+            .into(),
+            Self::PureWhite => LegacyRoles {
                 background: Color::Rgb(255, 255, 255),
                 surface: Color::Rgb(250, 250, 250),
                 surface_alt: Color::Rgb(238, 238, 238),
@@ -539,8 +652,9 @@ impl Theme {
                 warning: Color::Rgb(137, 86, 0),
                 error: Color::Rgb(170, 36, 47),
                 info: Color::Rgb(17, 75, 145),
-            },
-            Self::Midnight => Palette {
+            }
+            .into(),
+            Self::Midnight => LegacyRoles {
                 background: Color::Rgb(5, 10, 24),
                 surface: Color::Rgb(10, 19, 39),
                 surface_alt: Color::Rgb(18, 32, 59),
@@ -556,8 +670,9 @@ impl Theme {
                 warning: Color::Rgb(235, 184, 92),
                 error: Color::Rgb(241, 106, 126),
                 info: Color::Rgb(93, 214, 255),
-            },
-            Self::Graphite => Palette {
+            }
+            .into(),
+            Self::Graphite => LegacyRoles {
                 background: Color::Rgb(18, 18, 19),
                 surface: Color::Rgb(27, 28, 30),
                 surface_alt: Color::Rgb(39, 40, 43),
@@ -573,8 +688,9 @@ impl Theme {
                 warning: Color::Rgb(211, 170, 96),
                 error: Color::Rgb(215, 105, 109),
                 info: Color::Rgb(127, 166, 204),
-            },
-            Self::TerminalAmber => Palette {
+            }
+            .into(),
+            Self::TerminalAmber => LegacyRoles {
                 background: Color::Rgb(18, 11, 2),
                 surface: Color::Rgb(29, 19, 5),
                 surface_alt: Color::Rgb(48, 31, 7),
@@ -590,8 +706,9 @@ impl Theme {
                 warning: Color::Rgb(255, 176, 46),
                 error: Color::Rgb(236, 94, 74),
                 info: Color::Rgb(106, 171, 210),
-            },
-            Self::TerminalGreen => Palette {
+            }
+            .into(),
+            Self::TerminalGreen => LegacyRoles {
                 background: Color::Rgb(2, 15, 8),
                 surface: Color::Rgb(6, 27, 14),
                 surface_alt: Color::Rgb(10, 46, 23),
@@ -607,7 +724,8 @@ impl Theme {
                 warning: Color::Rgb(231, 190, 83),
                 error: Color::Rgb(235, 93, 103),
                 info: Color::Rgb(87, 190, 225),
-            },
+            }
+            .into(),
             Self::Custom => CustomColors::default().palette(),
         }
     }
@@ -740,6 +858,17 @@ pub struct ResolvedPalette {
     pub paints_background: bool,
     /// True when a light/dark mismatch forced the canvas to be painted.
     pub adapted: bool,
+    /// The depth the palette was reduced to. At 16 colours the renderer
+    /// marks selection and the chip with reverse video instead of colour.
+    pub depth: ColorDepth,
+}
+
+impl ResolvedPalette {
+    /// True when selection must be drawn with reverse video: 16-colour
+    /// terminals, and the ANSI-native palette that has no selection colour.
+    pub fn reverse_selection(&self) -> bool {
+        self.depth == ColorDepth::Ansi16 || self.palette.selection_bg == Color::Reset
+    }
 }
 
 const DARK_INK: RgbColor = RgbColor(12, 14, 18);
@@ -856,6 +985,11 @@ impl CustomColors {
 
 /// Used by Auto when the terminal did not report its colors: only the
 /// terminal's own ANSI palette is used, so text is readable on any theme.
+///
+/// It is the ANSI-native Agentik variant: the terminal's own background and
+/// text, DarkGray for the quieter levels, Blue for the accent and the chip.
+/// Selection has no colour of its own (`Reset`): the renderer uses reverse
+/// video, which every terminal draws readably.
 fn ansi_native_palette() -> Palette {
     Palette {
         background: Color::Reset,
@@ -863,16 +997,95 @@ fn ansi_native_palette() -> Palette {
         surface_alt: Color::Reset,
         text: Color::Reset,
         text_muted: Color::DarkGray,
-        accent: Color::Cyan,
-        accent_alt: Color::LightCyan,
-        selection_bg: Color::Blue,
-        selection_text: Color::White,
+        accent: Color::Blue,
+        accent_alt: Color::DarkGray,
+        selection_bg: Color::Reset,
+        selection_text: Color::Reset,
         border: Color::DarkGray,
-        border_focused: Color::Cyan,
+        border_focused: Color::Blue,
         success: Color::Green,
         warning: Color::Yellow,
         error: Color::Red,
         info: Color::Blue,
+        faint: Color::DarkGray,
+        hairline: Color::DarkGray,
+        chip_bg: Color::Blue,
+        chip_fg: Color::White,
+    }
+}
+
+/// The Agentik terminal palette from the redesign proposal
+/// (`terminal_palette` in docs/redesign-2026-12/proposal-data.json).
+struct AgentikRoles {
+    bg: RgbColor,
+    surface: RgbColor,
+    sel: RgbColor,
+    text: RgbColor,
+    muted: RgbColor,
+    faint: RgbColor,
+    hairline: RgbColor,
+    accent: RgbColor,
+    ok: RgbColor,
+    warn: RgbColor,
+    err: RgbColor,
+    chip_bg: RgbColor,
+    chip_fg: RgbColor,
+}
+
+const AGENTIK_DARK: AgentikRoles = AgentikRoles {
+    bg: RgbColor(0x0B, 0x0B, 0x0C),
+    surface: RgbColor(0x1C, 0x1C, 0x1F),
+    sel: RgbColor(0x2A, 0x2A, 0x30),
+    text: RgbColor(0xF6, 0xF5, 0xF3),
+    muted: RgbColor(0x9A, 0x9A, 0xA2),
+    faint: RgbColor(0x5F, 0x5F, 0x68),
+    hairline: RgbColor(0x2A, 0x2A, 0x2E),
+    accent: RgbColor(0x7C, 0x92, 0xFF),
+    ok: RgbColor(0x5F, 0xCB, 0x8B),
+    warn: RgbColor(0xE8, 0xB0, 0x4A),
+    err: RgbColor(0xF0, 0x70, 0x6A),
+    chip_bg: RgbColor(0x7C, 0x92, 0xFF),
+    chip_fg: RgbColor(0x0B, 0x0B, 0x0C),
+};
+
+const AGENTIK_LIGHT: AgentikRoles = AgentikRoles {
+    bg: RgbColor(0xF6, 0xF5, 0xF3),
+    surface: RgbColor(0xFF, 0xFF, 0xFF),
+    sel: RgbColor(0xE9, 0xE7, 0xE2),
+    text: RgbColor(0x0B, 0x0B, 0x0C),
+    muted: RgbColor(0x76, 0x76, 0x7E),
+    faint: RgbColor(0x98, 0x98, 0x9F),
+    hairline: RgbColor(0xE6, 0xE5, 0xE3),
+    accent: RgbColor(0x4F, 0x6B, 0xFF),
+    ok: RgbColor(0x1E, 0x8A, 0x52),
+    warn: RgbColor(0xA8, 0x6A, 0x00),
+    err: RgbColor(0xC8, 0x37, 0x2D),
+    chip_bg: RgbColor(0x4F, 0x6B, 0xFF),
+    chip_fg: RgbColor(0xFF, 0xFF, 0xFF),
+};
+
+fn agentik_palette(roles: &AgentikRoles) -> Palette {
+    Palette {
+        background: roles.bg.color(),
+        surface: roles.surface.color(),
+        surface_alt: roles.surface.color(),
+        text: roles.text.color(),
+        text_muted: roles.muted.color(),
+        accent: roles.accent.color(),
+        // One accent only: the secondary accent role reads as muted.
+        accent_alt: roles.muted.color(),
+        selection_bg: roles.sel.color(),
+        selection_text: roles.text.color(),
+        border: roles.hairline.color(),
+        border_focused: roles.accent.color(),
+        success: roles.ok.color(),
+        warning: roles.warn.color(),
+        error: roles.err.color(),
+        info: roles.accent.color(),
+        faint: roles.faint.color(),
+        hairline: roles.hairline.color(),
+        chip_bg: roles.chip_bg.color(),
+        chip_fg: roles.chip_fg.color(),
     }
 }
 
@@ -891,6 +1104,8 @@ impl Palette {
         fix(&mut self.accent_alt, 3.2);
         fix(&mut self.border_focused, 3.0);
         fix(&mut self.border, 1.6);
+        fix(&mut self.faint, 2.2);
+        fix(&mut self.hairline, 1.3);
         fix(&mut self.success, 3.2);
         fix(&mut self.warning, 3.2);
         fix(&mut self.error, 3.2);
@@ -900,6 +1115,12 @@ impl Palette {
             RgbColor::from_color(self.selection_text),
         ) {
             self.selection_text = text.readable_on(selection, 4.5).color();
+        }
+        if let (Some(chip), Some(text)) = (
+            RgbColor::from_color(self.chip_bg),
+            RgbColor::from_color(self.chip_fg),
+        ) {
+            self.chip_fg = text.readable_on(chip, 4.5).color();
         }
         self
     }
@@ -921,6 +1142,10 @@ impl Palette {
             &mut self.warning,
             &mut self.error,
             &mut self.info,
+            &mut self.faint,
+            &mut self.hairline,
+            &mut self.chip_bg,
+            &mut self.chip_fg,
         ] {
             *color = map(*color);
         }
@@ -994,13 +1219,15 @@ fn nearest_ansi16(red: u8, green: u8, blue: u8) -> Color {
 }
 
 impl Theme {
-    /// The palette before terminal adaptation; Auto is derived from the
-    /// terminal's reported colors when they are known.
+    /// The palette before terminal adaptation. Auto maps to the Agentik
+    /// palette that matches the terminal's reported background, or to the
+    /// ANSI-native variant when the terminal reported nothing.
     pub fn base_palette(self, custom: CustomColors, terminal: TerminalProfile) -> Palette {
         match (self, terminal.background) {
-            (Self::Auto, Some(background)) => {
-                CustomColors::from_terminal(background, terminal.foreground).palette()
+            (Self::Auto, Some(background)) if background.is_light() => {
+                agentik_palette(&AGENTIK_LIGHT)
             }
+            (Self::Auto, Some(_)) => agentik_palette(&AGENTIK_DARK),
             _ => self.palette_with_custom(custom),
         }
     }
@@ -1047,6 +1274,7 @@ impl Theme {
             palette: palette.mapped(|color| downgrade(color, depth)),
             paints_background,
             adapted: mismatch,
+            depth,
         }
     }
 }
@@ -1055,14 +1283,20 @@ pub const DEFAULT_REFRESH_MS: u64 = 1_000;
 
 /// Preferences persisted outside the Agentik registries because they only
 /// affect this local presentation surface.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Preferences {
     pub theme: Theme,
     pub custom_colors: CustomColors,
     pub color_mode: ColorMode,
     pub split_preview: bool,
+    /// Accepted and written back unchanged so a value in tui.conf survives,
+    /// but no longer read: the registry refreshes on a fixed cadence.
     pub refresh_ms: u64,
     pub session_order: SessionOrder,
+    /// Hide the session list while typing, so the pane takes the full width.
+    pub hide_list_while_typing: bool,
+    /// Name shown at the right of the header, e.g. `OLED`.
+    pub host_label: Option<String>,
 }
 
 impl Default for Preferences {
@@ -1074,6 +1308,8 @@ impl Default for Preferences {
             split_preview: true,
             refresh_ms: DEFAULT_REFRESH_MS,
             session_order: SessionOrder::default(),
+            hide_list_while_typing: false,
+            host_label: None,
         }
     }
 }
@@ -1110,13 +1346,22 @@ impl Preferences {
             self.refresh_ms
         };
         let mut contents = format!(
-            "# AGK native TUI preferences\ntheme={}\ncolors={}\nsplit_preview={}\nrefresh_ms={}\nsession_order={}\n",
+            "# AGK native TUI preferences\ntheme={}\ncolors={}\nsplit_preview={}\nrefresh_ms={}\nsession_order={}\nhide_list_while_typing={}\n",
             self.theme.slug(),
             self.color_mode.slug(),
             self.split_preview,
             refresh_ms,
-            self.session_order.slug()
+            self.session_order.slug(),
+            self.hide_list_while_typing,
         );
+        if let Some(label) = self
+            .host_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            contents.push_str(&format!("host_label={label}\n"));
+        }
         for index in 0..CustomColors::LEN {
             contents.push_str(&format!(
                 "{}={}\n",
@@ -1158,6 +1403,21 @@ impl Preferences {
                 "session_order" => {
                     if let Some(order) = SessionOrder::from_slug(value) {
                         preferences.session_order = order;
+                    }
+                }
+                "hide_list_while_typing" => match value.to_ascii_lowercase().as_str() {
+                    "true" => preferences.hide_list_while_typing = true,
+                    "false" => preferences.hide_list_while_typing = false,
+                    _ => {}
+                },
+                "host_label" => {
+                    let label = value
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(32)
+                        .collect::<String>();
+                    if !label.trim().is_empty() {
+                        preferences.host_label = Some(label.trim().to_owned());
                     }
                 }
                 "refresh_ms" => {
@@ -1307,12 +1567,43 @@ mod tests {
             theme: Theme::ClaudeLight,
             split_preview: false,
             refresh_ms: 2_500,
+            hide_list_while_typing: true,
+            host_label: Some("OLED".into()),
             ..Preferences::default()
         };
 
         expected.save_to(&path).expect("save preferences");
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(
+            contents.contains("hide_list_while_typing=true"),
+            "{contents}"
+        );
+        assert!(contents.contains("host_label=OLED"), "{contents}");
 
         assert_eq!(Preferences::load_from(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_legacy_preference_file_loads_without_the_new_keys() {
+        let directory = TestDirectory::new();
+        let path = directory.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "theme=ares\nrefresh_ms=250\n").unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.theme, Theme::HermesDark);
+        assert_eq!(loaded.refresh_ms, 250);
+        assert!(!loaded.hide_list_while_typing);
+        assert_eq!(loaded.host_label, None);
+        loaded.save_to(&path).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("refresh_ms=250"), "{contents}");
+        assert!(!contents.contains("host_label"), "{contents}");
+        // The owner's saved theme keeps loading.
+        fs::write(&path, "theme=midnight\n").unwrap();
+        assert_eq!(
+            Preferences::load_from(&path).unwrap().theme,
+            Theme::Midnight
+        );
     }
 
     #[test]
@@ -1457,12 +1748,16 @@ mod tests {
                 "{} accent",
                 theme.slug()
             );
-            assert_ne!(
-                palette.surface,
-                palette.surface_alt,
-                "{} surfaces",
-                theme.slug()
-            );
+            // Spec §9.2: the Agentik themes map surface_alt to surface on
+            // purpose (one surface level), so only older themes need two.
+            if !matches!(theme, Theme::AgentikDark | Theme::AgentikLight) {
+                assert_ne!(
+                    palette.surface,
+                    palette.surface_alt,
+                    "{} surfaces",
+                    theme.slug()
+                );
+            }
             assert_ne!(
                 palette.success,
                 palette.warning,
@@ -1523,7 +1818,104 @@ mod tests {
         );
         assert!(!resolved.paints_background);
         assert_eq!(resolved.palette.text, Color::Reset);
-        assert_eq!(resolved.palette.accent, Color::Cyan);
+        // Spec §9.3: the ANSI-native Agentik variant uses Blue for the
+        // accent and the chip (it was Cyan before step 1).
+        assert_eq!(resolved.palette.accent, Color::Blue);
+        assert_eq!(resolved.palette.chip_bg, Color::Blue);
+        for quiet in [
+            resolved.palette.text_muted,
+            resolved.palette.faint,
+            resolved.palette.hairline,
+        ] {
+            assert_eq!(quiet, Color::DarkGray);
+        }
+        assert!(resolved.reverse_selection());
+    }
+
+    #[test]
+    fn agentik_themes_and_auto_mapping() {
+        let dark_report = terminal((0x0B, 0x0B, 0x0C));
+        let light_report = terminal((0xF6, 0xF5, 0xF3));
+        let auto_dark = Theme::Auto.resolve(CustomColors::default(), dark_report, ColorMode::Auto);
+        let agentik_dark =
+            Theme::AgentikDark.resolve(CustomColors::default(), dark_report, ColorMode::Auto);
+        let auto_light =
+            Theme::Auto.resolve(CustomColors::default(), light_report, ColorMode::Auto);
+        let agentik_light =
+            Theme::AgentikLight.resolve(CustomColors::default(), light_report, ColorMode::Auto);
+        assert_eq!(auto_dark.palette, agentik_dark.palette);
+        assert_eq!(auto_light.palette, agentik_light.palette);
+        assert_eq!(agentik_dark.palette.accent, Color::Rgb(0x7C, 0x92, 0xFF));
+        assert_eq!(agentik_light.palette.accent, Color::Rgb(0x4F, 0x6B, 0xFF));
+        assert_eq!(agentik_dark.palette.chip_fg, Color::Rgb(0x0B, 0x0B, 0x0C));
+        assert_eq!(agentik_light.palette.chip_fg, Color::Rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(agentik_dark.palette.hairline, Color::Rgb(0x2A, 0x2A, 0x2E));
+        assert_eq!(agentik_light.palette.faint, Color::Rgb(0x98, 0x98, 0x9F));
+        let native = Theme::Auto.resolve(
+            CustomColors::default(),
+            TerminalProfile::default(),
+            ColorMode::Auto,
+        );
+        assert_eq!(native.palette.accent, Color::Blue);
+        for resolved in [auto_dark, agentik_dark, auto_light, agentik_light, native] {
+            assert!(!resolved.paints_background);
+            assert_eq!(resolved.palette.background, Color::Reset);
+        }
+        assert!(!Theme::AgentikDark.paints_background());
+        assert!(!Theme::AgentikLight.paints_background());
+        // A light Agentik theme on a dark terminal reuses the mismatch logic.
+        let mismatch =
+            Theme::AgentikLight.resolve(CustomColors::default(), dark_report, ColorMode::Auto);
+        assert!(mismatch.paints_background && mismatch.adapted);
+    }
+
+    #[test]
+    fn every_legacy_theme_name_still_loads() {
+        let expected = [
+            ("auto", Theme::Auto),
+            ("terminal", Theme::Auto),
+            ("system", Theme::Auto),
+            ("default", Theme::Auto),
+            ("gold", Theme::HermesDark),
+            ("ares", Theme::HermesDark),
+            ("ocean", Theme::CodexDark),
+            ("nord", Theme::CodexDark),
+            ("mono", Theme::CodexLight),
+            ("matrix", Theme::CodexLight),
+            ("classic-dark", Theme::ClassicDark),
+            ("classic-light", Theme::ClassicLight),
+            ("hermes-dark", Theme::HermesDark),
+            ("hermes-light", Theme::HermesLight),
+            ("claude-dark", Theme::ClaudeDark),
+            ("claude-light", Theme::ClaudeLight),
+            ("codex-dark", Theme::CodexDark),
+            ("codex-light", Theme::CodexLight),
+            ("pure-black", Theme::PureBlack),
+            ("pure-white", Theme::PureWhite),
+            ("midnight", Theme::Midnight),
+            ("graphite", Theme::Graphite),
+            ("terminal-amber", Theme::TerminalAmber),
+            ("terminal-green", Theme::TerminalGreen),
+            ("custom", Theme::Custom),
+            ("agentik-dark", Theme::AgentikDark),
+            ("dark", Theme::AgentikDark),
+            ("agentik", Theme::AgentikDark),
+            ("agentik-light", Theme::AgentikLight),
+            ("light", Theme::AgentikLight),
+        ];
+        for (slug, theme) in expected {
+            assert_eq!(Theme::from_slug(slug), Some(theme), "{slug}");
+            assert_eq!(
+                Preferences::parse(&format!("theme={slug}\n")).theme,
+                theme,
+                "{slug} from tui.conf"
+            );
+        }
+        // Every older theme stays out of the picker but keeps loading.
+        for theme in Theme::ALL {
+            assert_eq!(theme.is_legacy(), !Theme::PICKER.contains(&theme));
+        }
+        assert!(Theme::Midnight.is_legacy());
     }
 
     #[test]

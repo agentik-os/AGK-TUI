@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 3
+
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  › ▌Search sessions, actions, views, the…  │
+ │                                            │
+ │  This session · Ship Dusty 1.2 release n…  │
+ │   Set title…                            r  │
+ │   Auto-title with the local model       a  │
+ │   Rename session id…                    R  │
+ │   Close and archive…                    x  │
+ │   Open and type                         ⏎  │
+ │                                            │
+ │  Create                                    │
+ │   New session…                          n  │
+ │                                            │
+ │  Go to                                     │
+ │   Sessions                              1  │
+ │   Projects                              2  │
+ │   Library                               3  │
+ │   Library: Agents                          │
+ │   Library: OS                              │
+ │   Library: MCP                             │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close

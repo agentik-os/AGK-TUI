@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● agktest           ╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   agk-tui · AGK-TUI │                                                                            │
+ ● dummy-a           │  › ▌Search sessions, actions, views, themes, settings                      │
+   sleep · AGK-TUI · │                                                                            │
+ ● dummy-b           │  This session · dummy-a                                                    │
+   shell · AGK-TUI · │   Set title…                                                            r  │
+                     │   Auto-title with the local model                                       a  │
+                     │   Rename session id…                                                    R  │
+                     │   Close and archive…                                                    x  │
+                     │   Open and type                                                         ⏎  │
+                     │                                                                            │
+                     │  Create                                                                    │
+                     │   New session…                                                          n  │
+                     │                                                                            │
+                     │  Go to                                                                     │
+                     │   Sessions                                                              1  │
+                     │   Projects                                                              2  │
+                     │   Library                                                               3  │
+                     │   Library: Agents                                                          │
+                     │   Library: OS                                                              │
+                     │   Library: MCP                                                             │
+                     │   Library: Skills                                                          │
+                     │   Library: Rules                                                           │
+                     │   Settings                                                              ,  │
+                     │                                                                            │
+                     ╰────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close
