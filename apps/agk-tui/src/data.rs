@@ -424,10 +424,53 @@ pub struct RegistryClient {
     /// Detected projects and when they were scanned; folders rarely change,
     /// so the scan does not run on every registry refresh.
     detected_projects: Arc<Mutex<ProjectScan>>,
+    /// Rows read from each Hermes state database, keyed by the database's
+    /// file stamp. A refresh reopens only the databases that changed, so 40
+    /// profiles cost 40 `stat` calls instead of 40 SQLite opens and scans.
+    gateway_rows: Arc<Mutex<GatewayCache>>,
+    /// The MCP inventory parses several config files and probes Composio; it
+    /// changes rarely, so it is reused for a few seconds.
+    mcp_inventory: Arc<Mutex<Option<McpInventoryCache>>>,
 }
+
+type McpInventoryCache = (Instant, Vec<FileStamp>, Vec<CapabilityRecord>, Vec<String>);
 
 /// The last project scan and when it ran.
 type ProjectScan = Option<(Instant, Vec<ControlObject>)>;
+
+/// One open messaging conversation as stored by Hermes:
+/// (session id, source, title, cwd, started_at, last activity).
+type GatewayRow = (String, String, String, String, f64, f64);
+
+/// Cached conversation rows per Hermes state database.
+type GatewayCache = HashMap<PathBuf, (FileStamp, Vec<GatewayRow>)>;
+
+/// How long the MCP inventory is reused before it is read again.
+const MCP_INVENTORY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Size and modification time of a SQLite database and its WAL. Any write by
+/// Hermes changes one of them, so an equal stamp means equal rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    db: Option<(u64, std::time::SystemTime)>,
+    wal: Option<(u64, std::time::SystemTime)>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        let stamp = |path: &Path| {
+            fs::metadata(path)
+                .ok()
+                .and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+        };
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        Self {
+            db: stamp(path),
+            wal: stamp(Path::new(&wal)),
+        }
+    }
+}
 
 impl RegistryClient {
     /// Discover the current user's canonical registry locations.
@@ -441,12 +484,17 @@ impl RegistryClient {
             environment: environment.into(),
             paths,
             detected_projects: Arc::default(),
+            gateway_rows: Arc::default(),
+            mcp_inventory: Arc::default(),
         }
     }
 
     /// Makes the next load scan the project folders again.
     pub fn forget_detected_projects(&self) {
         if let Ok(mut cache) = self.detected_projects.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.mcp_inventory.lock() {
             *cache = None;
         }
     }
@@ -736,65 +784,24 @@ impl RegistryClient {
             .collect::<HashSet<_>>();
         let mut records = Vec::new();
 
+        let mut cache = self
+            .gateway_rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Hermes conversation cache is poisoned"))?;
+        cache.retain(|path, _| stores.iter().any(|(_, database)| database == path));
         for (profile, database) in stores {
-            let Some(connection) = open_read_only(&database)? else {
-                continue;
-            };
-            let columns = table_columns(&connection, "sessions")?;
-            if !["id", "source", "session_key", "started_at"]
-                .iter()
-                .all(|column| columns.contains(*column))
-            {
-                continue;
-            }
-            let expression = |column: &str, fallback: &str| {
-                if columns.contains(column) {
-                    format!("COALESCE({column},{fallback})")
-                } else {
-                    fallback.to_owned()
+            let stamp = FileStamp::of(&database);
+            let rows = match cache.get(&database) {
+                Some((cached, rows)) if *cached == stamp => rows.clone(),
+                _ => {
+                    let rows = read_gateway_rows(&database)?;
+                    cache.insert(database.clone(), (stamp, rows.clone()));
+                    rows
                 }
             };
-            let mut clauses = vec![
-                "session_key IS NOT NULL".to_owned(),
-                "TRIM(session_key) <> ''".to_owned(),
-                "LOWER(source) IN ('discord','telegram','slack','whatsapp','matrix','signal','google_chat','mattermost','feishu')".to_owned(),
-            ];
-            if columns.contains("ended_at") {
-                clauses.push("ended_at IS NULL".into());
-            }
-            if columns.contains("archived") {
-                clauses.push("COALESCE(archived,0)=0".into());
-            }
-            if columns.contains("hidden") {
-                clauses.push("COALESCE(hidden,0)=0".into());
-            }
-            if columns.contains("message_count") {
-                clauses.push("COALESCE(message_count,0)>0".into());
-            }
-            let last_activity = expression("last_activity_at", "started_at");
-            let sql = format!(
-                "SELECT id,COALESCE(source,'hermes'),{}, {},started_at,{} \
-                 FROM sessions WHERE {} ORDER BY {} DESC LIMIT 100",
-                expression("title", "''"),
-                expression("cwd", "''"),
-                last_activity,
-                clauses.join(" AND "),
-                last_activity,
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, f64>(5)?,
-                ))
-            })?;
             let workspace = hermes_workspace_for_state_db(&database);
             for row in rows {
-                let (session_id, source, title, cwd, created_at, last_activity) = row?;
+                let (session_id, source, title, cwd, created_at, last_activity) = row;
                 let link = (profile.clone(), session_id.clone());
                 if linked.contains(&link) {
                     continue;
@@ -1254,6 +1261,42 @@ impl RegistryClient {
     }
 
     fn load_mcp_servers(&self, warnings: &mut Vec<String>) -> Vec<CapabilityRecord> {
+        // Keep the expensive parsing cached, but reflect config replacement,
+        // deletion and authentication changes on the very next refresh.
+        let stamps = [
+            &self.paths.hermes_config,
+            &self.paths.claude_config,
+            &self.paths.codex_config,
+            &self.paths.opencode_config,
+            &self.paths.opencode_config_fallback,
+            &self.paths.composio_auth,
+            &self.paths.composio_inventory,
+        ]
+        .map(|path| FileStamp::of(path))
+        .to_vec();
+        if let Ok(cache) = self.mcp_inventory.lock()
+            && let Some((read_at, cached_stamps, records, cached_warnings)) = cache.as_ref()
+            && read_at.elapsed() < MCP_INVENTORY_TTL
+            && *cached_stamps == stamps
+        {
+            warnings.extend(cached_warnings.iter().cloned());
+            return records.clone();
+        }
+        let mut fresh_warnings = Vec::new();
+        let records = self.read_mcp_servers(&mut fresh_warnings);
+        if let Ok(mut cache) = self.mcp_inventory.lock() {
+            *cache = Some((
+                Instant::now(),
+                stamps,
+                records.clone(),
+                fresh_warnings.clone(),
+            ));
+        }
+        warnings.extend(fresh_warnings);
+        records
+    }
+
+    fn read_mcp_servers(&self, warnings: &mut Vec<String>) -> Vec<CapabilityRecord> {
         let mut records = BTreeMap::new();
         for (source, result) in [
             ("Hermes", load_hermes_mcp_servers(&self.paths.hermes_config)),
@@ -1633,6 +1676,67 @@ fn default_agent_prompt() -> String {
     "prompt.md".into()
 }
 
+/// Reads the open messaging conversations of one Hermes state database.
+fn read_gateway_rows(database: &Path) -> Result<Vec<GatewayRow>> {
+    let Some(connection) = open_read_only(database)? else {
+        return Ok(Vec::new());
+    };
+    let columns = table_columns(&connection, "sessions")?;
+    if !["id", "source", "session_key", "started_at"]
+        .iter()
+        .all(|column| columns.contains(*column))
+    {
+        return Ok(Vec::new());
+    }
+    let expression = |column: &str, fallback: &str| {
+        if columns.contains(column) {
+            format!("COALESCE({column},{fallback})")
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let mut clauses = vec![
+                "session_key IS NOT NULL".to_owned(),
+                "TRIM(session_key) <> ''".to_owned(),
+                "LOWER(source) IN ('discord','telegram','slack','whatsapp','matrix','signal','google_chat','mattermost','feishu')".to_owned(),
+            ];
+    if columns.contains("ended_at") {
+        clauses.push("ended_at IS NULL".into());
+    }
+    if columns.contains("archived") {
+        clauses.push("COALESCE(archived,0)=0".into());
+    }
+    if columns.contains("hidden") {
+        clauses.push("COALESCE(hidden,0)=0".into());
+    }
+    if columns.contains("message_count") {
+        clauses.push("COALESCE(message_count,0)>0".into());
+    }
+    let last_activity = expression("last_activity_at", "started_at");
+    let sql = format!(
+        "SELECT id,COALESCE(source,'hermes'),{}, {},started_at,{} \
+                 FROM sessions WHERE {} ORDER BY {} DESC LIMIT 100",
+        expression("title", "''"),
+        expression("cwd", "''"),
+        last_activity,
+        clauses.join(" AND "),
+        last_activity,
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, f64>(5)?,
+        ))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn open_read_only(path: &Path) -> Result<Option<Connection>> {
     match fs::metadata(path) {
         Ok(metadata) if !metadata.is_file() => bail!("{} is not a regular file", path.display()),
@@ -1886,6 +1990,9 @@ pub struct PaneFacts {
     /// The program asked for SGR mouse coordinates rather than legacy ones.
     pub mouse_sgr: bool,
     pub start_command: String,
+    /// `%N` id of the primary pane; empty from a legacy listing. A recreated
+    /// session gets a new id even within the same second.
+    pub pane_id: String,
 }
 
 impl PaneFacts {
@@ -1900,12 +2007,20 @@ impl PaneFacts {
 
 /// `rmux list-panes -a -F` template understood by [`parse_pane_facts`].
 /// The start command stays last because it is the only free-form field.
-pub const PANE_FACTS_FORMAT: &str = "#{session_name}\t#{pane_dead}\t#{pane_activity}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}\t#{alternate_on}\t#{mouse_any_flag}\t#{mouse_sgr_flag}\t#{pane_start_command}";
+pub const PANE_FACTS_FORMAT: &str = "#{session_name}\t#{pane_dead}\t#{pane_activity}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}\t#{alternate_on}\t#{mouse_any_flag}\t#{mouse_sgr_flag}\t#{pane_id}\t#{pane_start_command}";
 
 pub fn parse_pane_facts(listing: &str) -> HashMap<String, PaneFacts> {
     let mut facts: HashMap<String, PaneFacts> = HashMap::new();
     for line in listing.lines() {
-        let fields = line.splitn(10, '\t').collect::<Vec<_>>();
+        // Current listings carry the pane id before the start command;
+        // legacy ten-field lines are still accepted.
+        let mut fields = line.splitn(11, '\t').collect::<Vec<_>>();
+        let pane_id = if fields.len() == 11 && fields[9].starts_with('%') {
+            fields.remove(9).to_owned()
+        } else {
+            fields = line.splitn(10, '\t').collect::<Vec<_>>();
+            String::new()
+        };
         if fields.len() != 10 || fields[0].is_empty() {
             continue;
         }
@@ -1931,6 +2046,7 @@ pub fn parse_pane_facts(listing: &str) -> HashMap<String, PaneFacts> {
                         mouse: fields[7] == "1",
                         mouse_sgr: fields[8] == "1",
                         start_command: fields[9].trim_matches('"').to_owned(),
+                        pane_id,
                     },
                 );
             }

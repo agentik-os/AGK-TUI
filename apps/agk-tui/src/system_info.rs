@@ -51,8 +51,14 @@ pub struct SystemInfoService {
     disks: Disks,
     refresh_interval: Duration,
     last_host_refresh: Option<Instant>,
+    /// Disk usage is the costliest metric (macOS answers it with a
+    /// purgeable-space query) and changes slowly, so it is read rarely.
+    last_disk_refresh: Option<Instant>,
     snapshot: FooterSnapshot,
 }
+
+/// How often the disk list is re-read; CPU and RAM keep the normal cadence.
+pub const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Short name for callers that keep the service directly in application state.
 impl fmt::Debug for SystemInfoService {
@@ -83,6 +89,7 @@ impl SystemInfoService {
             disks: Disks::new(),
             refresh_interval,
             last_host_refresh: None,
+            last_disk_refresh: None,
             snapshot: FooterSnapshot::default(),
         };
         service.force_refresh(None, None, 0);
@@ -142,7 +149,13 @@ impl SystemInfoService {
             .refresh_cpu_specifics(CpuRefreshKind::nothing().with_cpu_usage());
         self.host
             .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        self.disks.refresh(true);
+        if self
+            .last_disk_refresh
+            .is_none_or(|last| now.saturating_duration_since(last) >= DISK_REFRESH_INTERVAL)
+        {
+            self.disks.refresh(true);
+            self.last_disk_refresh = Some(now);
+        }
 
         self.snapshot.git_branch = cwd.as_deref().and_then(git_branch_at);
         self.snapshot.disk_percent = cwd

@@ -1451,7 +1451,11 @@ fn provider_readiness_requires_real_claude_and_codex_credentials() {
 fn live_pane_facts_identify_unmanaged_sessions_and_replace_stale_status() {
     use data::{PANE_FACTS_FORMAT, apply_pane_facts, infer_session_kind, parse_pane_facts};
 
-    assert_eq!(PANE_FACTS_FORMAT.split('\t').count(), 10);
+    assert_eq!(PANE_FACTS_FORMAT.split('\t').count(), 11);
+    // Current listings carry the pane id; it survives a start command with tabs.
+    let current = parse_pane_facts("fresh\t0\t10\t9\t/tmp\tclaude\t0\t0\t0\t%42\t\"claude\targ\"\n");
+    assert_eq!(current["fresh"].pane_id, "%42");
+    assert_eq!(current["fresh"].start_command, "claude\targ");
     let listing = concat!(
         "work\t0\t1000\t900\t/srv/app\t2.1.3\t1\t1\t1\t\"/usr/bin/env X=1 /home/a/.local/bin/claude --flag\"\n",
         "work\t0\t1090\t900\t/srv/app\tzsh\t0\t0\t0\t\"\"\n",

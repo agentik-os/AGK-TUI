@@ -421,6 +421,20 @@ def specialist_command(
     return [hermes, "--in", str(workspace)]
 
 
+def interactive_process_command(command: list[str]) -> list[str]:
+    """Keep macOS terminal agents out of an inherited background daemon class.
+
+    A persistent RMUX server may have been started by a background service.
+    Nice values and `taskpolicy -B` do not clear that inherited process type;
+    spawning as an application does. Only the launch is wrapped, so stored
+    provider arguments and conversation resume IDs remain unchanged.
+    """
+    taskpolicy = "/usr/sbin/taskpolicy"
+    if command and sys.platform == "darwin" and os.access(taskpolicy, os.X_OK):
+        return [taskpolicy, "-a", *command]
+    return list(command)
+
+
 class RmuxRuntime:
     """Typed Agentik adapter over the installed RMUX public CLI contract."""
 
@@ -432,7 +446,7 @@ class RmuxRuntime:
         run("rmux", "new-session", "-d", "-s", name, "-n", kind.upper(),
             "-c", str(cwd), "-e", "AGENTIK_RMUX=1",
             "-e", f"AGENTIK_ENVIRONMENT={environment}",
-            "-e", f"PATH={os.environ.get('PATH', '')}", *command)
+            "-e", f"PATH={os.environ.get('PATH', '')}", *interactive_process_command(command))
 
     def primary_pane(self, session: str) -> str:
         result = run("rmux", "list-panes", "-t", session, "-F", "#{pane_id}", check=False)
@@ -457,7 +471,8 @@ class RmuxRuntime:
         raise RuntimeError(f"RMUX session is still alive after close: {session}{detail}")
 
     def respawn(self, session: str, cwd: str, command: list[str]) -> None:
-        run("rmux", "respawn-pane", "-k", "-t", self.primary_pane(session), "-c", cwd, *command)
+        run("rmux", "respawn-pane", "-k", "-t", self.primary_pane(session), "-c", cwd,
+            *interactive_process_command(command))
 
     def send_input(self, session: str, text: str, *, enter: bool = True) -> None:
         pane = self.primary_pane(session)

@@ -16,7 +16,11 @@ use std::{
     os::unix::process::CommandExt,
     path::PathBuf,
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,6 +52,8 @@ use ui::SessionPreview;
 const FRAME_TIME: Duration = Duration::from_millis(33);
 const INPUT_DRAIN_BUDGET: Duration = Duration::from_millis(8);
 const PREVIEW_REFRESH_TIME: Duration = Duration::from_millis(100);
+/// Preview cadence while the Sessions list, not the provider, has focus.
+const PREVIEW_IDLE_REFRESH_TIME: Duration = Duration::from_millis(250);
 const FOOTER_CONTEXT_REFRESH_TIME: Duration = Duration::from_millis(250);
 const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DOUBLE_TAB_TIME: Duration = Duration::from_millis(320);
@@ -116,7 +122,7 @@ async fn main() -> Result<()> {
             Some(format!("Preferences could not be loaded: {error}")),
         ),
     };
-    let registry = RegistryClient::discover(environment.clone());
+    let registry = Arc::new(RegistryClient::discover(environment.clone()));
     let mut rmux = connect_rmux().await?;
 
     let mut app = App::new(preferences);
@@ -223,8 +229,13 @@ impl Drop for RestoreTerminal {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = leave_screen(&mut io::stdout());
+        // Worker threads (registry refresh, footer metrics) must not hand the
+        // terminal back while the UI keeps running; their panics are re-raised
+        // on the main thread, which restores it there.
+        if std::thread::current().name() == Some("main") {
+            let _ = disable_raw_mode();
+            let _ = leave_screen(&mut io::stdout());
+        }
         log_event(&format!("panic: {info}"));
         default_hook(info);
     }));
@@ -306,15 +317,124 @@ fn pane_facts() -> Option<std::collections::HashMap<String, data::PaneFacts>> {
         .then(|| data::parse_pane_facts(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// Everything a registry refresh reads from disk and from the RMUX CLI.
+/// It is produced on a blocking worker so the keyboard never waits for it.
+struct RefreshOutcome {
+    snapshot: data::RegistrySnapshot,
+    pane_facts: std::collections::HashMap<String, data::PaneFacts>,
+    newest_buffer: Option<terminal::BufferStamp>,
+    /// Text of `newest_buffer`, read here so the UI task never runs `rmux`.
+    newest_text: Option<String>,
+}
+
+/// A refresh that has not finished by now is abandoned (its blocking thread
+/// ends on its own) and counted as a failure, so one wedged `rmux` call cannot
+/// stop refreshes, reconnects and pending-session timeouts.
+const REFRESH_WATCHDOG: Duration = Duration::from_secs(10);
+/// The live session list is one RPC on the UI task; it may not hold input.
+const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Reads the registries, the pane facts and the newest RMUX buffer. Runs on
+/// tokio's blocking pool: SQLite, YAML and `rmux` subprocesses can take
+/// hundreds of milliseconds and must never sit in front of typed input.
+fn read_refresh(
+    registry: &RegistryClient,
+    live_names: &[String],
+    seen_buffer: Option<terminal::BufferStamp>,
+) -> RefreshOutcome {
+    let mut snapshot = registry.load(live_names);
+    // Without fresh facts the modes are unknown, which reads as "plain pane".
+    let pane_facts = pane_facts().unwrap_or_default();
+    data::apply_pane_facts(&mut snapshot, &pane_facts, unix_now());
+    let newest_buffer = terminal::newest_buffer();
+    let newest_text = newest_buffer
+        .as_ref()
+        .filter(|stamp| Some(*stamp) != seen_buffer.as_ref())
+        .and_then(|stamp| terminal::buffer_text(&stamp.name));
+    RefreshOutcome {
+        snapshot,
+        pane_facts,
+        newest_buffer,
+        newest_text,
+    }
+}
+
+/// What the footer needs from the UI to describe the current context.
+#[derive(Clone, Debug, PartialEq)]
+struct FooterContext {
+    tokens: Option<u64>,
+    model: Option<String>,
+    runtimes: usize,
+    directory: Option<PathBuf>,
+}
+
+/// Host metrics (CPU, RAM, disks, git branch) on their own thread. Reading
+/// every disk and spawning `git` costs up to a second; the UI only sends the
+/// context when it changes and copies the latest snapshot when it is ready.
+struct FooterWorker {
+    context: mpsc::Sender<FooterContext>,
+    latest: Arc<Mutex<Option<system_info::FooterSnapshot>>>,
+}
+
+impl FooterWorker {
+    fn start() -> Self {
+        let (context, requests) = mpsc::channel::<FooterContext>();
+        let latest = Arc::new(Mutex::new(None));
+        let published = Arc::clone(&latest);
+        std::thread::Builder::new()
+            .name("agk-footer".into())
+            .spawn(move || {
+                let mut host = SystemInfoService::new();
+                let mut current: Option<FooterContext> = None;
+                loop {
+                    match requests.recv_timeout(system_info::DEFAULT_REFRESH_INTERVAL) {
+                        Ok(mut next) => {
+                            // Only the newest context matters.
+                            while let Ok(newer) = requests.try_recv() {
+                                next = newer;
+                            }
+                            current = Some(next);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    let Some(context) = current.as_ref() else {
+                        continue;
+                    };
+                    host.refresh_for_context(
+                        context.tokens,
+                        context.model.as_deref(),
+                        context.runtimes,
+                        context.directory.as_deref(),
+                    );
+                    if let Ok(mut slot) = published.lock() {
+                        *slot = Some(host.snapshot().clone());
+                    }
+                }
+            })
+            .expect("spawn the footer thread");
+        Self { context, latest }
+    }
+
+    fn take(&self) -> Option<system_info::FooterSnapshot> {
+        self.latest.lock().ok()?.take()
+    }
+}
+
 async fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     rmux: &mut Rmux,
-    registry: &RegistryClient,
+    registry: &Arc<RegistryClient>,
     app: &mut App,
 ) -> Result<()> {
-    let mut host = SystemInfoService::new();
+    let footer = FooterWorker::start();
+    let mut footer_context: Option<FooterContext> = None;
     let mut last_refresh = Instant::now();
     let mut refresh_requested = false;
+    let mut refresh_job: Option<(Instant, tokio::task::JoinHandle<RefreshOutcome>)> = None;
+    let mut manual_refresh_in_flight = false;
+    // The screen is drawn only when something it shows has changed.
+    let mut dirty = true;
     let mut pending_session: Option<PendingSession> = None;
     let mut preview_cache = PreviewCache::default();
     let mut observed_status = app.status.clone();
@@ -332,20 +452,82 @@ async fn run(
     // AGK mirrors panes without attaching a client, so it relays new buffers
     // to the real clipboard itself. The buffer present at startup is old.
     let mut seen_buffer = terminal::newest_buffer();
+    let open_request = open_request_path();
 
     'event_loop: loop {
         if app.status != observed_status {
             observed_status.clone_from(&app.status);
             status_since = Instant::now();
+            dirty = true;
         } else if app.status.is_some() && status_since.elapsed() >= Duration::from_secs(4) {
             app.status = None;
             observed_status = None;
+            dirty = true;
         }
         let refresh_interval = Duration::from_millis(app.preferences.refresh_ms.max(100));
-        if refresh_requested || last_refresh.elapsed() >= refresh_interval {
-            match refresh(rmux, registry, app).await {
-                Ok(()) => {
+        if refresh_job.is_none()
+            && (refresh_requested || last_refresh.elapsed() >= refresh_interval)
+        {
+            // The live list is one fast RPC; the slow disk and CLI reads run
+            // on the blocking pool and are applied when they finish.
+            let listed = tokio::time::timeout(LIST_SESSIONS_TIMEOUT, rmux.list_sessions())
+                .await
+                .map_err(|_| anyhow::anyhow!("RMUX did not answer within 500 ms"))
+                .and_then(|result| result.context("list RMUX sessions"));
+            match listed {
+                Ok(names) => {
+                    let live_names = names
+                        .into_iter()
+                        .map(|name| name.as_ref().to_owned())
+                        .collect::<Vec<_>>();
+                    let registry = Arc::clone(registry);
+                    let seen = seen_buffer.clone();
+                    refresh_job = Some((
+                        Instant::now(),
+                        tokio::task::spawn_blocking(move || {
+                            read_refresh(&registry, &live_names, seen)
+                        }),
+                    ));
+                    manual_refresh_in_flight = refresh_requested;
+                    refresh_requested = false;
+                }
+                Err(error) => {
+                    refresh_failures += 1;
+                    if refresh_failures >= RECONNECT_AFTER_FAILURES {
+                        return Err(error.context("lost the RMUX connection"));
+                    }
+                    app.status = Some(format!("Refresh failed: {error:#}"));
+                    last_refresh = Instant::now();
+                    refresh_requested = false;
+                    dirty = true;
+                }
+            }
+        }
+        if refresh_job
+            .as_ref()
+            .is_some_and(|(started, _)| started.elapsed() >= REFRESH_WATCHDOG)
+        {
+            refresh_job = None;
+            manual_refresh_in_flight = false;
+            refresh_failures += 1;
+            if refresh_failures >= RECONNECT_AFTER_FAILURES {
+                return Err(anyhow::anyhow!("the registry refresh stopped answering")
+                    .context("lost the RMUX connection"));
+            }
+            app.status = Some("Refresh is taking too long; retrying".into());
+            last_refresh = Instant::now();
+            dirty = true;
+        }
+        if refresh_job
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+        {
+            let (_, job) = refresh_job.take().expect("checked above");
+            match job.await {
+                Ok(outcome) => {
                     refresh_failures = 0;
+                    app.pane_facts = outcome.pane_facts;
+                    app.set_snapshot(outcome.snapshot);
                     let resolution = pending_session
                         .as_ref()
                         .map(|pending| resolve_pending_session(app, pending, Instant::now()));
@@ -379,31 +561,51 @@ async fn run(
                         }
                         Some(PendingResolution::Waiting) | None => {}
                     }
-                    if refresh_requested {
+                    if manual_refresh_in_flight {
                         app.status
                             .get_or_insert_with(|| "RMUX and MCP registries refreshed".into());
                     }
-                }
-                Err(error) => {
-                    refresh_failures += 1;
-                    if refresh_failures >= RECONNECT_AFTER_FAILURES {
-                        return Err(error.context("lost the RMUX connection"));
+                    let newest = outcome.newest_buffer;
+                    if newest.is_some() && newest != seen_buffer {
+                        if let Some(text) = outcome.newest_text {
+                            copy_to_clipboard(app, &text, "Provider copy");
+                        }
+                        seen_buffer = newest;
                     }
-                    app.status = Some(format!("Refresh failed: {error:#}"));
+                }
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => {
+                    app.status = Some(format!("Refresh failed: {error}"));
                 }
             }
-            let newest = terminal::newest_buffer();
-            if newest.is_some() && newest != seen_buffer {
-                if let Some(text) = newest
-                    .as_ref()
-                    .and_then(|stamp| terminal::buffer_text(&stamp.name))
-                {
-                    copy_to_clipboard(app, &text, "Provider copy");
-                }
-                seen_buffer = newest;
-            }
+            manual_refresh_in_flight = false;
             last_refresh = Instant::now();
-            refresh_requested = false;
+            dirty = true;
+        }
+
+        if let Some(path) = open_request.as_deref()
+            && let Some(name) = read_open_request(path)
+        {
+            if app
+                .snapshot
+                .runtimes
+                .iter()
+                .any(|runtime| runtime.name == name)
+            {
+                let _ = std::fs::remove_file(path);
+                dirty = true;
+                if app.select_session_by_name(&name) && enter_selected_terminal(app) {
+                    preview_cache.clear();
+                    preview_cache.invalidate_layout();
+                    preview_refresh_requested = true;
+                    app.status = Some(format!("Opened {name} from the Stream Deck"));
+                } else {
+                    app.status = Some(format!("Stream Deck: {name} is not live"));
+                }
+            } else if last_refresh.elapsed() >= Duration::from_millis(500) {
+                // A session created a moment ago is not in the snapshot yet.
+                refresh_requested = true;
+            }
         }
 
         let title = app
@@ -416,8 +618,16 @@ async fn run(
         }
 
         if last_footer_refresh.elapsed() >= FOOTER_CONTEXT_REFRESH_TIME {
-            update_footer(&mut host, app);
+            let context = footer_context_of(app);
+            if footer_context.as_ref() != Some(&context) {
+                let _ = footer.context.send(context.clone());
+                footer_context = Some(context);
+            }
             last_footer_refresh = Instant::now();
+        }
+        if let Some(snapshot) = footer.take() {
+            app.footer = snapshot;
+            dirty = true;
         }
         let size = terminal.size()?;
         let layout = (
@@ -437,6 +647,7 @@ async fn run(
             preview_cache.invalidate_layout();
             preview_refresh_requested = true;
             rendered_layout = Some(layout);
+            dirty = true;
         }
         if app.mode == Mode::Terminal {
             let pane = ui::terminal_preview_area(size, app.expanded);
@@ -449,31 +660,48 @@ async fn run(
         // created or recreated after startup does not stay offline.
         let input_pending = event::poll(Duration::ZERO)?;
         let history_requested = app.preview_scroll > 0 && preview_cache.history.is_none();
+        // A live provider is polled fast while it is in front of the user;
+        // a preview beside the list can lag a little and costs less.
+        let preview_interval = if app.mode == Mode::Terminal {
+            PREVIEW_REFRESH_TIME
+        } else {
+            PREVIEW_IDLE_REFRESH_TIME
+        };
         // The pane is frozen while the pointer is selecting, otherwise the
         // text would scroll away from under the highlight.
         if !app.selecting()
             && preview_is_visible(app)
             && (preview_refresh_requested
                 || history_requested
-                || (!input_pending && last_preview_refresh.elapsed() >= PREVIEW_REFRESH_TIME))
+                || (!input_pending && last_preview_refresh.elapsed() >= preview_interval))
         {
+            let before = preview_cache.fingerprint();
             refresh_preview(rmux, app, &mut preview_cache).await;
+            if preview_cache.fingerprint() != before {
+                dirty = true;
+            }
             last_preview_refresh = Instant::now();
             preview_refresh_requested = false;
-        } else if app.view != View::Sessions {
+        } else if app.view != View::Sessions && preview_cache.session.is_some() {
             preview_cache.clear();
+            dirty = true;
         }
-        let frame = terminal.draw(|frame| ui::draw(frame, app, preview_cache.view()))?;
-        if grid_capture_pending || app.selecting() {
-            app.preview_grid = app
-                .preview_rect
-                .map(|rect| ui::capture_preview_grid(frame.buffer, rect));
-            grid_capture_pending = false;
+        if dirty || grid_capture_pending || app.selecting() {
+            let frame = terminal.draw(|frame| ui::draw(frame, app, preview_cache.view()))?;
+            if grid_capture_pending || app.selecting() {
+                app.preview_grid = app
+                    .preview_rect
+                    .map(|rect| ui::capture_preview_grid(frame.buffer, rect));
+                grid_capture_pending = false;
+            }
+            dirty = false;
         }
 
         if !input_pending && !event::poll(FRAME_TIME)? {
             continue;
         }
+        // Any input can change what is shown.
+        dirty = true;
         let drain_started = Instant::now();
         let mut queued_events = vec![event::read()?];
         while drain_started.elapsed() < INPUT_DRAIN_BUDGET && event::poll(Duration::ZERO)? {
@@ -485,7 +713,11 @@ async fn run(
             queued_events = burst::coalesce(queued_events);
         }
 
+        let mut typed = String::new();
         for event in queued_events {
+            if !typed.is_empty() && typed_character(&event).is_none() {
+                send_typed(rmux, app, &mut preview_cache, &mut typed).await;
+            }
             let mut terminal_action = None;
             if !matches!(&event, Event::Key(key) if accepts_key(key) && key.code == KeyCode::Tab) {
                 last_tab_at = None;
@@ -645,6 +877,12 @@ async fn run(
                     if app.preview_scroll > 0 {
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
+                    }
+                    if let Some(character) = typed_character(&event) {
+                        // Characters typed in one burst leave as one RPC.
+                        typed.push(character);
+                        preview_refresh_requested = true;
+                        continue;
                     }
                     if send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await {
                         app.status =
@@ -848,6 +1086,9 @@ async fn run(
                 }
             }
         }
+        if !typed.is_empty() {
+            send_typed(rmux, app, &mut preview_cache, &mut typed).await;
+        }
     }
     Ok(())
 }
@@ -879,16 +1120,14 @@ fn install_provider(
     result.map(|status| status.success())
 }
 
-fn update_footer(host: &mut SystemInfoService, app: &mut App) {
-    let directory = footer_directory(app);
+fn footer_context_of(app: &App) -> FooterContext {
     let usage = footer_model_usage(app);
-    host.refresh_for_context(
-        usage.map(data::ModelUsageRecord::io_tokens),
-        usage.map(|usage| usage.model.as_str()),
-        app.snapshot.runtimes.len(),
-        directory.as_deref(),
-    );
-    app.footer = host.snapshot().clone();
+    FooterContext {
+        tokens: usage.map(data::ModelUsageRecord::io_tokens),
+        model: usage.map(|usage| usage.model.clone()),
+        runtimes: app.snapshot.runtimes.len(),
+        directory: footer_directory(app),
+    }
 }
 
 fn footer_model_usage(app: &App) -> Option<&data::ModelUsageRecord> {
@@ -917,7 +1156,7 @@ fn footer_directory(app: &App) -> Option<PathBuf> {
         .map(|runtime| PathBuf::from(&runtime.cwd))
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 enum PreviewState {
     Live,
     History,
@@ -964,10 +1203,28 @@ struct PreviewCache {
     /// Composed notice, logged once per distinct text.
     error: Option<String>,
     state: PreviewState,
+    /// Revision and crop height of the grid held in `pane`. An unchanged
+    /// revision means an unchanged screen: no rebuild and no redraw.
+    revision: Option<(u64, u16)>,
 }
 
 impl PreviewCache {
+    /// Cheap identity of what the preview would draw now.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.state.hash(&mut hasher);
+        self.session.hash(&mut hasher);
+        self.revision.hash(&mut hasher);
+        self.pane.is_some().hash(&mut hasher);
+        self.captured.hash(&mut hasher);
+        self.history.as_ref().map(Vec::len).hash(&mut hasher);
+        self.error.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn clear(&mut self) {
+        self.revision = None;
         self.session = None;
         self.handle = None;
         self.target = None;
@@ -1181,7 +1438,17 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     let now = Instant::now();
     let mut listed = None;
     let mut list_error = None;
-    if cache.identity_check_due(now) {
+    // While a pane handle is held and the background facts (refreshed every
+    // registry cycle, including the session's creation time) say the session
+    // is alive, `follow_session` already catches a recreate; the blocking CLI
+    // listing is then only needed when the handle is missing.
+    let facts_confirm_live = cache.handle.is_some()
+        && facts.is_some_and(|facts| {
+            !facts.dead
+                && !facts.pane_id.is_empty()
+                && cache.pane_id.as_deref() == Some(facts.pane_id.as_str())
+        });
+    if !facts_confirm_live && cache.identity_check_due(now) {
         cache.checked_at = Some(now);
         match list_primary_pane(&session_name) {
             Ok(pane) => {
@@ -1220,7 +1487,12 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
 
     let width = app.preview_width;
     let height = app.preview_height;
-    if width > 1 && height > 1 && cache.size != Some((width, height)) {
+    // Only the session being typed into is resized. A preview beside the
+    // list is drawn cropped instead: resizing on mere selection made two AGK
+    // windows of different sizes fight over the same session, and every
+    // resize forces the provider (Claude, Codex) to reflow its whole screen.
+    if app.mode == Mode::Terminal && width > 1 && height > 1 && cache.size != Some((width, height))
+    {
         // A pane cannot grow beyond its window. The SDK's pane.resize() is
         // therefore a no-op for the usual one-pane AGK sessions; resize the
         // owning rmux window so the agent receives SIGWINCH. Target the
@@ -1286,9 +1558,13 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     if let Some(pane) = cache.handle.clone() {
         match pane.snapshot().await {
             Ok(snapshot) if snapshot_is_live(&snapshot) => {
-                cache.pane = Some(PaneState::from_snapshot(crop_snapshot_to_height(
-                    snapshot, height,
-                )));
+                let revision = (snapshot.revision, height);
+                if cache.pane.is_none() || cache.revision != Some(revision) {
+                    cache.pane = Some(PaneState::from_snapshot(crop_snapshot_to_height(
+                        snapshot, height,
+                    )));
+                    cache.revision = Some(revision);
+                }
                 cache.captured = None;
                 cache.sdk_error = None;
                 cache.capture_error = None;
@@ -1805,9 +2081,9 @@ fn command_error(output: &std::process::Output) -> String {
     }
 }
 
-/// Returns true when a key or paste was dropped because the pane handle is
-/// still inside the preview lookup backoff. The preview itself keeps backing
-/// off; the caller tells the user the event was not delivered.
+/// Returns true when input could not be delivered. A fresh CLI pane identity
+/// can accept input while the SDK preview is reconnecting. Never retry an
+/// SDK write: a timeout does not prove that the provider missed the input.
 async fn send_terminal_event(
     rmux: &Rmux,
     app: &App,
@@ -1820,7 +2096,7 @@ async fn send_terminal_event(
     let deliverable =
         matches!(event, Event::Paste(_)) || matches!(event, Event::Key(key) if accepts_key(&key));
     let Some(pane) = cached_primary_pane(rmux, &runtime.rmux_session, cache).await else {
-        return deliverable;
+        return deliverable && !send_terminal_event_cli(app, event);
     };
     let result = match event {
         Event::Paste(text) => {
@@ -1871,8 +2147,97 @@ async fn send_terminal_event(
     };
     if result.is_err() {
         cache.invalidate_handle();
+        return true;
     }
     false
+}
+
+fn send_cli_keys(target: &str, literal: bool, keys: &[&str]) -> bool {
+    let mut command = Command::new("rmux");
+    command.args(["send-keys", "-t", target]);
+    if literal {
+        command.arg("-l");
+    }
+    command.arg("--").args(keys);
+    command.output().is_ok_and(|output| output.status.success())
+}
+
+fn live_input_target(session: &str) -> Option<String> {
+    let pane = list_primary_pane(session).ok()?;
+    (!pane.dead).then_some(pane.pane_id)
+}
+
+fn send_terminal_event_cli(app: &App, event: Event) -> bool {
+    let Some(target) = app
+        .current_session()
+        .and_then(|runtime| live_input_target(&runtime.rmux_session))
+    else {
+        return false;
+    };
+    match event {
+        Event::Paste(text) if text.is_empty() => {
+            send_cli_keys(&target, true, &["\u{1b}[200~\u{1b}[201~"])
+        }
+        Event::Paste(text) => terminal::paste_into_pane(&target, &text),
+        Event::Key(key) if accepts_key(&key) => {
+            if key.code == KeyCode::Enter
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            {
+                if current_pane_facts(app).is_some_and(data::PaneFacts::runs_shell) {
+                    send_cli_keys(&target, true, &["\\"])
+                        && send_cli_keys(&target, false, &["Enter"])
+                } else {
+                    send_cli_keys(&target, false, &["C-j"])
+                }
+            } else if let Some(character) = typed_character(&Event::Key(key)) {
+                send_cli_keys(&target, true, &[&character.to_string()])
+            } else {
+                rmux_key_token(key).is_some_and(|token| send_cli_keys(&target, false, &[&token]))
+            }
+        }
+        _ => true,
+    }
+}
+
+/// A plain printable key that the provider receives as text.
+fn typed_character(event: &Event) -> Option<char> {
+    match event {
+        Event::Key(key)
+            if accepts_key(key)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            match key.code {
+                KeyCode::Char(character) => Some(character),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Sends the characters typed since the last special key as one RPC, in
+/// order, then empties the buffer. One keystroke used to cost one round trip.
+async fn send_typed(rmux: &Rmux, app: &mut App, cache: &mut PreviewCache, typed: &mut String) {
+    let text = std::mem::take(typed);
+    let Some(runtime) = app.current_session() else {
+        return;
+    };
+    let session = runtime.rmux_session.clone();
+    let Some(pane) = cached_primary_pane(rmux, &session, cache).await else {
+        if !live_input_target(&session).is_some_and(|target| send_cli_keys(&target, true, &[&text]))
+        {
+            app.status = Some("Provider pane is not ready; that input was not delivered".into());
+        }
+        return;
+    };
+    if pane.send_text(text).await.is_err() {
+        cache.invalidate_handle();
+        app.status = Some("Provider pane is not ready; that input was not delivered".into());
+    }
 }
 
 async fn primary_pane(rmux: &Rmux, session_name: &str) -> Option<Pane> {
@@ -2211,6 +2576,51 @@ fn terminal_returns_to_control(key: &KeyEvent) -> bool {
 fn terminal_sidebar_control_key(key: &KeyEvent) -> bool {
     (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('n' | 'x' | 'r' | 'q')))
         || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r'))
+}
+
+/// `~/.local/state/agk/open-request-<tty>` for the terminal AGK runs in, if it has one.
+fn open_request_path() -> Option<std::path::PathBuf> {
+    // SAFETY: ttyname returns a pointer to a static buffer or null; it is copied at once.
+    let tty = unsafe {
+        let ptr = libc::ttyname(0);
+        if ptr.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    let tty = tty.rsplit('/').next()?.to_owned();
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::Path::new(&home)
+            .join(".local/state/agk")
+            .join(format!("open-request-{tty}")),
+    )
+}
+
+/// A pending open request: a plain session name written less than 20 s ago.
+/// Anything older or malformed is removed so it can never fire later.
+fn read_open_request(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age <= Duration::from_secs(20));
+    let name = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let valid = !name.is_empty()
+        && name.len() <= 120
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if fresh && valid {
+        Some(name)
+    } else {
+        let _ = std::fs::remove_file(path);
+        None
+    }
 }
 
 fn enter_selected_terminal(app: &mut App) -> bool {
@@ -2817,6 +3227,23 @@ mod tests {
         cache.bind_pane_id("%35");
         assert_eq!(cache.pane_id.as_deref(), Some("%35"));
         assert!(cache.size.is_none());
+    }
+
+    #[test]
+    fn open_request_accepts_a_fresh_session_name_and_drops_bad_ones() {
+        let dir = std::env::temp_dir().join(format!("agk-open-request-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good");
+        std::fs::write(&good, "claude-x-013546\n").unwrap();
+        assert_eq!(
+            super::read_open_request(&good).as_deref(),
+            Some("claude-x-013546")
+        );
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "rm -rf /; x").unwrap();
+        assert_eq!(super::read_open_request(&bad), None);
+        assert!(!bad.exists(), "a malformed request is removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

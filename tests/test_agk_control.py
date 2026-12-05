@@ -18,6 +18,32 @@ def completed(stdout: str = "", returncode: int = 0):
     return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
 
+def test_macos_runtime_launches_escape_background_scheduling(monkeypatch, tmp_path):
+    monkeypatch.setattr(agk.sys, "platform", "darwin")
+    monkeypatch.setattr(agk.os, "access", lambda path, mode: path == "/usr/sbin/taskpolicy")
+    calls = []
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return completed("%42\n" if args[1] == "list-panes" else "")
+    monkeypatch.setattr(agk, "run", fake_run)
+    provider = ["/path with spaces/claude", "--resume", "session-123"]
+    runtime = agk.RmuxRuntime()
+    runtime.create("input-test", "claude", tmp_path, "agentik", provider)
+    runtime.respawn("input-test", str(tmp_path), provider)
+    for call in (calls[0], calls[-1]):
+        assert call[-5:] == ("/usr/sbin/taskpolicy", "-a", *provider)
+    assert provider == ["/path with spaces/claude", "--resume", "session-123"]
+
+
+def test_interactive_launch_preserves_other_platforms_and_default_shell(monkeypatch):
+    monkeypatch.setattr(agk.sys, "platform", "linux")
+    assert agk.interactive_process_command(["claude", "--resume", "123"]) == ["claude", "--resume", "123"]
+    monkeypatch.setattr(agk.sys, "platform", "darwin")
+    assert agk.interactive_process_command([]) == []
+    monkeypatch.setattr(agk.os, "access", lambda *args: False)
+    assert agk.interactive_process_command(["claude"]) == ["claude"]
+
+
 def test_session_types_and_filter_language():
     assert {"hermes", "claude", "codex", "opencode", "openrouter"} <= agk.TYPES
     rows = [{"type": "hermes", "environment": "mission", "client": "moonbase",
