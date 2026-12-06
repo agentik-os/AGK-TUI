@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 MODULE_PATH = Path(__file__).parents[1] / "scripts" / "agk_control.py"
 SPEC = importlib.util.spec_from_file_location("agk_control_tested", MODULE_PATH)
@@ -547,7 +549,7 @@ def _registry(tmp_path, monkeypatch, live=frozenset()):
     def fake_run(*args, check=True):
         calls.append(args)
         if args[1:3] == ("has-session", "-t"):
-            return completed(returncode=0 if args[3] in live else 1)
+            return completed(returncode=0 if args[3].removeprefix("=") in live else 1)
         return completed()
 
     monkeypatch.setattr(agk, "run", fake_run)
@@ -842,3 +844,106 @@ def test_hermes_skill_categories_are_not_listed_as_skills(tmp_path):
     env = agk.Environment("agentik", tmp_path, tmp_path / "projects")
     assert [(item["name"], item["source"]) for item in agk.skill_inventory(env)] == [
         ("browser", "shared"), ("legacy", "hermes"), ("notes", "hermes"), ("review", "claude")]
+
+
+def _archived_claude(registry, tmp_path):
+    command, native = agk.launch_command("claude")
+    row = registry.create(
+        name="agentik-claude-old", kind="claude", cwd=tmp_path,
+        command=command, native_session=native,
+    )
+    row = registry.terminate(row)
+    return registry.archive(row), native
+
+
+def test_restore_unarchives_and_restarts_the_same_conversation(tmp_path, monkeypatch):
+    registry, calls = _registry(tmp_path, monkeypatch)
+    row, native = _archived_claude(registry, tmp_path)
+    assert row["archived_at"] is not None
+    assert row["id"] not in {item["id"] for item in registry.rows()}
+    restored = registry.restore(row)
+    assert restored["archived_at"] is None
+    assert restored["status"] == "running"
+    assert restored["id"] in {item["id"] for item in registry.rows()}
+    events = [
+        item[0]
+        for item in registry.db.execute(
+            "SELECT event FROM runtime_events WHERE runtime_id=? ORDER BY rowid", (row["id"],)
+        )
+    ]
+    assert "runtime.restored" in events
+    assert events[-1] == "runtime.frontend_restarted"
+    create = [call for call in calls if call[1] == "new-session"][-1]
+    assert native in create
+
+
+def test_restore_refuses_a_row_that_is_not_archived(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    row = registry.create(name="agentik-shell-live", kind="shell", cwd=tmp_path)
+    with pytest.raises(ValueError, match="is not archived"):
+        registry.restore(row)
+    assert registry.get(row["id"])["archived_at"] is None
+    assert registry.get(row["id"])["status"] == row["status"]
+
+
+def test_restore_refuses_when_the_rmux_name_is_taken(tmp_path, monkeypatch):
+    registry, calls = _registry(tmp_path, monkeypatch)
+    row, _native = _archived_claude(registry, tmp_path)
+    # Another session took the name since.
+    registry2, calls2 = _registry(tmp_path, monkeypatch, live=frozenset({row["rmux_session"]}))
+    with pytest.raises(ValueError, match="already running"):
+        registry2.restore(registry2.get(row["id"]))
+    assert not [call for call in calls2 if call[1] == "respawn-pane"]
+    assert registry2.get(row["id"])["archived_at"] is not None
+
+
+def test_restore_puts_the_row_back_when_the_frontend_fails(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    row, _native = _archived_claude(registry, tmp_path)
+
+    def broken_create(*_args, **_kwargs):
+        raise subprocess.CalledProcessError(1, ["rmux"], output="", stderr="no server\nmore")
+
+    monkeypatch.setattr(registry.runtime, "create", broken_create)
+    with pytest.raises(ValueError, match="could not start: no server$"):
+        registry.restore(row)
+    again = registry.get(row["id"])
+    assert again["archived_at"] == row["archived_at"]
+    assert again["status"] == row["status"]
+
+
+def test_new_refuses_a_folder_that_does_not_exist(tmp_path, monkeypatch, capsys):
+    registry, calls = _registry(tmp_path, monkeypatch)
+    monkeypatch.setattr(agk.Environment, "current", lambda: registry.env)
+    monkeypatch.setattr(agk, "RuntimeRegistry", lambda _env: registry)
+    missing = tmp_path / "missing"
+    monkeypatch.setattr(sys, "argv", ["agk", "new", "shell", "agentik-probe", "--cwd", str(missing)])
+    assert agk.main() == 1
+    assert "folder does not exist" in capsys.readouterr().err
+    assert registry.get("agentik-probe") is None
+    assert not [call for call in calls if call[1] == "new-session"]
+
+
+def test_rows_include_archived_lists_closed_sessions(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    row = registry.create(name="agentik-shell-close", kind="shell", cwd=tmp_path)
+    monkeypatch.setattr(agk.Environment, "current", lambda: registry.env)
+    monkeypatch.setattr(agk, "RuntimeRegistry", lambda _env: registry)
+    monkeypatch.setattr(registry.runtime, "terminate", lambda _name: None)
+    monkeypatch.setattr(sys, "argv", ["agk", "close", "--yes", row["name"]])
+    assert agk.main() == 0
+    assert row["id"] not in {item["id"] for item in registry.rows()}
+    assert row["id"] in {item["id"] for item in registry.rows(include_archived=True)}
+
+
+def test_has_session_matches_the_name_exactly(monkeypatch):
+    """RMUX treats a bare -t name as a prefix: zz-probe would match zz-probe2."""
+    calls = []
+
+    def fake_run(*args, check=True):
+        calls.append(args)
+        return completed(returncode=1)
+
+    monkeypatch.setattr(agk, "run", fake_run)
+    assert agk.RmuxRuntime().has_session("zz-probe") is False
+    assert calls == [("rmux", "has-session", "-t", "=zz-probe")]

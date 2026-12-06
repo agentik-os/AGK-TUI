@@ -439,7 +439,8 @@ class RmuxRuntime:
     """Typed Agentik adapter over the installed RMUX public CLI contract."""
 
     def has_session(self, name: str) -> bool:
-        return run("rmux", "has-session", "-t", name, check=False).returncode == 0
+        # "=name" matches exactly; a bare name is a prefix match in RMUX.
+        return run("rmux", "has-session", "-t", f"={name}", check=False).returncode == 0
 
     def create(self, name: str, kind: str, cwd: Path, environment: str,
                command: list[str]) -> None:
@@ -449,21 +450,22 @@ class RmuxRuntime:
             "-e", f"PATH={os.environ.get('PATH', '')}", *interactive_process_command(command))
 
     def primary_pane(self, session: str) -> str:
-        result = run("rmux", "list-panes", "-t", session, "-F", "#{pane_id}", check=False)
+        # "=name:" is the exact session; a bare name is a prefix match.
+        result = run("rmux", "list-panes", "-t", f"={session}:", "-F", "#{pane_id}", check=False)
         pane = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "")
         if result.returncode or not pane:
             raise RuntimeError(f"RMUX session has no live pane: {session}")
         return pane
 
     def rename(self, session: str, name: str) -> None:
-        run("rmux", "rename-session", "-t", session, name)
+        run("rmux", "rename-session", "-t", f"={session}", name)
 
     def terminate(self, session: str) -> None:
         if not self.has_session(session):
             return
         last_error = ""
         for _ in range(2):
-            result = run("rmux", "kill-session", "-t", session, check=False)
+            result = run("rmux", "kill-session", "-t", f"={session}", check=False)
             last_error = (result.stderr or result.stdout).strip()
             if not self.has_session(session):
                 return
@@ -490,7 +492,7 @@ class RmuxRuntime:
                    "#{session_name}|#{pane_dead}|#{pane_activity}|#{pane_current_command}", check=False)
 
     def snapshot(self, session: str, lines: int) -> list[str]:
-        result = run("rmux", "capture-pane", "-p", "-t", session,
+        result = run("rmux", "capture-pane", "-p", "-t", f"={session}:",
                      "-S", f"-{max(20, lines * 3)}", check=False)
         if result.returncode:
             return ["Runtime unavailable", "", "Press R to restart the frontend."]
@@ -575,6 +577,8 @@ class RuntimeRegistry:
         allowed = self.env.home.resolve()
         if cwd != allowed and allowed not in cwd.parents:
             raise ValueError(f"cwd escapes the {self.env.name} trust boundary")
+        if not cwd.is_dir():
+            raise ValueError(f"folder does not exist: {cwd}")
         if self.get(name):
             raise ValueError(f"session already registered: {name}")
         if self.runtime.has_session(name):
@@ -688,6 +692,31 @@ class RuntimeRegistry:
         self.db.execute("DELETE FROM runtime_sessions WHERE id=?", (runtime_id,))
         self.db.commit()
         return name
+
+    def restore(self, row: sqlite3.Row) -> sqlite3.Row:
+        """Unarchive a closed runtime and restart the same conversation."""
+        if row["archived_at"] is None:
+            raise ValueError(f"{row['name']} is not archived")
+        if self.runtime.has_session(row["rmux_session"]):
+            raise ValueError(
+                f"an RMUX session named {row['rmux_session']} is already running; rename it first"
+            )
+        updated = self.update(row, archived_at=None, status="interrupted")
+        self.event(updated, "runtime.restored")
+        try:
+            restarted = self.restart_frontend(updated)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            # The frontend did not start: the row goes back to the Archive,
+            # so the TUI still offers it, and the reason is one line.
+            back = self.update(row, archived_at=row["archived_at"], status=row["status"])
+            self.event(back, "runtime.restore_failed")
+            reason = ""
+            if isinstance(error, subprocess.CalledProcessError):
+                reason = (error.stderr or error.stdout or "").strip()
+            lines = (reason or str(error)).splitlines()
+            reason = lines[0] if lines else "unknown error"
+            raise ValueError(f"{row['name']} could not start: {reason}") from error
+        return restarted
 
     def restart_frontend(self, row: sqlite3.Row) -> sqlite3.Row:
         command = resumable_command(self.env.home, row)
@@ -1987,7 +2016,7 @@ def main() -> int:
     specialist.add_argument("action", choices=("start",))
     specialist.add_argument("id")
     specialist.add_argument("--session")
-    for action in ("info", "archive", "restart"):
+    for action in ("info", "archive", "restart", "restore"):
         item = sub.add_parser(action); item.add_argument("target")
     for action in ("kill", "close"):
         destructive = sub.add_parser(action)
@@ -2030,10 +2059,14 @@ def main() -> int:
         except ValueError as error:
             print(f"Session creation failed: {error}", file=sys.stderr)
             return 1
-        row = registry.create(name=args.name, kind=args.type, cwd=args.cwd or env.home,
-                              client=args.client, project=args.project, mission=args.mission,
-                              command=command, native_session=native_session,
-                              hermes_profile=args.profile)
+        try:
+            row = registry.create(name=args.name, kind=args.type, cwd=args.cwd or env.home,
+                                  client=args.client, project=args.project, mission=args.mission,
+                                  command=command, native_session=native_session,
+                                  hermes_profile=args.profile)
+        except ValueError as error:
+            print(f"Session creation failed: {error}", file=sys.stderr)
+            return 1
         print(f"Created {row['id']} · {row['name']} · {row['type'].upper()}"); return 0
     if args.command == "agent":
         name = args.name or f"{env.name}-{args.type}-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -2081,6 +2114,14 @@ def main() -> int:
             print("Cancelled."); return 1
         name = registry.purge(require_runtime(registry, args.target))
         print(f"Purged {name}")
+        return 0
+    if args.command == "restore":
+        try:
+            row = registry.restore(require_runtime(registry, args.target))
+        except ValueError as error:
+            print(f"Restore failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Restored {row['name']}")
         return 0
     if args.command == "restart":
         row = registry.restart_frontend(require_runtime(registry, args.target)); print(f"Restarted frontend {row['name']}"); return 0
