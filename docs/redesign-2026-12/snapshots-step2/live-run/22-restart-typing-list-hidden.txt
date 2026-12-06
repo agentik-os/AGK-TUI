@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 6 working   ○ 0 idle   altreality
+
+ gamma-shell  gamma-shell                                                                                  live · 120×25
+
+user@host alpha %
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  TYPING   keys go to shell   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy   paste arrives whole

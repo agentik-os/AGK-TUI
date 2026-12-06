@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────────────────────────────────────
+ term-foo-terminal-a1b2        ● typing · 46×22
+
+ altreality% echo foo-ok
+ foo-ok
+ altreality% echo zoomed
+ zoomed
+ altreality%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+  TYPING   keys → shell   ctrl-g back to list

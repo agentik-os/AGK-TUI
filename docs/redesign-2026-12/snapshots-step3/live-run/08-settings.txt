@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 1 idle   altreality
+
+ ● tui       ╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
+   agk-tui · │                                                                                            │
+ ○ gamma     │  Settings                                                 saved to ~/.config/agk/tui.conf  │
+   shell · ga│  Appearance                                                                                │
+ ● beta      │    Theme            Auto  Dark  Light  Custom…                                             │
+   shell · be│                     Follows the terminal background: th… · 14 older themes stay in ctrl-p  │
+ ● alpha     │    Rows             Two lines  One line                                                    │
+   shell · al│    Colour depth     Auto  24-bit  256  16                                                  │
+             │                                                                                            │
+             │  Sessions                                                                                  │
+             │    List order       Fixed  By activity                                                     │
+             │    Preview          Beside the list  Off                                                   │
+             │    While typing     Keep the list  Hide the list                                           │
+             │    Resize session   Only while I type  Never                                               │
+             │    Alert on ◆       Off  Bell  Notification                                                │
+             │                     rings when a session starts needing you; never for the one you are     │
+             │                     typing into                                                            │
+             │                                                                                            │
+             │  Agents                                                                                    │
+             │    Agents           Hermes not installed  Codex not installed  Claude not installed        │
+             │                     OpenCode not installed                                                 │
+             │                     OpenRouter not installed  Terminal login shell                         │
+             │                     Unlock Agent not installed                                  ⏎ sets up  │
+             │                                                                                            │
+             │                                                                                            │
+             ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────────────────────────────────────
+ web-front  shell              ● typing · 46×22
+
+ host% echo session de demo web-front
+ session de demo web-front
+ host%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+  TYPING   tab list   ctrl-g back to list

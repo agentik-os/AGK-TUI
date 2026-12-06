@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -17,6 +18,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[path = "data_sources.rs"]
+pub mod sources;
+
+use sources::{SourceHealth, SourceState};
 
 const PROJECT_SCAN_TTL: Duration = Duration::from_secs(15);
 const MAX_DETECTED_PROJECTS: usize = 500;
@@ -103,12 +109,167 @@ pub struct RuntimeRecord {
     pub managed: bool,
     /// Current process truth supplied by RMUX, independent of stored status.
     pub live: bool,
+    /// When `agk close` archived the row; `None` for every active session.
+    #[serde(default)]
+    pub archived_at: Option<f64>,
+    /// The needs-you signal a provider hook wrote (STEP3-SPEC §3.1).
+    #[serde(default)]
+    pub signal: Option<Signal>,
+    /// Last time a person looked at the session in AGK, shared through
+    /// runtime.db by every AGK instance on the Mac.
+    #[serde(default)]
+    pub seen_at: Option<f64>,
+    /// `signal_source` and `signal_at` of the last hook write, set or clear;
+    /// Health uses it to say when each provider last reported.
+    #[serde(default)]
+    pub signal_stamp: Option<(String, f64)>,
+    /// Where the session lives, beside what runs in it (STEP4-SPEC §2).
+    /// Snapshots saved before step 4 have no field and read as AGK.
+    #[serde(default)]
+    pub source: Source,
+    /// What AGK knows of a session another app owns (STEP4-SPEC §6): its id
+    /// there, pending counts, whether it runs elsewhere. Never a URL, a host
+    /// or message text, so the snapshot cache holds nothing private.
+    #[serde(default)]
+    pub external: Option<ExternalRef>,
+}
+
+/// Facts about a session owned outside AGK, or an AGK row that another app
+/// also holds. Built by the background refresh from read-only stores.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRef {
+    /// The T3 thread id, the Hermes session id or the Pi session file.
+    pub external_id: String,
+    /// Probably open in another frontend right now (recent activity).
+    #[serde(default)]
+    pub elsewhere: bool,
+    #[serde(default)]
+    pub pending_approvals: u32,
+    #[serde(default)]
+    pub pending_inputs: u32,
+    /// `T3` on an AGK row whose provider session a T3 thread also holds.
+    #[serde(default)]
+    pub also_in: Option<String>,
+}
+
+/// Where a session lives: started by AGK, found running in RMUX, or a
+/// Hermes messaging conversation synced from a channel. The provider (what
+/// runs) is `kind`; this is the other half of a row's identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "channel", rename_all = "snake_case")]
+pub enum Source {
+    #[default]
+    Agk,
+    /// A live RMUX session with no AGK registry row.
+    External,
+    /// A Hermes gateway conversation; the channel is lowercase (`discord`).
+    HermesChat(String),
+    /// A Hermes CLI session started outside AGK (step 4b).
+    HermesCli,
+    /// A T3 Code thread, read-only; T3 owns it (step 4b).
+    T3,
+    /// A Pi coding agent session file (step 4b).
+    Pi,
+}
+
+impl Source {
+    /// The word a row, the pane header and the window title show; `None`
+    /// for a session AGK started.
+    pub fn word(&self) -> Option<String> {
+        match self {
+            Self::Agk => None,
+            Self::External => Some("external".into()),
+            Self::HermesChat(channel) => Some(format!("via {channel}")),
+            Self::HermesCli | Self::Pi => Some("cli".into()),
+            Self::T3 => Some("via T3".into()),
+        }
+    }
+
+    /// True for rows read from another app's store: they have no RMUX
+    /// session, so the preview makes no RMUX call for them. (Used by the
+    /// TUI, not by the registry tests that include this file.)
+    #[allow(dead_code)]
+    pub const fn store_only(&self) -> bool {
+        matches!(
+            self,
+            Self::HermesChat(_) | Self::HermesCli | Self::T3 | Self::Pi
+        )
+    }
+}
+
+/// What a provider hook reported: blocked on a person, or turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalState {
+    Waiting,
+    Attention,
+}
+
+/// A needs-you signal from runtime.db.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Signal {
+    pub state: SignalState,
+    /// Already redacted by the hook; cut again to 60 characters on read.
+    pub reason: String,
+    /// Unix seconds.
+    pub at: f64,
+    /// `claude`, `claude/<agent>`, `codex`, `hermes`, `agk`.
+    pub source: String,
+}
+
+/// The longest signal reason AGK draws.
+pub const SIGNAL_REASON_MAX: usize = 60;
+
+/// Builds a signal from the runtime.db columns. Only `waiting` and
+/// `attention` with a time are signals; any other value is ignored.
+pub fn signal_from_columns(
+    state: Option<&str>,
+    reason: Option<&str>,
+    at: Option<f64>,
+    source: Option<&str>,
+) -> Option<Signal> {
+    let state = match state? {
+        "waiting" => SignalState::Waiting,
+        "attention" => SignalState::Attention,
+        _ => return None,
+    };
+    let at = at.filter(|at| at.is_finite() && *at > 0.0)?;
+    let reason = reason
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let reason = if reason.chars().count() > SIGNAL_REASON_MAX {
+        let cut = reason
+            .chars()
+            .take(SIGNAL_REASON_MAX - 1)
+            .collect::<String>();
+        format!("{}…", cut.trim_end())
+    } else {
+        reason
+    };
+    Some(Signal {
+        state,
+        reason,
+        at,
+        source: source.unwrap_or_default().to_owned(),
+    })
 }
 
 impl RuntimeRecord {
     /// What people read for this session: its title, else its RMUX name.
     pub fn display_name(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.name)
+    }
+
+    /// True when Enter resumes this session: it is not live and it has a
+    /// provider session to resume. The row, the pane line and Enter all use
+    /// this one rule, so a hint never promises what Enter refuses.
+    /// A T3 thread opens in T3 and a Pi session has no AGK resume yet, so
+    /// neither is resumable.
+    pub fn resumable(&self) -> bool {
+        !self.live
+            && self.native_session.is_some()
+            && !matches!(self.source, Source::T3 | Source::Pi)
     }
 }
 
@@ -195,7 +356,7 @@ pub struct OsPackage {
 
 /// A deliberately redacted capability identity.  MCP command lines, URLs,
 /// headers, environment variables, and credentials are never represented.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapabilityRecord {
     pub name: String,
     /// Provider registries that currently declare this MCP server. The list
@@ -206,6 +367,42 @@ pub struct CapabilityRecord {
     pub status: String,
     #[serde(default)]
     pub toolkits: Vec<CapabilityToolkitRecord>,
+    /// Where each provider declares the server: file and key only. Commands,
+    /// arguments, URLs, headers and environment never leave the config.
+    #[serde(default)]
+    pub configs: Vec<McpConfig>,
+    /// The last connection outcome Claude Code logged for this server
+    /// (STEP3-SPEC §9). Outcome, time and reporter only: no log text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<McpReport>,
+}
+
+/// What a client logged about one MCP server's last connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpOutcome {
+    Connected,
+    NeedsAuth,
+    Failed,
+}
+
+/// A reported MCP status: the outcome, when, and who reported it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpReport {
+    pub outcome: McpOutcome,
+    /// Unix seconds of the logged line.
+    pub at: f64,
+    /// The client that logged it: `Claude Code`.
+    pub source: String,
+}
+
+/// One declaration of an MCP server: `Claude`, `~/.claude.json`,
+/// `mcpServers.dashlane`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    pub source: String,
+    /// Home-relative path of the config file.
+    pub file: String,
+    pub key: String,
 }
 
 /// A redacted Composio toolkit connection summary nested under its MCP entry.
@@ -216,12 +413,31 @@ pub struct CapabilityToolkitRecord {
     pub connections: u64,
 }
 
-/// An installed skill identity.  Skill contents are intentionally not read.
+/// An installed skill, one row per name. Only the frontmatter description is
+/// read; the rest of the skill stays unread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillRecord {
+pub struct SkillEntry {
     pub name: String,
+    /// Ordered C X H S.
+    pub sources: Vec<SkillSource>,
+    pub description: Option<String>,
+}
+
+/// One folder that provides a skill.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSource {
+    /// `C` claude, `X` codex, `H` hermes, `S` shared.
+    pub letter: char,
     pub source: String,
-    pub status: String,
+    /// Path of the skill's manifest.
+    pub path: String,
+}
+
+/// A skill manifest found in one source folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillRecord {
+    name: String,
+    manifest: PathBuf,
 }
 
 /// One operator rule projected into every supported provider runtime.
@@ -272,11 +488,6 @@ pub struct ProfileRecord {
 pub struct RegistrySnapshot {
     pub runtimes: Vec<RuntimeRecord>,
     pub objects: Vec<ControlObject>,
-    pub agents: Vec<AgentRecord>,
-    pub os_packages: Vec<OsPackage>,
-    pub mcp_servers: Vec<CapabilityRecord>,
-    pub skills: Vec<SkillRecord>,
-    pub rules: Vec<RuleRecord>,
     pub providers: Vec<ProviderRecord>,
     pub profiles: Vec<ProfileRecord>,
     /// Sum of input + output tokens from unique attributed Hermes sessions.
@@ -285,6 +496,30 @@ pub struct RegistrySnapshot {
     /// sessions and ordered by most recently used model.
     pub model_usage: Vec<ModelUsageRecord>,
     pub warnings: Vec<String>,
+    /// Rows `agk close` archived; read with one COUNT on the refresh.
+    pub archived_count: usize,
+    /// True when runtime.db has the step-3 signal columns; Health says
+    /// `not checked` for the provider hooks until it does.
+    #[serde(default)]
+    pub signal_columns: bool,
+    /// Each outside source's state and row count (STEP4-SPEC §6.5).
+    #[serde(default)]
+    pub sources: Vec<SourceHealth>,
+}
+
+/// The Library: catalog data read only while a Library screen or the palette
+/// needs it, never by the per-second refresh.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibrarySnapshot {
+    /// Catalog only; runtime fields are filled by `attach_agent_state`.
+    pub agents: Vec<AgentRecord>,
+    pub os_packages: Vec<OsPackage>,
+    pub mcp_servers: Vec<CapabilityRecord>,
+    pub skills: Vec<SkillEntry>,
+    pub rules: Vec<RuleRecord>,
+    pub warnings: Vec<String>,
+    /// Unix seconds.
+    pub read_at: f64,
 }
 
 /// All filesystem inputs.  Keeping them explicit makes the adapters hermetic
@@ -314,9 +549,20 @@ pub struct RegistryPaths {
     pub composio_auth: PathBuf,
     pub composio_inventory: PathBuf,
     pub topology_status: PathBuf,
+    /// Claude Code's per-project cache, which holds `mcp-logs-{server}`
+    /// folders (STEP3-SPEC §9.1).
+    pub claude_mcp_logs: PathBuf,
     pub executable_paths: Vec<PathBuf>,
     /// Folders whose children are detected as projects.
     pub project_roots: Vec<PathBuf>,
+    /// T3 Code's store, opened read-only (`~/.t3/userdata/statev2.sqlite`).
+    pub t3_state_db: PathBuf,
+    /// T3's environment id, the first path segment of a thread link.
+    pub t3_environment_id: PathBuf,
+    /// `~/.agentik/t3s.env`, which holds `T3S_URL`.
+    pub t3_env_file: PathBuf,
+    /// Pi coding agent sessions (`~/.pi/agent/sessions`).
+    pub pi_sessions: PathBuf,
 }
 
 impl RegistryPaths {
@@ -353,8 +599,13 @@ impl RegistryPaths {
             composio_auth: home.join(".composio/user_data.json"),
             composio_inventory: agentik.join("composio-connections.json"),
             topology_status: home.join(".agentik/topology-status.json"),
+            claude_mcp_logs: claude_cache_root(home, None),
             executable_paths: Vec::new(),
             project_roots: Vec::new(),
+            t3_state_db: home.join(".t3/userdata/statev2.sqlite"),
+            t3_environment_id: home.join(".t3/userdata/environment-id"),
+            t3_env_file: agentik.join("t3s.env"),
+            pi_sessions: home.join(".pi/agent/sessions"),
         }
     }
 
@@ -379,6 +630,8 @@ impl RegistryPaths {
                 }
             });
         let mut paths = Self::for_home(&home, catalog, os_registry);
+        paths.claude_mcp_logs =
+            claude_cache_root(&home, env::var_os("XDG_CACHE_HOME").map(PathBuf::from));
         paths.hermes_state_db = hermes_home.join("state.db");
         paths.hermes_config = hermes_home.join("config.yaml");
         paths.hermes_env = hermes_home.join(".env");
@@ -412,6 +665,13 @@ impl RegistryPaths {
             fs::read_to_string(environment_config).ok().as_deref(),
             &home,
         );
+        if let Some(t3_home) = env::var_os("T3CODE_HOME").map(PathBuf::from) {
+            paths.t3_state_db = t3_home.join("userdata/statev2.sqlite");
+            paths.t3_environment_id = t3_home.join("userdata/environment-id");
+        }
+        if let Some(pi_home) = env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from) {
+            paths.pi_sessions = pi_home.join("sessions");
+        }
         paths
     }
 }
@@ -424,10 +684,70 @@ pub struct RegistryClient {
     /// Detected projects and when they were scanned; folders rarely change,
     /// so the scan does not run on every registry refresh.
     detected_projects: Arc<Mutex<ProjectScan>>,
+    /// Rows read from each Hermes state database, keyed by the database's
+    /// file stamp. A refresh reopens only the databases that changed, so 40
+    /// profiles cost 40 `stat` calls instead of 40 SQLite opens and scans.
+    gateway_rows: Arc<Mutex<GatewayCache>>,
+    /// The MCP inventory parses several config files and probes Composio; it
+    /// changes rarely, so it is reused for a few seconds.
+    mcp_inventory: Arc<Mutex<Option<McpInventoryCache>>>,
+    /// T3's threads with the store's file stamp and when they were read.
+    t3_threads: Arc<Mutex<Option<T3Cache>>>,
+    /// Parsed Pi session headers, keyed by path, length and mtime.
+    pi_headers: Arc<Mutex<sources::PiCache>>,
+    /// How many times T3's store was queried; the cache test reads it.
+    t3_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The last T3 read: file stamp, when it ran, result.
+type T3Cache = (FileStamp, Instant, sources::T3Read);
+
+type McpInventoryCache = (Instant, Vec<FileStamp>, Vec<CapabilityRecord>, Vec<String>);
 
 /// The last project scan and when it ran.
 type ProjectScan = Option<(Instant, Vec<ControlObject>)>;
+
+/// One open messaging conversation as stored by Hermes:
+/// (session id, source, title, cwd, started_at, last activity).
+type GatewayRow = (String, String, String, String, f64, f64);
+
+/// What one Hermes state database holds for AGK: open messaging
+/// conversations and CLI sessions started outside AGK.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HermesRows {
+    gateway: Vec<GatewayRow>,
+    cli: Vec<sources::CliRow>,
+}
+
+/// Cached rows (or the read error) per Hermes state database.
+type GatewayCache = HashMap<PathBuf, (FileStamp, std::result::Result<HermesRows, String>)>;
+
+/// How long the MCP inventory is reused before it is read again.
+const MCP_INVENTORY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Size and modification time of a SQLite database and its WAL. Any write by
+/// Hermes changes one of them, so an equal stamp means equal rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    db: Option<(u64, std::time::SystemTime)>,
+    wal: Option<(u64, std::time::SystemTime)>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        let stamp = |path: &Path| {
+            fs::metadata(path)
+                .ok()
+                .and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+        };
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        Self {
+            db: stamp(path),
+            wal: stamp(Path::new(&wal)),
+        }
+    }
+}
 
 impl RegistryClient {
     /// Discover the current user's canonical registry locations.
@@ -441,12 +761,20 @@ impl RegistryClient {
             environment: environment.into(),
             paths,
             detected_projects: Arc::default(),
+            gateway_rows: Arc::default(),
+            mcp_inventory: Arc::default(),
+            t3_threads: Arc::default(),
+            pi_headers: Arc::default(),
+            t3_queries: Arc::default(),
         }
     }
 
     /// Makes the next load scan the project folders again.
     pub fn forget_detected_projects(&self) {
         if let Ok(mut cache) = self.detected_projects.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.mcp_inventory.lock() {
             *cache = None;
         }
     }
@@ -474,7 +802,12 @@ impl RegistryClient {
     pub fn load(&self, live_rmux_names: &[String]) -> RegistrySnapshot {
         let mut snapshot = RegistrySnapshot::default();
 
-        snapshot.runtimes = match self.load_runtimes(live_rmux_names, &mut snapshot.warnings) {
+        snapshot.runtimes = match self.load_runtimes(
+            live_rmux_names,
+            &mut snapshot.warnings,
+            &mut snapshot.archived_count,
+            &mut snapshot.signal_columns,
+        ) {
             Ok(records) => records,
             Err(error) => {
                 warn(&mut snapshot.warnings, "runtime registry", error);
@@ -482,14 +815,38 @@ impl RegistryClient {
             }
         };
 
-        match self.load_synced_gateway_conversations(&snapshot.runtimes) {
-            Ok(records) => snapshot.runtimes.extend(records),
-            Err(error) => warn(
-                &mut snapshot.warnings,
-                "Hermes messaging conversations",
-                error,
-            ),
+        // T3 first: the natives its threads hold keep the same Hermes
+        // session from showing twice (STEP4-SPEC §6.3).
+        let (t3_records, t3_natives, t3_health) = self.load_t3_threads(&mut snapshot.runtimes);
+        snapshot.runtimes.extend(t3_records);
+        match self.load_synced_gateway_conversations(
+            &snapshot.runtimes,
+            &t3_natives,
+            &mut snapshot.warnings,
+        ) {
+            Ok((records, chat, cli)) => {
+                snapshot.runtimes.extend(records);
+                snapshot.sources.push(chat);
+                snapshot.sources.push(cli);
+            }
+            Err(error) => {
+                warn(
+                    &mut snapshot.warnings,
+                    "Hermes messaging conversations",
+                    error,
+                );
+                snapshot
+                    .sources
+                    .push(SourceHealth::new("chat", SourceState::Error, 0));
+                snapshot
+                    .sources
+                    .push(SourceHealth::new("cli", SourceState::Error, 0));
+            }
         }
+        snapshot.sources.push(t3_health);
+        let (pi_records, pi_health) = self.load_pi_sessions(&snapshot.runtimes);
+        snapshot.runtimes.extend(pi_records);
+        snapshot.sources.push(pi_health);
         snapshot.runtimes.sort_by(|left, right| {
             right
                 .last_activity
@@ -523,35 +880,6 @@ impl RegistryClient {
             }
         };
         merge_detected_projects(&mut snapshot.objects, self.detected_projects());
-        snapshot.agents = match self.load_agents(&snapshot.runtimes, &mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "agent catalog", error);
-                Vec::new()
-            }
-        };
-        snapshot.os_packages = match self.load_os_packages(&mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "OS registry", error);
-                Vec::new()
-            }
-        };
-        snapshot.mcp_servers = self.load_mcp_servers(&mut snapshot.warnings);
-        snapshot.skills = match self.load_skills(&mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "skill inventory", error);
-                Vec::new()
-            }
-        };
-        snapshot.rules = match self.load_rules() {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "rules registry", error);
-                Vec::new()
-            }
-        };
         snapshot.providers = self.load_providers();
         snapshot.profiles = match self.load_profiles() {
             Ok(records) => records,
@@ -566,10 +894,132 @@ impl RegistryClient {
         snapshot
     }
 
+    /// Read the Library: agent catalog, OS packages, MCP servers, skills and
+    /// rules. Runs on a background job only while the Library is shown.
+    pub fn load_library(&self) -> LibrarySnapshot {
+        let mut library = LibrarySnapshot {
+            read_at: std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64())
+                .unwrap_or_default(),
+            ..LibrarySnapshot::default()
+        };
+        library.agents = match self.load_agents(&[], &mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "agent catalog", error);
+                Vec::new()
+            }
+        };
+        library.os_packages = match self.load_os_packages(&mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "OS registry", error);
+                Vec::new()
+            }
+        };
+        library.mcp_servers = self.load_mcp_servers(&mut library.warnings);
+        let (reports, cut_short) = load_mcp_reports(
+            &self.paths.claude_mcp_logs,
+            library.read_at,
+            MCP_REPORT_BUDGET,
+        );
+        attach_mcp_reports(&mut library.mcp_servers, &reports);
+        if let Some(warning) = cut_short {
+            library.warnings.push(warning);
+        }
+        library.skills = match self.load_skills(&mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "skill inventory", error);
+                Vec::new()
+            }
+        };
+        library.rules = match self.load_rules() {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "rules registry", error);
+                Vec::new()
+            }
+        };
+        library.warnings.sort();
+        library.warnings.dedup();
+        library
+    }
+
+    /// Archived rows (`archived_at IS NOT NULL`), newest first. A legacy
+    /// schema without `archived_at` has an empty archive.
+    pub fn load_archived(&self) -> Result<Vec<RuntimeRecord>> {
+        let Some(connection) = open_read_only(&self.paths.runtime_db)? else {
+            return Ok(Vec::new());
+        };
+        let columns = table_columns(&connection, "runtime_sessions")?;
+        if !columns.contains("archived_at") {
+            return Ok(Vec::new());
+        }
+        let optional = |name: &str| {
+            if columns.contains(name) {
+                name.to_owned()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        let sql = format!(
+            "SELECT id,name,type,environment,client,project,mission,{},{},rmux_session,cwd,\
+             status,created_at,last_activity,{},archived_at FROM runtime_sessions \
+             WHERE environment=?1 AND archived_at IS NOT NULL ORDER BY archived_at DESC,name",
+            optional("native_session"),
+            optional("hermes_profile"),
+            optional("title"),
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([&self.environment], |row| {
+            Ok(RuntimeRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                environment: row.get(3)?,
+                client: row.get(4)?,
+                project: row.get(5)?,
+                mission: row.get(6)?,
+                native_session: row.get(7)?,
+                hermes_profile: row.get(8)?,
+                rmux_session: row.get(9)?,
+                cwd: row.get(10)?,
+                status: row.get(11)?,
+                created_at: row.get(12)?,
+                last_activity: row.get(13)?,
+                title: row
+                    .get::<_, Option<String>>(14)?
+                    .filter(|title| !title.trim().is_empty()),
+                archived_at: row.get(15)?,
+                signal: None,
+                seen_at: None,
+                signal_stamp: None,
+                external: None,
+                source: Source::Agk,
+                tokens: 0,
+                model_usage: Vec::new(),
+                managed: true,
+                live: false,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let row = row?;
+            if visible_rmux_name(&row.name) {
+                records.push(row);
+            }
+        }
+        Ok(records)
+    }
+
     fn load_runtimes(
         &self,
         live_rmux_names: &[String],
         warnings: &mut Vec<String>,
+        archived_count: &mut usize,
+        signal_columns: &mut bool,
     ) -> Result<Vec<RuntimeRecord>> {
         let live: BTreeSet<String> = live_rmux_names
             .iter()
@@ -613,15 +1063,41 @@ impl RegistryClient {
         } else {
             "NULL AS title"
         };
+        let optional = |name: &str| {
+            if columns.contains(name) {
+                name.to_owned()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        *signal_columns = columns.contains("signal") && columns.contains("signal_at");
+        let signal_select = [
+            "signal",
+            "signal_reason",
+            "signal_at",
+            "signal_source",
+            "seen_at",
+        ]
+        .map(optional)
+        .join(",");
         let archive_clause = if columns.contains("archived_at") {
+            *archived_count = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM runtime_sessions \
+                     WHERE environment=?1 AND archived_at IS NOT NULL",
+                    [&self.environment],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| usize::try_from(count).unwrap_or_default())
+                .unwrap_or_default();
             " AND archived_at IS NULL"
         } else {
             ""
         };
         let sql = format!(
             "SELECT id,name,type,environment,client,project,mission,{native_column},\
-             {profile_column},rmux_session,cwd,status,created_at,last_activity,{title_column} \
-             FROM runtime_sessions WHERE environment=?1{archive_clause} \
+             {profile_column},rmux_session,cwd,status,created_at,last_activity,{title_column},\
+             {signal_select} FROM runtime_sessions WHERE environment=?1{archive_clause} \
              ORDER BY last_activity DESC,name"
         );
         let mut statement = connection.prepare(&sql)?;
@@ -642,6 +1118,11 @@ impl RegistryClient {
                 created_at: row.get(12)?,
                 last_activity: row.get(13)?,
                 title: row.get(14)?,
+                signal: row.get(15).ok().flatten(),
+                signal_reason: row.get(16).ok().flatten(),
+                signal_at: row.get(17).ok().flatten(),
+                signal_source: row.get(18).ok().flatten(),
+                seen_at: row.get(19).ok().flatten(),
             })
         })?;
 
@@ -655,6 +1136,17 @@ impl RegistryClient {
             let is_live = live.contains(&row.rmux_session);
             managed_rmux.insert(row.rmux_session.clone());
             let status = projected_runtime_status(&row.status, is_live);
+            let signal = signal_from_columns(
+                row.signal.as_deref(),
+                row.signal_reason.as_deref(),
+                row.signal_at,
+                row.signal_source.as_deref(),
+            );
+            let signal_stamp = row
+                .signal_at
+                .filter(|at| at.is_finite() && *at > 0.0)
+                .map(|at| (row.signal_source.clone().unwrap_or_default(), at));
+            let seen_at = row.seen_at.filter(|at| at.is_finite());
             records.push(RuntimeRecord {
                 id: row.id,
                 name: row.name,
@@ -675,6 +1167,12 @@ impl RegistryClient {
                 model_usage: Vec::new(),
                 managed: true,
                 live: is_live,
+                archived_at: None,
+                signal,
+                seen_at,
+                signal_stamp,
+                external: None,
+                source: Source::Agk,
             });
         }
 
@@ -692,10 +1190,14 @@ impl RegistryClient {
     /// Surface active messaging conversations as resumable, read-only rows.
     /// Hermes keeps the transcript authoritative; pressing Enter in the TUI
     /// later creates a normal AGK/RMUX frontend around this exact session ID.
+    /// One store that cannot be read is a warning for that store only: the
+    /// other profiles' conversations still load (STEP4-SPEC §1).
     fn load_synced_gateway_conversations(
         &self,
         runtimes: &[RuntimeRecord],
-    ) -> Result<Vec<RuntimeRecord>> {
+        t3_natives: &HashSet<String>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Vec<RuntimeRecord>, SourceHealth, SourceHealth)> {
         let mut stores = vec![(None, self.paths.hermes_state_db.clone())];
         if let Some(hermes_root) = self.paths.hermes_state_db.parent()
             && hermes_root
@@ -736,65 +1238,56 @@ impl RegistryClient {
             .collect::<HashSet<_>>();
         let mut records = Vec::new();
 
+        let mut cache = self
+            .gateway_rows
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Hermes conversation cache is poisoned"))?;
+        cache.retain(|path, _| stores.iter().any(|(_, database)| database == path));
+        let now = sources::unix_now();
+        let mut store_errors = 0usize;
+        let mut readable = 0usize;
+        let mut cli_candidates = Vec::new();
         for (profile, database) in stores {
-            let Some(connection) = open_read_only(&database)? else {
-                continue;
-            };
-            let columns = table_columns(&connection, "sessions")?;
-            if !["id", "source", "session_key", "started_at"]
-                .iter()
-                .all(|column| columns.contains(*column))
-            {
-                continue;
-            }
-            let expression = |column: &str, fallback: &str| {
-                if columns.contains(column) {
-                    format!("COALESCE({column},{fallback})")
-                } else {
-                    fallback.to_owned()
+            let stamp = FileStamp::of(&database);
+            // A failure is cached with its stamp too: a broken database is
+            // not reopened on every refresh, only once it changes.
+            let read = match cache.get(&database) {
+                Some((cached, read)) if *cached == stamp => read.clone(),
+                _ => {
+                    let read = read_hermes_rows(&database).map_err(|error| format!("{error:#}"));
+                    cache.insert(database.clone(), (stamp, read.clone()));
+                    read
                 }
             };
-            let mut clauses = vec![
-                "session_key IS NOT NULL".to_owned(),
-                "TRIM(session_key) <> ''".to_owned(),
-                "LOWER(source) IN ('discord','telegram','slack','whatsapp','matrix','signal','google_chat','mattermost','feishu')".to_owned(),
-            ];
-            if columns.contains("ended_at") {
-                clauses.push("ended_at IS NULL".into());
+            let rows = match read {
+                Ok(rows) => rows,
+                Err(error) => {
+                    store_errors += 1;
+                    warnings.push(format!(
+                        "Hermes messaging conversations ({}): {error}",
+                        profile.as_deref().unwrap_or("main")
+                    ));
+                    continue;
+                }
+            };
+            if database.is_file() {
+                readable += 1;
             }
-            if columns.contains("archived") {
-                clauses.push("COALESCE(archived,0)=0".into());
-            }
-            if columns.contains("hidden") {
-                clauses.push("COALESCE(hidden,0)=0".into());
-            }
-            if columns.contains("message_count") {
-                clauses.push("COALESCE(message_count,0)>0".into());
-            }
-            let last_activity = expression("last_activity_at", "started_at");
-            let sql = format!(
-                "SELECT id,COALESCE(source,'hermes'),{}, {},started_at,{} \
-                 FROM sessions WHERE {} ORDER BY {} DESC LIMIT 100",
-                expression("title", "''"),
-                expression("cwd", "''"),
-                last_activity,
-                clauses.join(" AND "),
-                last_activity,
-            );
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, f64>(5)?,
-                ))
-            })?;
             let workspace = hermes_workspace_for_state_db(&database);
-            for row in rows {
-                let (session_id, source, title, cwd, created_at, last_activity) = row?;
+            for row in rows.cli {
+                // Linked to an AGK runtime, held by a T3 thread, past the
+                // window, or the AGK runtime of a launch still linking.
+                if linked.contains(&(profile.clone(), row.id.clone()))
+                    || t3_natives.contains(&row.id)
+                    || now - row.last_activity > sources::SOURCE_WINDOW_SECS
+                    || sources::launch_race(&row, profile.as_deref(), runtimes)
+                {
+                    continue;
+                }
+                cli_candidates.push((profile.clone(), workspace.clone(), row));
+            }
+            for row in rows.gateway {
+                let (session_id, source, title, cwd, created_at, last_activity) = row;
                 let link = (profile.clone(), session_id.clone());
                 if linked.contains(&link) {
                     continue;
@@ -808,26 +1301,11 @@ impl RegistryClient {
                         None => self.environment.clone(),
                     });
                 let title_slug = session_title_slug(&title, &source);
-                let suffix = session_id
-                    .chars()
-                    .filter(|character| character.is_ascii_alphanumeric())
-                    .rev()
-                    .take(8)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                let base = format!("{prefix}-chat-{title_slug}-{suffix}");
-                let mut name = base.chars().take(80).collect::<String>();
-                let mut discriminator = 2;
-                while names.contains(&name) {
-                    let tail = format!("-{discriminator}");
-                    let keep = 80usize.saturating_sub(tail.len());
-                    name = format!("{}{}", base.chars().take(keep).collect::<String>(), tail);
-                    discriminator += 1;
-                }
-                names.insert(name.clone());
+                let suffix = sources::id_suffix(&session_id);
+                let name = sources::unique_name(
+                    &format!("{prefix}-chat-{title_slug}-{suffix}"),
+                    &mut names,
+                );
                 linked.insert(link);
                 records.push(RuntimeRecord {
                     id: format!(
@@ -849,17 +1327,229 @@ impl RegistryClient {
                     } else {
                         cwd
                     },
-                    status: format!("{} · synced", source.to_ascii_lowercase()),
+                    // A plain state word: the channel is the row's source.
+                    status: "synced".into(),
                     created_at,
                     last_activity,
                     tokens: 0,
                     model_usage: Vec::new(),
                     managed: false,
                     live: false,
+                    archived_at: None,
+                    signal: None,
+                    seen_at: None,
+                    signal_stamp: None,
+                    source: Source::HermesChat(source.to_ascii_lowercase()),
+                    external: None,
                 });
             }
         }
-        Ok(records)
+        let chat_rows = records.len();
+        // Hermes CLI sessions: newest first, at most CLI_ROW_CAP across every
+        // profile, so 37 profiles never flood the list (STEP4-SPEC §6.2).
+        cli_candidates
+            .sort_by(|left, right| right.2.last_activity.total_cmp(&left.2.last_activity));
+        let mut cli_rows = 0usize;
+        for (profile, workspace, row) in cli_candidates {
+            if cli_rows >= sources::CLI_ROW_CAP {
+                break;
+            }
+            let link = (profile.clone(), row.id.clone());
+            if !linked.insert(link) {
+                continue;
+            }
+            let prefix = profile
+                .as_ref()
+                .and_then(|profile| profile_prefixes.get(profile))
+                .cloned()
+                .unwrap_or_else(|| match &profile {
+                    Some(profile) => format!("{}-{profile}", self.environment),
+                    None => self.environment.clone(),
+                });
+            let slug = session_title_slug(&row.title, "cli");
+            let name = sources::unique_name(
+                &format!("{prefix}-cli-{slug}-{}", sources::id_suffix(&row.id)),
+                &mut names,
+            );
+            let (status, elsewhere) = sources::cli_status(&row, now);
+            let mut record = sources::store_record(
+                format!(
+                    "hermes-cli:{}:{}",
+                    profile.as_deref().unwrap_or("main"),
+                    row.id
+                ),
+                name,
+                "hermes",
+                &self.environment,
+                if row.cwd.trim().is_empty() {
+                    workspace.to_string_lossy().into_owned()
+                } else {
+                    row.cwd.clone()
+                },
+                status,
+                (row.started_at, row.last_activity),
+                Some(row.id.clone()),
+                profile.clone(),
+                Source::HermesCli,
+                Some(ExternalRef {
+                    external_id: row.id.clone(),
+                    elsewhere,
+                    ..ExternalRef::default()
+                }),
+            );
+            let title = row.title.trim();
+            if !title.is_empty() {
+                record.title = Some(title.chars().take(60).collect());
+            }
+            records.push(record);
+            cli_rows += 1;
+        }
+        let state = |rows: usize| {
+            if store_errors > 0 && rows == 0 {
+                SourceState::Error
+            } else if readable == 0 {
+                SourceState::Absent
+            } else {
+                SourceState::Ok
+            }
+        };
+        let chat = SourceHealth::new("chat", state(chat_rows), chat_rows);
+        let cli = SourceHealth::new("cli", state(cli_rows), cli_rows);
+        Ok((records, chat, cli))
+    }
+
+    /// T3 Code threads, read-only (STEP4-SPEC §6.3). Returns the rows, the
+    /// provider natives T3 holds (for the Hermes CLI dedupe) and the health.
+    /// A thread whose provider session an AGK runtime also holds is not
+    /// listed: the AGK row wins and says `also in T3`.
+    fn load_t3_threads(
+        &self,
+        runtimes: &mut [RuntimeRecord],
+    ) -> (Vec<RuntimeRecord>, HashSet<String>, SourceHealth) {
+        let read = self.read_t3_cached();
+        let rows = match read {
+            sources::T3Read::Absent => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::Absent, 0),
+                );
+            }
+            sources::T3Read::SchemaDrift => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::SchemaDrift, 0),
+                );
+            }
+            sources::T3Read::Error(_) => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::Error, 0),
+                );
+            }
+            sources::T3Read::Rows(rows) => rows,
+        };
+        let agk_natives = runtimes
+            .iter()
+            .filter(|runtime| runtime.source == Source::Agk)
+            .filter_map(|runtime| runtime.native_session.clone())
+            .collect::<HashSet<_>>();
+        let mut names = runtimes
+            .iter()
+            .map(|runtime| runtime.name.clone())
+            .collect::<HashSet<_>>();
+        let mut natives = HashSet::new();
+        let mut shared = HashSet::new();
+        let mut records = Vec::new();
+        for row in &rows {
+            natives.extend(row.natives.iter().map(|(_, id)| id.clone()));
+            let held = row
+                .natives
+                .iter()
+                .filter(|(_, id)| agk_natives.contains(id))
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>();
+            if !held.is_empty() {
+                shared.extend(held);
+                continue;
+            }
+            records.push(sources::t3_record(row, &self.environment, &mut names));
+        }
+        for runtime in runtimes.iter_mut() {
+            if runtime.source == Source::Agk
+                && runtime
+                    .native_session
+                    .as_ref()
+                    .is_some_and(|native| shared.contains(native))
+            {
+                runtime
+                    .external
+                    .get_or_insert_with(ExternalRef::default)
+                    .also_in = Some("T3".into());
+            }
+        }
+        let count = records.len();
+        (
+            records,
+            natives,
+            SourceHealth::new("t3", SourceState::Ok, count),
+        )
+    }
+
+    /// T3's threads from the cache while the store is unchanged; while T3
+    /// writes, a new query at most every `T3_REQUERY`.
+    fn read_t3_cached(&self) -> sources::T3Read {
+        let database = &self.paths.t3_state_db;
+        let stamp = FileStamp::of(database);
+        if stamp.db.is_none() {
+            if let Ok(mut cache) = self.t3_threads.lock() {
+                *cache = None;
+            }
+            return sources::T3Read::Absent;
+        }
+        let Ok(mut cache) = self.t3_threads.lock() else {
+            return sources::T3Read::Error("T3 cache is poisoned".into());
+        };
+        if let Some((cached, queried, read)) = cache.as_ref()
+            && (*cached == stamp || queried.elapsed() < sources::T3_REQUERY)
+        {
+            return read.clone();
+        }
+        self.t3_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read = sources::read_t3_threads(database);
+        *cache = Some((stamp, Instant::now(), read.clone()));
+        read
+    }
+
+    /// How many times T3's store was queried (cache tests).
+    #[allow(dead_code)]
+    pub fn t3_query_count(&self) -> usize {
+        self.t3_queries.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Pi sessions, only when Pi is installed: its sessions folder exists
+    /// and `pi` is on PATH (STEP4-SPEC §6.4).
+    fn load_pi_sessions(&self, runtimes: &[RuntimeRecord]) -> (Vec<RuntimeRecord>, SourceHealth) {
+        let present = self.paths.pi_sessions.is_dir()
+            && executable_in_paths(&self.paths.executable_paths, "pi");
+        let mut names = runtimes
+            .iter()
+            .map(|runtime| runtime.name.clone())
+            .collect::<HashSet<_>>();
+        let Ok(mut cache) = self.pi_headers.lock() else {
+            return (Vec::new(), SourceHealth::new("pi", SourceState::Error, 0));
+        };
+        sources::pi_records(
+            &self.paths.pi_sessions,
+            present,
+            &self.environment,
+            &mut names,
+            &mut cache,
+            sources::unix_now(),
+        )
     }
 
     fn load_hermes_usage(
@@ -1055,30 +1745,6 @@ impl RegistryClient {
                 continue;
             }
             let runtime_name = format!("{}-{}", self.environment, manifest.id);
-            let mut conversations = runtimes
-                .iter()
-                .filter(|record| {
-                    record.name == runtime_name
-                        || record.name.starts_with(&format!("{runtime_name}-"))
-                })
-                .collect::<Vec<_>>();
-            conversations.sort_by(|left, right| {
-                right
-                    .live
-                    .cmp(&left.live)
-                    .then_with(|| right.last_activity.total_cmp(&left.last_activity))
-            });
-            let running = conversations
-                .iter()
-                .copied()
-                // An unmanaged RMUX name must not impersonate an installed
-                // agent. Synced Hermes conversations are allowed only when
-                // they carry a canonical native_session.
-                .find(|record| record.managed || record.native_session.is_some());
-            let synced = conversations
-                .iter()
-                .filter(|record| record.native_session.is_some())
-                .count();
             agents.push(AgentRecord {
                 id: manifest.id,
                 name: manifest.name,
@@ -1098,20 +1764,13 @@ impl RegistryClient {
                     .to_string_lossy()
                     .into_owned(),
                 runtime_name,
-                runtime_id: running.map(|record| record.id.clone()),
-                status: running
-                    .map(|record| record.status.clone())
-                    .unwrap_or_else(|| {
-                        if synced > 0 {
-                            format!("{synced} synced")
-                        } else {
-                            "not-started".into()
-                        }
-                    }),
-                live: running.is_some_and(|record| record.live),
+                runtime_id: None,
+                status: "not-started".into(),
+                live: false,
             });
         }
         agents.sort_by(|left, right| left.id.cmp(&right.id));
+        attach_agent_state(&mut agents, runtimes);
         Ok(agents)
     }
 
@@ -1254,23 +1913,91 @@ impl RegistryClient {
     }
 
     fn load_mcp_servers(&self, warnings: &mut Vec<String>) -> Vec<CapabilityRecord> {
+        // Keep the expensive parsing cached, but reflect config replacement,
+        // deletion and authentication changes on the very next refresh.
+        let stamps = [
+            &self.paths.hermes_config,
+            &self.paths.claude_config,
+            &self.paths.codex_config,
+            &self.paths.opencode_config,
+            &self.paths.opencode_config_fallback,
+            &self.paths.composio_auth,
+            &self.paths.composio_inventory,
+        ]
+        .map(|path| FileStamp::of(path))
+        .to_vec();
+        if let Ok(cache) = self.mcp_inventory.lock()
+            && let Some((read_at, cached_stamps, records, cached_warnings)) = cache.as_ref()
+            && read_at.elapsed() < MCP_INVENTORY_TTL
+            && *cached_stamps == stamps
+        {
+            warnings.extend(cached_warnings.iter().cloned());
+            return records.clone();
+        }
+        let mut fresh_warnings = Vec::new();
+        let records = self.read_mcp_servers(&mut fresh_warnings);
+        if let Ok(mut cache) = self.mcp_inventory.lock() {
+            *cache = Some((
+                Instant::now(),
+                stamps,
+                records.clone(),
+                fresh_warnings.clone(),
+            ));
+        }
+        warnings.extend(fresh_warnings);
+        records
+    }
+
+    fn read_mcp_servers(&self, warnings: &mut Vec<String>) -> Vec<CapabilityRecord> {
         let mut records = BTreeMap::new();
-        for (source, result) in [
-            ("Hermes", load_hermes_mcp_servers(&self.paths.hermes_config)),
-            ("Claude", load_claude_mcp_servers(&self.paths.claude_config)),
-            ("Codex", load_codex_mcp_servers(&self.paths.codex_config)),
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let home_relative = |path: &Path| match home
+            .as_deref()
+            .and_then(|home| path.strip_prefix(home).ok())
+        {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => path.display().to_string(),
+        };
+        for (source, file, section, result) in [
+            (
+                "Hermes",
+                &self.paths.hermes_config,
+                "mcp_servers",
+                load_hermes_mcp_servers(&self.paths.hermes_config),
+            ),
+            (
+                "Claude",
+                &self.paths.claude_config,
+                "mcpServers",
+                load_claude_mcp_servers(&self.paths.claude_config),
+            ),
+            (
+                "Codex",
+                &self.paths.codex_config,
+                "mcp_servers",
+                load_codex_mcp_servers(&self.paths.codex_config),
+            ),
             (
                 "OpenCode",
+                &self.paths.opencode_config,
+                "mcp",
                 load_json_mcp_servers(&self.paths.opencode_config, "OpenCode", "mcp"),
             ),
             (
                 "OpenCode",
+                &self.paths.opencode_config_fallback,
+                "mcp",
                 load_json_mcp_servers(&self.paths.opencode_config_fallback, "OpenCode", "mcp"),
             ),
         ] {
             match result {
                 Ok(source_records) => {
-                    for record in source_records {
+                    for mut record in source_records {
+                        record.configs = vec![McpConfig {
+                            source: source.into(),
+                            file: home_relative(file),
+                            key: format!("{section}.{}", record.name),
+                        }];
                         merge_mcp_record(&mut records, record);
                     }
                 }
@@ -1295,6 +2022,7 @@ impl RegistryClient {
                     merge_mcp_record(
                         &mut records,
                         CapabilityRecord {
+                            report: None,
                             name: "Composio".into(),
                             sources: vec!["Composio".into()],
                             transport: "CLI · link/tools list".into(),
@@ -1305,6 +2033,7 @@ impl RegistryClient {
                             }
                             .into(),
                             toolkits,
+                            configs: Vec::new(),
                         },
                     );
                 }
@@ -1354,6 +2083,17 @@ impl RegistryClient {
                 true,
                 "opencode",
             ),
+            ("terminal", "Terminal", login_shell_exists(), true, "$SHELL"),
+            (
+                "unlock",
+                "Unlock Agent",
+                hermes,
+                self.paths
+                    .hermes_config
+                    .parent()
+                    .is_some_and(|root| root.join("profiles/unlock-agent").is_dir()),
+                "unlock-agent",
+            ),
         ]
         .into_iter()
         .map(
@@ -1396,20 +2136,36 @@ impl RegistryClient {
         Ok(records)
     }
 
-    fn load_skills(&self, warnings: &mut Vec<String>) -> Result<Vec<SkillRecord>> {
+    fn load_skills(&self, warnings: &mut Vec<String>) -> Result<Vec<SkillEntry>> {
+        // Ordered C X H S: the letters column reads the same everywhere.
         let roots = [
+            (&self.paths.claude_skills, 'C', "claude", false),
+            (&self.paths.codex_skills, 'X', "codex", true),
             // Hermes groups its skills in category folders.
-            (&self.paths.hermes_skills, "hermes", true),
-            (&self.paths.claude_skills, "claude", false),
-            (&self.paths.codex_skills, "codex", true),
-            (&self.paths.shared_skills, "shared", false),
+            (&self.paths.hermes_skills, 'H', "hermes", true),
+            (&self.paths.shared_skills, 'S', "shared", false),
         ];
-        let mut found = BTreeMap::new();
-        for (root, source, nested) in roots {
-            match scan_skill_root(root, source, nested) {
+        let mut found: BTreeMap<String, SkillEntry> = BTreeMap::new();
+        for (root, letter, source, nested) in roots {
+            match scan_skill_root(root, nested) {
                 Ok(records) => {
                     for record in records {
-                        found.insert((record.name.clone(), record.source.clone()), record);
+                        let entry =
+                            found
+                                .entry(record.name.clone())
+                                .or_insert_with(|| SkillEntry {
+                                    name: record.name.clone(),
+                                    sources: Vec::new(),
+                                    description: None,
+                                });
+                        if entry.description.is_none() {
+                            entry.description = skill_description(&record.manifest);
+                        }
+                        entry.sources.push(SkillSource {
+                            letter,
+                            source: source.into(),
+                            path: record.manifest.to_string_lossy().into_owned(),
+                        });
                     }
                 }
                 Err(error) => warnings.push(format!(
@@ -1469,6 +2225,53 @@ struct RuleDocument {
     rules: Vec<RuleRecord>,
 }
 
+/// Fill each agent's runtime fields from the current sessions: the newest
+/// managed (or synced) conversation gives `runtime_id`, `status` and `live`.
+/// Pure and in memory, so it runs on every refresh without reading the catalog.
+pub fn attach_agent_state(agents: &mut [AgentRecord], runtimes: &[RuntimeRecord]) {
+    for agent in agents {
+        let prefix = format!("{}-", agent.runtime_name);
+        let mut conversations = runtimes
+            .iter()
+            .filter(|record| record.name == agent.runtime_name || record.name.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        conversations.sort_by(|left, right| {
+            right
+                .live
+                .cmp(&left.live)
+                .then_with(|| right.last_activity.total_cmp(&left.last_activity))
+        });
+        // An unmanaged RMUX name must not impersonate an installed agent.
+        // Synced Hermes conversations are allowed only when they carry a
+        // canonical native_session.
+        let running = conversations
+            .iter()
+            .copied()
+            .find(|record| record.managed || record.native_session.is_some());
+        let synced = conversations
+            .iter()
+            .filter(|record| record.native_session.is_some())
+            .count();
+        agent.runtime_id = running.map(|record| record.id.clone());
+        agent.status = running
+            .map(|record| match &record.source {
+                // The Library has no source column: the channel stays in
+                // the agent's status word.
+                Source::HermesChat(channel) => format!("{channel} · {}", record.status),
+                Source::HermesCli => format!("cli · {}", record.status),
+                _ => record.status.clone(),
+            })
+            .unwrap_or_else(|| {
+                if synced > 0 {
+                    format!("{synced} synced")
+                } else {
+                    "not-started".into()
+                }
+            });
+        agent.live = running.is_some_and(|record| record.live);
+    }
+}
+
 fn executable_in_paths(paths: &[PathBuf], name: &str) -> bool {
     paths.iter().any(|directory| {
         let Ok(metadata) = fs::metadata(directory.join(name)) else {
@@ -1479,6 +2282,28 @@ fn executable_in_paths(paths: &[PathBuf], name: &str) -> bool {
         #[cfg(not(unix))]
         return metadata.is_file();
     })
+}
+
+/// True when `$SHELL` (else `/bin/zsh`, then `/bin/bash`) is an executable
+/// file: the Terminal launch target can start a login shell.
+fn login_shell_exists() -> bool {
+    let executable = |path: &Path| {
+        fs::metadata(path).is_ok_and(|meta| {
+            #[cfg(unix)]
+            {
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        })
+    };
+    env::var_os("SHELL")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/bin/zsh"), PathBuf::from("/bin/bash")])
+        .any(|path| executable(&path))
 }
 
 fn configured_env_key(path: &Path, key: &str) -> bool {
@@ -1529,6 +2354,11 @@ struct RawRuntime {
     status: String,
     created_at: f64,
     last_activity: f64,
+    signal: Option<String>,
+    signal_reason: Option<String>,
+    signal_at: Option<f64>,
+    signal_source: Option<String>,
+    seen_at: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -1633,6 +2463,82 @@ fn default_agent_prompt() -> String {
     "prompt.md".into()
 }
 
+/// Reads the open messaging conversations of one Hermes state database.
+/// The messaging conversations and the CLI sessions of one Hermes store,
+/// on one read-only connection.
+fn read_hermes_rows(database: &Path) -> Result<HermesRows> {
+    let Some(connection) = open_read_only(database)? else {
+        return Ok(HermesRows::default());
+    };
+    // A profile that never chatted may have no sessions table yet.
+    let Some(columns) = optional_table_columns(&connection, "sessions")? else {
+        return Ok(HermesRows::default());
+    };
+    Ok(HermesRows {
+        gateway: read_gateway_rows(&connection, &columns)?,
+        cli: sources::read_cli_rows(&connection, &columns)?,
+    })
+}
+
+fn read_gateway_rows(
+    connection: &Connection,
+    columns: &HashSet<String>,
+) -> Result<Vec<GatewayRow>> {
+    if !["id", "source", "session_key", "started_at"]
+        .iter()
+        .all(|column| columns.contains(*column))
+    {
+        return Ok(Vec::new());
+    }
+    let expression = |column: &str, fallback: &str| {
+        if columns.contains(column) {
+            format!("COALESCE({column},{fallback})")
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let mut clauses = vec![
+                "session_key IS NOT NULL".to_owned(),
+                "TRIM(session_key) <> ''".to_owned(),
+                "LOWER(source) IN ('discord','telegram','slack','whatsapp','matrix','signal','google_chat','mattermost','feishu')".to_owned(),
+            ];
+    if columns.contains("ended_at") {
+        clauses.push("ended_at IS NULL".into());
+    }
+    if columns.contains("archived") {
+        clauses.push("COALESCE(archived,0)=0".into());
+    }
+    if columns.contains("hidden") {
+        clauses.push("COALESCE(hidden,0)=0".into());
+    }
+    if columns.contains("message_count") {
+        clauses.push("COALESCE(message_count,0)>0".into());
+    }
+    let last_activity = expression("last_activity_at", "started_at");
+    let sql = format!(
+        "SELECT id,COALESCE(source,'hermes'),{}, {},started_at,{} \
+                 FROM sessions WHERE {} ORDER BY {} DESC LIMIT 100",
+        expression("title", "''"),
+        expression("cwd", "''"),
+        last_activity,
+        clauses.join(" AND "),
+        last_activity,
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, f64>(5)?,
+        ))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn open_read_only(path: &Path) -> Result<Option<Connection>> {
     match fs::metadata(path) {
         Ok(metadata) if !metadata.is_file() => bail!("{} is not a regular file", path.display()),
@@ -1642,12 +2548,56 @@ fn open_read_only(path: &Path) -> Result<Option<Connection>> {
             return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
         }
     }
-    Connection::open_with_flags(
+    let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map(Some)
-    .with_context(|| format!("cannot open {} read-only", path.display()))
+    .with_context(|| format!("cannot open {} read-only", path.display()))?;
+    // runtime.db uses the rollback journal: a hook's commit briefly blocks
+    // readers. Waiting a little (on the blocking worker, never the input
+    // loop) keeps a refresh from falling back to unmanaged rows.
+    connection.busy_handler(Some(bounded_busy))?;
+    Ok(Some(connection))
+}
+
+/// The longest a TUI read or write waits for one SQLite lock (STEP3-SPEC
+/// §5.3). Kept well under the 300 ms the spec allows for a failed write.
+pub const LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// SQLite busy handler bounded by the clock. SQLite's own handler adds up
+/// its planned sleeps, and each sleep overshoots on a loaded Mac, so
+/// `busy_timeout(250 ms)` measured about 315 ms. This one stops once
+/// `LOCK_WAIT` has really passed since the first try of this lock.
+fn bounded_busy(count: i32) -> bool {
+    thread_local! {
+        static FIRST_TRY: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    let first = FIRST_TRY.with(|cell| {
+        let first = match cell.get() {
+            Some(first) if count > 0 => first,
+            _ => now,
+        };
+        cell.set(Some(first));
+        first
+    });
+    let waited = now.saturating_duration_since(first);
+    if waited >= LOCK_WAIT {
+        return false;
+    }
+    std::thread::sleep((LOCK_WAIT - waited).min(Duration::from_millis(5)));
+    true
+}
+
+/// runtime.db opened read-write, never created, with the bounded wait.
+fn open_runtime_for_write(runtime_db: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        runtime_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", runtime_db.display()))?;
+    connection.busy_handler(Some(bounded_busy))?;
+    Ok(connection)
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -1865,6 +2815,12 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
         model_usage: Vec::new(),
         managed: false,
         live: true,
+        archived_at: None,
+        signal: None,
+        seen_at: None,
+        signal_stamp: None,
+        external: None,
+        source: Source::External,
     }
 }
 
@@ -1886,6 +2842,9 @@ pub struct PaneFacts {
     /// The program asked for SGR mouse coordinates rather than legacy ones.
     pub mouse_sgr: bool,
     pub start_command: String,
+    /// `%N` id of the primary pane; empty from a legacy listing. A recreated
+    /// session gets a new id even within the same second.
+    pub pane_id: String,
 }
 
 impl PaneFacts {
@@ -1900,12 +2859,20 @@ impl PaneFacts {
 
 /// `rmux list-panes -a -F` template understood by [`parse_pane_facts`].
 /// The start command stays last because it is the only free-form field.
-pub const PANE_FACTS_FORMAT: &str = "#{session_name}\t#{pane_dead}\t#{pane_activity}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}\t#{alternate_on}\t#{mouse_any_flag}\t#{mouse_sgr_flag}\t#{pane_start_command}";
+pub const PANE_FACTS_FORMAT: &str = "#{session_name}\t#{pane_dead}\t#{pane_activity}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}\t#{alternate_on}\t#{mouse_any_flag}\t#{mouse_sgr_flag}\t#{pane_id}\t#{pane_start_command}";
 
 pub fn parse_pane_facts(listing: &str) -> HashMap<String, PaneFacts> {
     let mut facts: HashMap<String, PaneFacts> = HashMap::new();
     for line in listing.lines() {
-        let fields = line.splitn(10, '\t').collect::<Vec<_>>();
+        // Current listings carry the pane id before the start command;
+        // legacy ten-field lines are still accepted.
+        let mut fields = line.splitn(11, '\t').collect::<Vec<_>>();
+        let pane_id = if fields.len() == 11 && fields[9].starts_with('%') {
+            fields.remove(9).to_owned()
+        } else {
+            fields = line.splitn(10, '\t').collect::<Vec<_>>();
+            String::new()
+        };
         if fields.len() != 10 || fields[0].is_empty() {
             continue;
         }
@@ -1931,6 +2898,7 @@ pub fn parse_pane_facts(listing: &str) -> HashMap<String, PaneFacts> {
                         mouse: fields[7] == "1",
                         mouse_sgr: fields[8] == "1",
                         start_command: fields[9].trim_matches('"').to_owned(),
+                        pane_id,
                     },
                 );
             }
@@ -1960,7 +2928,7 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
             "hermes".into()
         };
     }
-    for provider in ["claude", "codex", "opencode"] {
+    for provider in ["claude", "codex", "opencode", "pi"] {
         if has(provider) {
             return provider.into();
         }
@@ -1972,10 +2940,16 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
         .trim_start_matches('-')
         .to_ascii_lowercase();
     const SHELLS: [&str; 7] = ["zsh", "bash", "fish", "sh", "dash", "nu", "login"];
-    for provider in ["hermes", "claude", "codex", "opencode"] {
+    for provider in ["hermes", "claude", "codex", "opencode", "pi"] {
         if current == provider {
             return provider.into();
         }
+    }
+    // Claude Code names its process after its version (`2.1.31`), also
+    // when it was started by hand in a shell: a probable agent, never
+    // classed by what it prints.
+    if version_like(&current) {
+        return "agent".into();
     }
     if SHELLS.contains(&current.as_str())
         || words.is_empty()
@@ -1988,6 +2962,14 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
     } else {
         current
     }
+}
+
+/// `2.1.31`: digits separated by dots, at least one dot.
+fn version_like(command: &str) -> bool {
+    command.contains('.')
+        && command.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|character| character.is_ascii_digit())
+        })
 }
 
 /// Replaces stored guesses with what RMUX reports right now.
@@ -2532,11 +3514,13 @@ fn codex_mcp_section_name(section: &str) -> Option<String> {
 
 fn mcp_declaration(name: &str, source: &str, transport: &str, disabled: bool) -> CapabilityRecord {
     CapabilityRecord {
+        report: None,
         name: name.to_owned(),
         sources: vec![source.to_owned()],
         transport: transport.to_owned(),
         status: if disabled { "disabled" } else { "configured" }.into(),
         toolkits: Vec::new(),
+        configs: Vec::new(),
     }
 }
 
@@ -2563,6 +3547,11 @@ fn merge_mcp_record(
     existing
         .toolkits
         .dedup_by(|left, right| left.name == right.name);
+    for config in incoming.configs {
+        if !existing.configs.contains(&config) {
+            existing.configs.push(config);
+        }
+    }
 }
 
 fn merge_mcp_label(existing: &str, incoming: &str, mixed: &str) -> String {
@@ -2684,7 +3673,63 @@ fn yaml_value_is_configured(value: &YamlValue) -> bool {
     }
 }
 
-fn scan_skill_root(root: &Path, source: &str, nested: bool) -> Result<Vec<SkillRecord>> {
+/// The `description:` of a skill's leading frontmatter, read from the first
+/// 4 KiB only; a Hermes `DESCRIPTION.md` gives its first non-empty line.
+/// Single line, cut at 200 characters.
+pub fn skill_description(manifest: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buffer = Vec::with_capacity(4096);
+    fs::File::open(manifest)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buffer);
+    let found = if manifest
+        .file_name()
+        .is_some_and(|name| name == "DESCRIPTION.md")
+    {
+        text.lines()
+            .map(|line| line.trim().trim_start_matches('#').trim())
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    } else {
+        frontmatter_description(&text)
+    }?;
+    let single = found.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!single.is_empty()).then(|| single.chars().take(200).collect())
+}
+
+fn frontmatter_description(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut lines = lines.take_while(|line| line.trim() != "---").peekable();
+    while let Some(line) = lines.next() {
+        let Some(value) = line.strip_prefix("description:") else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value == "|" || value == ">" || value == ">-" || value == "|-" {
+            // A folded or literal block: the indented lines that follow.
+            let mut parts = Vec::new();
+            while let Some(next) = lines.peek() {
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    parts.push(next.trim().to_owned());
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            return (!parts.is_empty()).then(|| parts.join(" "));
+        }
+        return Some(value.trim_matches('"').trim_matches('\'').to_owned());
+    }
+    None
+}
+
+fn scan_skill_root(root: &Path, nested: bool) -> Result<Vec<SkillRecord>> {
     if !path_is_file_or_directory(root, false)? {
         return Ok(Vec::new());
     }
@@ -2732,8 +3777,7 @@ fn scan_skill_root(root: &Path, source: &str, nested: bool) -> Result<Vec<SkillR
         let name = name.to_string_lossy().into_owned();
         records.entry(name.clone()).or_insert_with(|| SkillRecord {
             name,
-            source: source.into(),
-            status: "installed".into(),
+            manifest: manifest.clone(),
         });
     }
     Ok(records.into_values().collect())
@@ -2919,6 +3963,31 @@ fn git_branch(git: &Path) -> Option<String> {
     }
 }
 
+/// The branch checked out in the repository that contains `directory`,
+/// read from the nearest `.git` up the tree without starting git.
+pub fn branch_containing(directory: &Path) -> Option<String> {
+    directory
+        .ancestors()
+        .find_map(git_directory)
+        .and_then(|git| git_branch(&git))
+}
+
+/// The branch of every distinct working directory in `runtimes`. Runs in
+/// the background refresh; directories outside a repository are left out.
+pub fn cwd_branches(runtimes: &[RuntimeRecord]) -> HashMap<String, String> {
+    let mut branches = HashMap::new();
+    for runtime in runtimes {
+        let cwd = runtime.cwd.trim();
+        if cwd.is_empty() || branches.contains_key(cwd) {
+            continue;
+        }
+        if let Some(branch) = branch_containing(Path::new(cwd)) {
+            branches.insert(cwd.to_owned(), branch);
+        }
+    }
+    branches
+}
+
 /// Adds detected projects that the control registry does not already own.
 pub fn merge_detected_projects(objects: &mut Vec<ControlObject>, detected: Vec<ControlObject>) {
     let registered = objects
@@ -2969,4 +4038,241 @@ pub fn attach_projects(snapshot: &mut RegistrySnapshot) {
 
 fn warn(warnings: &mut Vec<String>, source: &str, error: anyhow::Error) {
     warnings.push(format!("{source}: {error:#}"));
+}
+
+// ------------------------------------------------------------ step 3 signals
+
+/// Where Claude Code keeps its per-project cache: `~/Library/Caches` on
+/// macOS, `$XDG_CACHE_HOME` (or `~/.cache`) elsewhere.
+pub fn claude_cache_root(home: &Path, xdg_cache: Option<PathBuf>) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Caches/claude-cli-nodejs")
+    } else {
+        xdg_cache
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("claude-cli-nodejs")
+    }
+}
+
+/// The MCP status read gives up after this long (STEP3-SPEC §9.2).
+pub const MCP_REPORT_BUDGET: Duration = Duration::from_millis(400);
+/// Project folders untouched for longer are skipped; reports older than
+/// this are not shown either.
+pub const MCP_REPORT_MAX_AGE: f64 = 7.0 * 86_400.0;
+/// At most this many project folders are listed.
+pub const MCP_REPORT_MAX_FOLDERS: usize = 300;
+/// Only the end of the newest log of each server is read.
+pub const MCP_REPORT_TAIL: u64 = 32 * 1024;
+/// The warning when the budget ran out.
+pub const MCP_REPORT_CUT_SHORT: &str = "MCP status read was cut short";
+
+/// The folder-name form of a server name: every character outside
+/// `[A-Za-z0-9_-]` becomes `-` (`claude.ai Gmail` → `claude-ai-Gmail`).
+pub fn mcp_log_name(server: &str) -> String {
+    server
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Classifies one MCP log line. Only lifecycle lines count; `Server
+/// stderr:` and everything else is `None`.
+pub fn classify_mcp_log_line(line: &str) -> Option<(McpOutcome, Option<f64>)> {
+    let value: JsonValue = serde_json::from_str(line.trim()).ok()?;
+    let object = value.as_object()?;
+    let debug = object.get("debug").and_then(JsonValue::as_str);
+    let error = object.get("error").and_then(JsonValue::as_str);
+    let outcome = if let Some(debug) = debug {
+        if debug.starts_with("Successfully connected") {
+            McpOutcome::Connected
+        } else if debug.starts_with("Authentication required")
+            || debug.starts_with("Skipping connection (cached needs-auth)")
+        {
+            McpOutcome::NeedsAuth
+        } else if debug.starts_with("Connection failed")
+            || debug.starts_with("Connection timeout")
+            || debug.starts_with("Failed to connect")
+        {
+            McpOutcome::Failed
+        } else {
+            return None;
+        }
+    } else if error.is_some_and(|error| error.starts_with("McpClientRegistrationDeferredError")) {
+        McpOutcome::NeedsAuth
+    } else {
+        return None;
+    };
+    let at = object
+        .get("timestamp")
+        .and_then(JsonValue::as_str)
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|time| time.timestamp_millis() as f64 / 1000.0);
+    Some((outcome, at))
+}
+
+/// Reads the last connection outcome per MCP server from Claude Code's log
+/// cache. Bounded: projects older than 7 days are skipped, at most 300
+/// folders are listed, the newest file per server is chosen by name (the
+/// names are timestamps), only its last 32 KiB is read, and the whole read
+/// stops at `budget` with the reports found so far and a warning.
+pub fn load_mcp_reports(
+    cache_root: &Path,
+    now: f64,
+    budget: Duration,
+) -> (HashMap<String, McpReport>, Option<String>) {
+    let started = Instant::now();
+    let mut reports = HashMap::new();
+    let Ok(projects) = fs::read_dir(cache_root) else {
+        return (reports, None);
+    };
+    // Newest log file per server: (file name, path).
+    let mut newest: HashMap<String, (String, PathBuf)> = HashMap::new();
+    let mut cut_short = false;
+    for (listed, project) in projects.flatten().enumerate() {
+        if listed >= MCP_REPORT_MAX_FOLDERS {
+            break;
+        }
+        if started.elapsed() >= budget {
+            cut_short = true;
+            break;
+        }
+        let Ok(metadata) = project.metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        if now - modified > MCP_REPORT_MAX_AGE {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(server) = name.strip_prefix("mcp-logs-") else {
+                continue;
+            };
+            let Ok(files) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            let Some(file) = files
+                .flatten()
+                .map(|file| file.file_name().to_string_lossy().into_owned())
+                .filter(|file| file.ends_with(".jsonl") || file.ends_with(".txt"))
+                .max()
+            else {
+                continue;
+            };
+            let path = entry.path().join(&file);
+            match newest.get(server) {
+                Some((known, _)) if *known >= file => {}
+                _ => {
+                    newest.insert(server.to_owned(), (file, path));
+                }
+            }
+        }
+    }
+    for (server, (_, path)) in newest {
+        if started.elapsed() >= budget {
+            cut_short = true;
+            break;
+        }
+        let Some(tail) = read_tail(&path, MCP_REPORT_TAIL) else {
+            continue;
+        };
+        let mut last = None;
+        for line in tail.lines() {
+            if let Some(found) = classify_mcp_log_line(line) {
+                last = Some(found);
+            }
+        }
+        if let Some((outcome, at)) = last {
+            let at = at.unwrap_or_else(|| {
+                fs::metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+            });
+            reports.insert(
+                server,
+                McpReport {
+                    outcome,
+                    at,
+                    source: "Claude Code".to_owned(),
+                },
+            );
+        }
+    }
+    (reports, cut_short.then(|| MCP_REPORT_CUT_SHORT.to_owned()))
+}
+
+/// The last `limit` bytes of a file, as lossy text.
+fn read_tail(path: &Path, limit: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > limit {
+        file.seek(SeekFrom::Start(length - limit)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(limit.min(length) as usize);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Gives each MCP record the report logged under its name, either form.
+pub fn attach_mcp_reports(records: &mut [CapabilityRecord], reports: &HashMap<String, McpReport>) {
+    for record in records {
+        record.report = reports
+            .get(&record.name)
+            .or_else(|| reports.get(&mcp_log_name(&record.name)))
+            .cloned();
+    }
+}
+
+/// Records that a person looked at a session (STEP3-SPEC §5.3). Opens
+/// runtime.db read-write without creating it, waits at most `LOCK_WAIT`
+/// for a lock, and keeps the newer mark. A schema without `seen_at` (the
+/// Python migration has not run yet) is a quiet no-op.
+pub fn write_seen(runtime_db: &Path, id: &str, at: f64) -> Result<()> {
+    let connection = open_runtime_for_write(runtime_db)?;
+    match connection.execute(
+        "UPDATE runtime_sessions SET seen_at=MAX(COALESCE(seen_at,0), ?1) WHERE id=?2",
+        rusqlite::params![at, id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("no such column") => Ok(()),
+        Err(error) => Err(error).context("write seen_at"),
+    }
+}
+
+/// Clears a question the person answered by typing into the session
+/// through AGK (STEP3-SPEC §3.2). Only a `waiting` signal no newer than the
+/// answer is cleared, stamped `agk`, so every instance and the next start
+/// agree; a newer question from the provider is kept. Same bounded wait as
+/// `write_seen`; an old schema is a quiet no-op.
+pub fn clear_answered(runtime_db: &Path, id: &str, at: f64) -> Result<()> {
+    let connection = open_runtime_for_write(runtime_db)?;
+    match connection.execute(
+        "UPDATE runtime_sessions SET signal=NULL, signal_reason=NULL, signal_at=?1, \
+         signal_source='agk' WHERE id=?2 AND signal='waiting' AND COALESCE(signal_at,0) <= ?1",
+        rusqlite::params![at, id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("no such column") => Ok(()),
+        Err(error) => Err(error).context("clear answered question"),
+    }
 }

@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 3
+────────────────────────────────────────────────
+ Archive · 14 sessions
+ ⊘ Raycast audio routing                     3d
+   claude · raycast · ⏎ resumes
+ ⊘ probe-shell                               4d
+   shell · probe-shell · ⏎ reopens
+ ⊘ Research notes                            5d
+   hermes · research-notes · ⏎ reopens
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+ LIST  ⏎ resume   / filter   y copy id

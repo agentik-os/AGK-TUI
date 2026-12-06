@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                           ● 4 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● term-bar-terminal-c3d4                      now  │  term-foo-terminal-a1b2  shell  feat/redesign-2   ~/Projects/AGK-TUI                    ● typing · 104×40
+   less · AGK-TUI · working                         │
+ ● term-baz-terminal-e5f6                      now  │  altreality% echo foo-ok
+   shell · AGK-TUI · working                        │  foo-ok
+ ● term-foo-terminal-a1b2                      now  │  altreality%
+   shell · AGK-TUI · working                        │
+ ● zz-agk                                      now  │
+   agk-tui · AGK-TUI · working                      │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+  TYPING   keys go to shell   tab list   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy   paste arrives whole

@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 6  ○ 0
+────────────────┬───────────────────────────────
+ ● agk-hub now  │  mgd-two         live · 28×22
+   agk-tui · …  │
+ ● term-b… 22m  │  user@host demo %
+   less · ~ ·…  │  user@host demo %
+ ● term-f… 22m  │  user@host demo %
+   shell · ~ …  │
+ ● term-t… 22m  │
+   top · ~ · …  │
+ ● mgd-two 22m  │
+   shell · de…  │
+ ● mgd-one 22m  │
+   shell · ~ …  │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+────────────────┴───────────────────────────────
+ LIST  ↑↓ move   ⏎ type   tab back   ctrl-g list

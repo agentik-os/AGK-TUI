@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 1 idle   altreality
+
+ ● tui       ╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
+   agk-tui · │                                                                                            │
+ ○ gamma     │  Settings                                                 saved to ~/.config/agk/tui.conf  │
+   shell · ga│    Preview          Beside the list  Off                                                   │
+ ● beta      │    While typing     Keep the list  Hide the list                                           │
+   shell · be│    Resize session   Only while I type  Never                                               │
+ ● alpha     │    Alert on ◆       Off  Bell  Notification                                                │
+   shell · al│                     rings when a session starts needing you; never for the one you are     │
+             │                     typing into                                                            │
+             │                                                                                            │
+             │  Agents                                                                                    │
+             │    Agents           Hermes not installed  Codex not installed  Claude not installed        │
+             │                     OpenCode not installed                                                 │
+             │                     OpenRouter not installed  Terminal login shell                         │
+             │                     Unlock Agent not installed                                  ⏎ sets up  │
+             │                                                                                            │
+             │  Health                                                                                    │
+             │    Data      0s old   RMUX linked   key to pane —   frame 0 ms   dropped keys 0            │
+             │    Signals   claude just now · codex never · hermes never                                  │
+             │    Host      CPU 23%   RAM 78%   disk 28%   read only while this page is open              │
+             │    Library   not read yet                                                                  │
+             │    Tokens    no attributed usage yet                                                       │
+             │    Warnings  none                                                                          │
+             │    agk-tui 0.1.0 · sessions keep running when AGK quits                                    │
+             │                                                                                            │
+             ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ sets up   esc revert and close

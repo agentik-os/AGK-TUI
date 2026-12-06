@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                           ● 4 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● term-bar-terminal-c3d4                      now  │  term-baz-terminal-e5f6  shell  feat/redesign-2   ~/Projects/AGK-TUI                        live · 104×40
+   less · AGK-TUI · working                         │
+ ● term-baz-terminal-e5f6                      now  │  altreality% echo hi-from-agk
+   shell · AGK-TUI · working                        │  hi-from-agk
+ ● term-foo-terminal-a1b2                      now  │  altreality%
+   shell · AGK-TUI · working                        │
+ ● zz-agk                                      now  │
+   agk-tui · AGK-TUI · working                      │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ↑↓ switch   ⏎ type   tab back to typing   ctrl-g list   n new   x close   ←→ views

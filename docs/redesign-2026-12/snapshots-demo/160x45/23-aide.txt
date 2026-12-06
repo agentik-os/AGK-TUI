@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                              ● 4 working   ○ 0 idle   DEMO
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● api-backend                                 now  │  api-backend  shell  feat/redesign-2   ~/Projects/AGK-TUI                         preview · 104×40
+   shell · AGK-TUI · working    ╭──────────────────────────────────────────────────────────────────────────────────────────────╮
+ ● docs-site                    │                                                                                              │
+   shell · AGK-TUI · working    │  Keys                                                                                        │
+ ● ui                           │                                                                                              │
+   agk-tui · AGK-TUI · working  │  List                                                                                        │
+ ● web-front                    │    ⏎             Open the selected session and type into it                                  │
+   shell · AGK-TUI · working    │    space         Jump to the next session that needs you, wrapping                           │
+                                │    ⏎             Open the selected item; in Projects, the live session there                 │
+                                │    ⏎             Open the selected item                                                      │
+                                │    tab           Next Library section; shift-tab goes back                                   │
+                                │    ↑↓            Move the selection; j and k work too                                        │
+                                │    n             New session, from the launcher                                              │
+                                │    n             New session in the selected project                                         │
+                                │    r             Set a title; it is never overwritten                                        │
+                                │    a             Ask the local model for a title                                             │
+                                │    R             Rename the RMUX session id                                                  │
+                                │    x             Close the session and archive it, after a confirmation                      │
+                                │    /             Filter the list; ⏎ keeps the filter, esc restores it                        │
+                                │    y             Copy the selected name; in the Archive, the session id                      │
+                                │    F5            Rescan sessions, projects and the library                                   │
+                                │    ctrl-p        Command palette                                                             │
+                                │    ?             This key sheet                                                              │
+                                │    v             Show or hide the preview beside the list                                    │
+                                │    tab           Type into the selected session; while typing, tab comes back to this list…  │
+                                │    z             Hide or keep the list while typing (saved); a double tab while typing zoo…  │
+                                │    A             Show or hide archived sessions; ⏎ resumes one                               │
+                                │    1             Sessions                                                                    │
+                                │    2             Projects                                                                    │
+                                │    3             Library, at the last section used                                           │
+                                │    4 5 6 7       Library at OS, MCP, Skills or Rules                                         │
+                                │    ←→            Previous or next view                                                       │
+                                │    ,             Settings; 8 works too                                                       │
+                                │    s             Settings at Health: host metrics, read only while open                      │
+                                │    esc           Close the overlay, then clear the filter, then leave the archive or a con…  │
+                                │    ctrl-r        Reload AGK; sessions keep running                                           │
+                                │    q q           Quit AGK; sessions keep running                                             │
+                                │    ⏎             Start the archived session again and open it                                │
+                                │                                                                                              │
+                                ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ↑↓ scroll   esc close

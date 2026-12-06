@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ Agents 1   OS 0   MCP 1   Skills 2   Rules 0
+
+ ✕ Composio           M       needs sign-in      │ Composio  MCP server · CLI · link/tools list
+                                                 │
+                                                 │ Status        needs sign-in
+                                                 │ Used by       Composio
+                                                 │ Command       ‹redacted›
+                                                 │
+                                                 │ AGK does not probe servers. Status is the last result an agent
+                                                 │ session reported; "not checked" means no session has reported one
+                                                 │ yet.
+                                                 │
+                                                 │ Composio toolkits
+                                                 │ No connected toolkit cached yet.
+                                                 │
+                                                 │ Login         agk composio login
+                                                 │ Connect       agk composio connect <toolkit>
+                                                 │ Connections   agk composio list
+                                                 │ Tools         agk composio list <toolkit>
+                                                 │ Discover      composio search <task>
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ C Claude · X Codex · H Hermes · O OpenCode      │
+
+ LIST  tab section   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands               library read just now

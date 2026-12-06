@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────┬───────────────────────────────
+ ● api-ba… now  │  docs-site       live · 28×22
+   shell · AG…  │  host% echo session de
+ ● docs-s… now  │  demo docs-site
+   shell · AG…  │  session de demo docs-site
+ ● ui      now  │  host% echo Bonjour
+   agk-tui · …  │  Bonjour
+ ● web-fr… now  │  host%
+   shell · AG…  │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+────────────────┴───────────────────────────────
+ LIST  ↑↓ move   ⏎ type   tab back   ctrl-g list

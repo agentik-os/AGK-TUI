@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                           ● 4 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● term-bar-terminal-c3d4                       1m  │  zz-agk  agk-tui  feat/redesign-2   ~/Projects/AGK-TUI                                   preview · 104×40
+   less · AGK-TUI · working                         │  this session runs AGK itself, not mirrored
+ ● term-baz-terminal-e5f6                       1m  │
+   shell · AGK-TUI · working                        │
+ ● term-foo-terminal-a1b2                       1m  │
+   shell · AGK-TUI · working                        │
+ ● zz-agk                                       1m  │
+   agk-tui · AGK-TUI · working                      │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   · This session is running AGK itself; it cannot be typed into from here

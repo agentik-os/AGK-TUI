@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────────────────────────────────────
+ ● api-backend                              now
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  Keys                                      │
+ │                                            │
+ │  List                                      │
+ │    ⏎             Open the selected sessi…  │
+ │    space         Jump to the next sessio…  │
+ │    ⏎             Open the selected item;…  │
+ │    ⏎             Open the selected item    │
+ │    tab           Next Library section; s…  │
+ │    ↑↓            Move the selection; j a…  │
+ │    n             New session, from the l…  │
+ │    n             New session in the sele…  │
+ │    r             Set a title; it is neve…  │
+ │    a             Ask the local model for…  │
+ │    R             Rename the RMUX session…  │
+ │    x             Close the session and a…  │
+ │    /             Filter the list; ⏎ keep…  │
+ │    y             Copy the selected name;…  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+────────────────────────────────────────────────
+ LIST  ↑↓ scroll   esc close

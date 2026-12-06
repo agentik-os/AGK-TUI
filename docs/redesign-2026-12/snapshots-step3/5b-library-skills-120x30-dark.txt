@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Agents 1   OS 0   MCP 32   Skills 104   Rules 4
+
+ · composio-cli             C X                  │  composio-cli  skill
+ · release                  C X H                │
+ · review                   C X H                │  Sources       claude · codex
+ · skill-000                C                    │  Paths         ~/.claude/skills/composio-cli/SKILL.md
+ · skill-001                C                    │                ~/.codex/skills/composio/cli/SKILL.md
+ · skill-002                C                    │
+ · skill-003                C                    │  About         No description in the frontmatter
+ · skill-004                C                    │
+ · skill-005                C                    │
+ · skill-006                C                    │
+ · skill-007                C                    │
+ · skill-008                C                    │
+ · skill-009                C                    │
+ · skill-010                C                    │
+ · skill-011                C                    │
+ · skill-012                C                    │
+ · skill-013                C                    │
+ · skill-014                C                    │
+ · skill-015                C                    │
+ · skill-016                C                    │
+ · skill-017                C                    │
+ · skill-018                C                    │
+ · skill-019                C                    │
+ C Claude · X Codex · H Hermes · S shared        │
+─────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────
+ LIST  tab section   space next ◆   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands  library read 2m ago

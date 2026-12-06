@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                      ● 4 working   ○ 3 idle   OLED
+─────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────
+ Archive · 14 sessions                           │  Raycast audio routing  archived session
+ ⊘ Raycast audio routing                     3d  │
+   claude · raycast · ⏎ resumes                  │  Session id    raycast-old
+ ⊘ probe-shell                               4d  │  Registry id   runtime-raycast-old
+   shell · probe-shell · ⏎ reopens               │  Kind          claude
+ ⊘ Research notes                            5d  │  Folder        /work/raycast-old
+   hermes · research-notes · ⏎ reopens           │  Project       raycast
+                                                 │  Created       1970-01-01 01:16
+                                                 │  Archived      2026-12-02 13:00
+                                                 │  Conversation  resumable
+                                                 │
+                                                 │  ⏎ starts it again in a new RMUX session; history stays with the
+                                                 │  provider.
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+─────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────
+ LIST  ⏎ resume   / filter   y copy id   esc back

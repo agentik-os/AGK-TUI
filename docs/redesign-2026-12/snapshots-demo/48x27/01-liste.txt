@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────────────────────────────────────
+ ● api-backend                              now
+   shell · AGK-TUI · working
+ ● docs-site                                now
+   shell · AGK-TUI · working
+ ● ui                                       now
+   agk-tui · AGK-TUI · working
+ ● web-front                                now
+   shell · AGK-TUI · working
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+ LIST  ⏎ type   n new

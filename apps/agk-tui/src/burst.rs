@@ -169,8 +169,9 @@ mod tests {
 
     #[test]
     fn keys_after_a_session_switching_tab_reach_the_new_focus_unchanged() {
-        // Tab may move focus to the sidebar, where j/k navigate: they must
-        // not become a provider paste that the new focus would drop.
+        // Tab in the Sessions list enters the pane, so the keys after it
+        // change destination: they must stay single keys, never a paste
+        // that started in the list.
         assert_eq!(coalesce(typed("\tjjj")), typed("\tjjj"));
     }
 

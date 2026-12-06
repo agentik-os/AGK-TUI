@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ Archive · 2 sessions                            │ gone-shell  archived session
+ ⊘ gone-shell                                 1m │
+   shell · alpha · ⏎ reopens                     │ Session id    gone-shell
+ ⊘ old-shell                                  1m │ Registry id   RT-8B8AC5D2AFB0
+   shell · alpha · ⏎ reopens                     │ Kind          shell
+                                                 │ Folder        /private/var/folders/3m/3z….PM2Q8Bv6yG/home/work/alpha
+                                                 │ Project       —
+                                                 │ Created       2026-12-06 01:04
+                                                 │ Archived      2026-12-06 01:04
+                                                 │ Conversation  starts fresh
+                                                 │
+                                                 │ ⏎ starts it again in a new RMUX session; history stays with the
+                                                 │ provider.
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ resume   / filter   y copy id   esc back

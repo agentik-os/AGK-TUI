@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● tui                                       now │ tui  tui                                              preview · 69×25
+   agk-tui · home · working                      │ this session runs AGK itself, not mirrored
+ ● beta-shell                                now │
+   shell · alpha · working                       │
+ ● alpha-shell                               now │
+   shell · alpha · working                       │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ /dummy▌                                       2 │ dummy-a  dummy-a · feat/redesign-2                    preview · 69×25
+ ● dummy-a                                   now │
+   sleep · AGK-TUI · working                     │
+ ● dummy-b                                   now │
+   shell · AGK-TUI · working                     │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ keep   esc restore

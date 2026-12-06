@@ -214,6 +214,7 @@ else
   rm -f -- "$install_root/.agk-commit"
 fi
 install -m 0755 "$repo_root/scripts/agk_control.py" "$install_root/scripts/agk_control.py"
+install -m 0755 "$repo_root/scripts/agk_signal.py" "$install_root/scripts/agk_signal.py"
 install -m 0755 "$repo_root/scripts/provider.sh" "$install_root/scripts/provider.sh"
 install -m 0755 "$repo_root/scripts/doctor.sh" "$install_root/scripts/doctor.sh"
 install -m 0755 "$repo_root/scripts/sync-hermes.sh" "$install_root/scripts/sync-hermes.sh"

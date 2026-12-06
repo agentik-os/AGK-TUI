@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                              ● 4 working   ○ 0 idle   DEMO
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● api-backend                                 now  │  api-backend  shell  feat/redesign-2   ~/Projects/AGK-TUI                         preview · 104×40
+   shell · AGK-TUI · working                        │
+ ● docs-site                                   now  │
+   shell · AGK-TUI · working                        │
+ ● ui                                          now  │
+   agk-tui · AGK-TUI · working                      │
+ ● web-front                                   now  │
+   shell · AGK-TUI · working                        │
+                                                    │
+                                                    │
+                                                    │
+                                               ╭────────────────────────────────────────────────────────────────╮
+                                               │                                                                │
+                                               │  New session                                                   │
+                                               │                                                                │
+                                               │  Agent                                                         │
+                                               │   h   Hermes                                   setup required  │
+                                               │   x   Codex                                    setup required  │
+                                               │   c   Claude                                   setup required  │
+                                               │   o   OpenCode                                  not installed  │
+                                               │   r   OpenRouter                               setup required  │
+                                               │   t   Terminal                                    login shell  │
+                                               │   u   Unlock Agent                             setup required  │
+                                               │                                                                │
+                                               │  Folder   ~/Projects/AGK-TUI                            │
+                                               │  Name     agk-tuiur                       a-z 0-9 - · 3 to 80  │
+                                               │  Prompt   optional · sent once the pane is live                │
+                                               │                                                                │
+                                               ╰────────────────────────────────────────────────────────────────╯
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ↑↓ or letter picks agent   ⏎ next, then create and open   tab field   esc cancel                                            n ⏎ ⏎ repeats the last agent

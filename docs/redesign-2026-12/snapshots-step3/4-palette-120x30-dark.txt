@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+─────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now  │  Ship Dusty 1.2 release notes  dusty-release         preview · 67×25
+   claude · mbc-api ·╭────────────────────────────────────────────────────────────────────────────╮
+ ◆ Ship Dusty 1.2 rel│                                                                            │
+   claude · dusty · a│  › ▌Search sessions, actions, projects, library, settings                  │
+ ● AGK-TUI input thre│                                                                            │
+   codex · AGK-TUI · │  Needs you                                                                 │
+ ● Nova episode 4 sho│   ◆ Ship Dusty 1.2 release notes · asks: allow Bash(git push)?         2m  │
+   hermes · altrealit│                                                                            │
+ ○ Sort Agentik and M│  This session · Ship Dusty 1.2 release notes                               │
+   claude · email · i│   Set title…                                                            r  │
+ ● video-ops mirror c│   Auto-title with the local model                                       a  │
+   codex · video-ops │   Rename session id…                                                    R  │
+ ○ Wave 3 checkpoint │   Close and archive…                                                    x  │
+   hermes · Agentik-H│   Copy session id                                                          │
+ ○ unlock-notes      │   Open and type                                                         ⏎  │
+   unlock · ~ · idle │                                                                            │
+ ⊘ Raycast audio rout│  Create                                                                    │
+   claude · raycast ·│   New session…                                                          n  │
+                     │   New Claude session in dusty-release                                      │
+                     │                                                                            │
+                     │  Go to                                                                     │
+                     │   Sessions                                                              1  │
+                     │   Projects                                                              2  │
+                     │                                                                            │
+                     ╰────────────────────────────────────────────────────────────────────────────╯
+ 14 archived                                  A  │
+─────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────
+ LIST  ↑↓ move   ⏎ run   esc close                       searches 9 sessions · 1 project · 141 library items · settings

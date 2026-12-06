@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                           ● 4 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ term-foo-terminal-a1b2  shell  feat/redesign-2   ~/Projects/AGK-TUI                                                                          ● typing · 158×40
+
+ altreality% echo foo-ok
+ foo-ok
+ altreality%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  TYPING   keys go to shell   tab list   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy   paste arrives whole

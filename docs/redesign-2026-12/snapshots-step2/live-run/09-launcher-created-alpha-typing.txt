@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 4 working   ○ 0 idle   altreality
+
+ ● alpha                                     now │ alpha  alpha                                             live · 69×25
+   shell · alpha · working                       │
+ ● tui                                       now │ user@host alpha %
+   agk-tui · home · working                      │
+ ● Beta work                                 now │
+   shell · alpha · working                       │
+ ● alpha-shell                               now │
+   shell · alpha · working                       │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+  TYPING   keys go to shell   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy Created and opened alpha

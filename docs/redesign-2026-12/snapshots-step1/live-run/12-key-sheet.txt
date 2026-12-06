@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● agktest  ╭──────────────────────────────────────────────────────────────────────────────────────────────╮view · 69×25
+   agk-tui ·│                                                                                              │
+ ● dummy-a  │  Keys                                                                                        │
+   sleep · A│                                                                                              │
+ ● dummy-b  │  List                                                                                        │
+   shell · A│    ⏎             Open the selected session and type into it                                  │
+            │    ⏎             Open the selected item                                                      │
+            │    tab           Next Library section; shift-tab goes back                                   │
+            │    ↑↓            Move the selection; j and k work too                                        │
+            │    n             New session, from the launcher                                              │
+            │    n             New session in the selected project                                         │
+            │    r             Set a title; it is never overwritten                                        │
+            │    a             Ask the local model for a title                                             │
+            │    R             Rename the RMUX session id                                                  │
+            │    x             Close the session and archive it, after a confirmation                      │
+            │    /             Filter the list; ⏎ keeps the filter, esc restores it                        │
+            │    F5            Rescan sessions, projects and the library                                   │
+            │    ctrl-p        Command palette                                                             │
+            │    ?             This key sheet                                                              │
+            │    v             Show or hide the preview beside the list                                    │
+            │    z             Hide or keep the list while typing                                          │
+            │    1             Sessions                                                                    │
+            │    2             Projects                                                                    │
+            │    3             Library, at the last section used                                           │
+            │                                                                                              │
+            ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ scroll   esc close

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                   ● 4 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ term-foo-terminal-a1b2  shell  feat/redesign-2   ~/Projects/AGK-TUI                                  ● typing · 118×25
+
+ altreality% echo foo-ok
+ foo-ok
+ altreality% echo zoomed
+ zoomed
+ altreality%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  TYPING   keys go to shell   tab list   ctrl-g back to list   shift-⏎ newline            · While typing: hide the list

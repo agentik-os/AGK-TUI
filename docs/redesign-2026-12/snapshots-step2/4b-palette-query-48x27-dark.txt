@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 3
+────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  › dus▌                                    │
+ │                                            │
+ │  Sessions                                  │
+ │   ○ Ship Dusty 1.2 release notes       2m  │
+ │                                            │
+ │  Create                                    │
+ │   New Claude session in dusty-release      │
+ │                                            │
+ │  Projects                                  │
+ │   ▫ Dusty                project · 1 live  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+   unlock · ~ · idle · local, no cloud
+ ⊘ Raycast audio routing                     1d
+   claude · raycast · interrupted · ⏎ resumes
+
+
+
+
+ 14 archived                                  A
+────────────────────────────────────────────────
+ LIST  ↑↓ move   ⏎ run   esc close

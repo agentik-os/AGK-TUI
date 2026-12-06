@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ Agents 1   OS 0   MCP 1   Skills 2   Rules 0
+
+ No matching records                             │ No Operative System package is installed yet.
+                                                 │
+                                                 │ Master OS Builder is available under Agents to build the first
+                                                 │ validated OS.
+                                                 │ OS packages remain versioned objects; the builder itself is an
+                                                 │ agent.
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  tab section   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands               library read just now

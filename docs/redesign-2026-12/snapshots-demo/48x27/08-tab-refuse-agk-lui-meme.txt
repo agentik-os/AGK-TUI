@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────┬───────────────────────────────
+ ● api-ba… now  │  ui              live · 28×22
+   shell · AG…  │  this session runs AGK itself
+ ● docs-s… now  │
+   shell · AG…  │
+ ● ui      now  │
+   agk-tui · …  │
+ ● web-fr… now  │
+   shell · AG…  │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+────────────────┴───────────────────────────────
+ LIST  ctrl-g list   · This session is running…

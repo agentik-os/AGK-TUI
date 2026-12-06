@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 4 working   ○ 0 idle   altreality
+
+ ◌ gamma-shell                               now │ gamma-shell  gamma-shell                              preview · 69×25
+   terminal · alpha · starting                   │
+ ● alpha                                     now │ user@host alpha %
+   shell · alpha · working                       │
+ ● tui                                       now │
+   agk-tui · home · working                      │
+ ● Beta work                                 now │
+   shell · alpha · working                       │
+ ● alpha-shell                               now │
+   shell · alpha · working                       │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys    Creating gamma-shell…

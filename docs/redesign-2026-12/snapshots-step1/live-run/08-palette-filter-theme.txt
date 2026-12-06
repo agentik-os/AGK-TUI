@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● agktest           ╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   agk-tui · AGK-TUI │                                                                            │
+ ● dummy-a           │  › theme▌                                                                  │
+   sleep · AGK-TUI · │                                                                            │
+ ● dummy-b           │  Theme                                                                     │
+   shell · AGK-TUI · │   Theme: Auto                                                              │
+                     │   Theme: Agentik Dark                                                      │
+                     │   Theme: Agentik Light                                                     │
+                     │   Theme: Classic Dark                                                      │
+                     │   Theme: Classic Light                                                     │
+                     │   Theme: Hermes Dark                                                       │
+                     │   Theme: Hermes Light                                                      │
+                     │   Theme: Claude Dark                                                       │
+                     │   Theme: Claude Light                                                      │
+                     │   Theme: Codex Dark                                                        │
+                     │   Theme: Codex Light                                                       │
+                     │   Theme: Pure Black                                                        │
+                     │   Theme: Pure White                                                        │
+                     │   Theme: Midnight                                                          │
+                     │   Theme: Graphite                                                          │
+                     │   Theme: Terminal Amber                                                    │
+                     │   Theme: Terminal Green                                                    │
+                     │   Theme: Custom                                                            │
+                     │                                                                            │
+                     ╰────────────────────────────────────────────────────────────────────────────╯
+                                                 │
+
+ LIST  ↑↓ move   ⏎ run   esc close

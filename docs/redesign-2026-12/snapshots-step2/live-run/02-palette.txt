@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● tui               ╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   agk-tui · home · w│                                                                            │
+ ● beta-shell        │  › ▌Search sessions, actions, projects, library, settings                  │
+   shell · alpha · wo│                                                                            │
+ ● alpha-shell       │  This session · beta-shell                                                 │
+   shell · alpha · wo│   Set title…                                                            r  │
+                     │   Auto-title with the local model                                       a  │
+                     │   Rename session id…                                                    R  │
+                     │   Close and archive…                                                    x  │
+                     │   Copy session id                                                          │
+                     │   Open and type                                                         ⏎  │
+                     │                                                                            │
+                     │  Create                                                                    │
+                     │   New session…                                                          n  │
+                     │                                                                            │
+                     │  Go to                                                                     │
+                     │   Sessions                                                              1  │
+                     │   Projects                                                              2  │
+                     │   Library                                                               3  │
+                     │   Archive · 2 sessions                                                  A  │
+                     │   Settings                                                              ,  │
+                     │   Health                                                                s  │
+                     │   Keys                                                                  ?  │
+                     │                                                                            │
+                     │                                                                            │
+ 2 archived          ╰────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close                   searches 3 sessions · 0 projects · library not read yet · settings

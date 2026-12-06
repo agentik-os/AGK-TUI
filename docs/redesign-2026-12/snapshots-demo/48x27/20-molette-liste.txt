@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────┬───────────────────────────────
+ ● api-ba… now  │  api-backend     live · 28×22
+   shell · AG…  │
+ ● docs-s… now  │
+   shell · AG…  │
+ ● ui      now  │
+   agk-tui · …  │
+ ● web-fr… now  │
+   shell · AG…  │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+                │
+────────────────┴───────────────────────────────
+ LIST  ↑↓ move   ⏎ type   tab back   ctrl-g list

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ No matching records                             │ No project found.
+                                                 │
+                                                 │ Folders with a .git, package.json, Cargo.toml, pyproject.toml…
+                                                 │ inside your projects folder appear here on their own. Set
+                                                 │ `projects_root` or `project_roots` in ~/.config/agk/environment.yaml
+                                                 │ to choose where AGK looks.
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ open   n new here   / filter   F5 rescan   ctrl-p commands   ? keys

@@ -1,0 +1,27 @@
+ agk   Sessions ›                 ◆ 1  ● 2  ○ 1
+
+ ● tui                                      now
+   agk-tui · AGK-TUI · working
+ ○ gamma                                     2m
+   shell · gamma · your turn
+ ◆ beta                                     now
+   shell · beta · asks: allow Bash(npm publish…
+ ● alpha                                     2m
+   shell · alpha · working
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ LIST  ⏎ type   space next ◆   n new

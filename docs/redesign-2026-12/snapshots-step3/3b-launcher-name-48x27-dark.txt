@@ -1,0 +1,27 @@
+ agk   Sessions ›                 ◆ 1  ● 4  ○ 3
+────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now
+   claude · mbc-api · working
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  New session                               │
+ │                                            │
+ │  Agent                                     │
+ │   h   Hermes                        ready  │
+ │   x   Codex                         ready  │
+ │   c   Claude                 ready · last  │
+ │   o   OpenCode              not installed  │
+ │   r   OpenRouter           setup required  │
+ │   t   Terminal                login shell  │
+ │   u   Unlock Agent       local · no cloud  │
+ │                                            │
+ │  Folder   /work/dusty-release              │
+ │  Name     dusty-release-2▌                 │
+ │  Prompt   optional · sent once the pane …  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+
+ 14 archived                                  A
+────────────────────────────────────────────────
+ LIST  ⏎ create and open   tab field

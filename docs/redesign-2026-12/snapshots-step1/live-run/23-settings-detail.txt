@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library   Settings                                     ● 3 working   ○ 0 idle   altreality
+
+ Appearance             │ Theme
+ Providers              │
+ Sessions               │  Auto
+ Runtime                │  Dark
+ System                 │  Light
+ Help                   │  Custom
+ About                  │  Midnight · from tui.conf
+                        │
+                        │ Deep blue control room with cool electric highlights.
+                        │ Uses the terminal background with themed content and controls.
+                        │ Terminal · background not reported · unknown mode · colour depth auto (24-bit)
+                        │ Older themes stay in the command palette (ctrl-p).
+                        │ Saved theme
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+                        │
+
+ LIST  ↑↓ row   ←→ change   ⏎ save   esc revert and close   C customize   D depth
