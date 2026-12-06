@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook╭────────────────────────────────────────────────────────────────────────────╮sks   preview · 69×25
+   claude · mbc-api ·│                                                                            │
+ ◆ Ship Dusty 1.2 rel│  › ▌Search sessions, actions, projects, library, settings                  │
+   claude · dusty · a│                                                                            │
+ ● AGK-TUI input thre│  Needs you                                                                 │
+   codex · AGK-TUI · │   ◆ Ship Dusty 1.2 release notes · asks: allow Bash(git push)?         2m  │
+ ● Nova episode 4 sho│                                                                            │
+   hermes · altrealit│  This session · Ship Dusty 1.2 release notes                               │
+ ○ Sort Agentik and M│   Set title…                                                            r  │
+   claude · email · i│   Auto-title with the local model                                       a  │
+ ● video-ops mirror c│   Rename session id…                                                    R  │
+   codex · video-ops │   Close and archive…                                                    x  │
+ ○ Wave 3 checkpoint │   Copy session id                                                          │
+   hermes · Agentik-H│   Open and type                                                         ⏎  │
+ ○ unlock-notes      │                                                                            │
+   unlock · ~ · idle │  Create                                                                    │
+ ⊘ Raycast audio rout│   New session…                                                          n  │
+   claude · raycast ·│   New Claude session in dusty-release                                      │
+                     │                                                                            │
+                     │  Go to                                                                     │
+                     │   Sessions                                                              1  │
+                     │   Projects                                                              2  │
+                     │   Library                                                               3  │
+                     │   Archive · 14 sessions                                                 A  │
+                     │                                                                            │
+ 14 archived         ╰────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close                       searches 9 sessions · 1 project · 141 library items · settings

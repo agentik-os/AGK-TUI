@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, time::Instant};
 
 use ratatui::{
     Frame,
@@ -19,8 +19,9 @@ use crate::{
     keymap,
     layout::{self, FrameLayout},
     model::{
-        App, Density, Focus, LauncherField, LauncherState, Mode, Overlay, SessionKind, SettingsRow,
-        SettingsState, StateKind, View, mcp_display,
+        App, DataSource, Density, Focus, LauncherField, LauncherState, McpState, Mode, Overlay,
+        SessionKind, SettingsRow, SettingsState, StateKind, View, data_age, mcp_display,
+        mcp_display_full, mcp_state, short_age,
     },
     selection::PreviewGrid,
     system_info::{format_percent, format_token_total},
@@ -295,6 +296,19 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
 /// the host label goes first, then the words, then the counts.
 fn header_right(app: &App, compact: bool, colors: Palette) -> Vec<Vec<Span<'static>>> {
     let counts = app.counts;
+    // Before the first read, with no saved snapshot, there is nothing to
+    // count (§8.3): the header shows only the host.
+    let unread = app.data == DataSource::None
+        && app.snapshot.runtimes.is_empty()
+        && app.launching.is_empty();
+    if unread {
+        let host = vec![Span::styled(app.host_label.clone(), faint(colors))];
+        return if compact {
+            vec![Vec::new()]
+        } else {
+            vec![host, Vec::new()]
+        };
+    }
     let items = |words: bool, host: bool| {
         let separator = if words { "   " } else { "  " };
         let mut parts: Vec<Span<'static>> = Vec::new();
@@ -414,7 +428,7 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
         Overlay::Launcher(state) => Some(state.field),
         _ => None,
     };
-    let bindings = keymap::hints(context, compact)
+    let bindings = keymap::hints_for(context, compact, app.counts.needs_you > 0)
         .filter(|binding| {
             settings_row.is_none_or(|row| {
                 keymap::in_settings_row(binding.cmd, row)
@@ -471,32 +485,63 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
         }
         (out, used)
     };
+    // The `data Ns` badge sits at the right end in warn, in every context;
+    // the status or note before it is cut first (§7.2).
+    let badge = data_badge(app);
+    let badge_width = badge.as_ref().map_or(0, |badge| badge.chars().count() + 2);
     // The right side takes the room the hints leave; only when the two do
     // not fit together is it cut to half the line. An empty right side
     // reserves no gap.
     let reserve = |status: &str| {
         let count = status.chars().count();
-        if count == 0 { 0 } else { count + 2 }
+        if count == 0 {
+            badge_width
+        } else {
+            count + 2 + if badge_width > 0 { badge_width + 1 } else { 0 }
+        }
     };
-    let (mut hints, used) = fill(width.saturating_sub(left_width));
+    let (mut hints, used) = fill(width.saturating_sub(left_width + badge_width));
     let mut status = note.clone();
     if left_width + used + reserve(&status) > width {
+        let room = (width / 2).saturating_sub(badge_width);
         status = if status_faint {
-            abbreviate_end(&note, width / 2)
+            abbreviate_end(&note, room)
+        } else if let Some(short) =
+            short_status(&note).filter(|short| short.chars().count() <= room)
+        {
+            // A status with a short form reads whole instead of elided.
+            short.to_owned()
         } else {
-            abbreviate(&note, width / 2)
+            abbreviate(&note, room)
         };
         hints = fill(width.saturating_sub(left_width + reserve(&status))).0;
     }
     spans.extend(hints);
-    let right = if status.is_empty() {
+    let mut right = if status.is_empty() {
         Vec::new()
     } else if status_faint {
         vec![Span::styled(status, faint(colors)), Span::raw(" ")]
     } else {
         vec![Span::styled(status, muted(colors)), Span::raw(" ")]
     };
+    if let Some(badge) = badge {
+        if !right.is_empty() {
+            right.push(Span::raw("  "));
+        }
+        right.push(Span::styled(badge, Style::default().fg(colors.warning)));
+        right.push(Span::raw(" "));
+    }
     draw_split_row(frame, rect, spans, right, Style::default());
+}
+
+/// The short form of a status that must stay readable on a compact line.
+fn short_status(status: &str) -> Option<&'static str> {
+    (status == crate::input::STILL_READING).then_some("Still reading…")
+}
+
+/// `data {age}` while the rows are late or from the saved snapshot.
+pub fn data_badge(app: &App) -> Option<String> {
+    data_age(app.data, Instant::now(), app.now()).map(|age| format!("data {age}"))
 }
 
 /// The faint right side of the hint line when no status is shown: the
@@ -697,7 +742,7 @@ pub fn age(now: f64, then: f64) -> String {
 }
 
 /// `2m ago`, or `just now` under a minute (never `now ago`).
-fn age_ago(now: f64, then: f64) -> String {
+pub fn age_ago(now: f64, then: f64) -> String {
     match age(now, then).as_str() {
         "now" => "just now".into(),
         unit => format!("{unit} ago"),
@@ -726,13 +771,24 @@ fn session_item(
 ) -> ListItem<'static> {
     let state = app.row_state_of(runtime);
     let width = usize::from(width);
-    let age = age(app.now(), runtime.last_activity);
+    let needs_you = state.kind == StateKind::NeedsYou;
+    // A session that needs you shows how long it has waited (§4.1).
+    let since = runtime
+        .signal
+        .as_ref()
+        .filter(|_| needs_you)
+        .map_or(runtime.last_activity, |signal| signal.at);
+    let age = age(app.now(), since);
     let quiet = matches!(state.kind, StateKind::Idle | StateKind::Ended);
-    let name_style = if dimmed || quiet {
+    // A row that needs you keeps `text` even when idle; only the typing
+    // dim mutes it.
+    let name_style = if dimmed || (quiet && !needs_you) {
         muted(colors)
     } else {
         text(colors)
     };
+    let facts_style = if dimmed { faint(colors) } else { muted(colors) };
+    let warn = Style::default().fg(colors.warning);
     let name_room = width.saturating_sub(3 + age.chars().count() + 2);
     let name = abbreviate_end(runtime.display_name(), name_room);
     let gap = width.saturating_sub(3 + name.chars().count() + age.chars().count() + 1);
@@ -748,12 +804,8 @@ fn session_item(
         Span::styled(age.clone(), faint(colors)),
         Span::raw(" "),
     ]);
-    let mut detail = format!(
-        "   {} · {} · {}",
-        kind_word(runtime),
-        row_project(runtime),
-        state.word
-    );
+    let prefix = format!("   {} · {} · ", kind_word(runtime), row_project(runtime));
+    let mut detail = format!("{prefix}{}", state.word);
     if state.kind == StateKind::Ended && runtime.resumable() {
         detail.push_str(" · ⏎ resumes");
     }
@@ -763,12 +815,33 @@ fn session_item(
     if app.preferences.row_lines == crate::theme::RowLines::One {
         // ` {glyph} {display name}  {kind · project · state}` with the age
         // right-aligned.
-        let facts = detail.trim_start().to_owned();
-        let name = runtime.display_name();
         let room = width.saturating_sub(3 + age.chars().count() + 2);
-        let name = abbreviate_end(name, room);
-        let facts_room = room.saturating_sub(name.chars().count() + 2);
-        let facts = abbreviate_end(&facts, facts_room);
+        // A row that needs you says why: the word comes first, kind and
+        // project give way before it, and the name yields up to half the
+        // room so the word (`asks: …`, `done, unread`) is never cut away.
+        let (name, facts, lead) = if needs_you {
+            let word = state.word.as_str();
+            let word_len = word.chars().count();
+            let name_len = runtime.display_name().chars().count();
+            let name_room = room
+                .saturating_sub(word_len + 2)
+                .max(room / 2)
+                .min(name_len);
+            let name = abbreviate_end(runtime.display_name(), name_room);
+            let facts_room = room.saturating_sub(name.chars().count() + 2);
+            let project = format!("{} · ", row_project(runtime));
+            if project.chars().count() + word_len <= facts_room {
+                let lead = project.chars().count() + 2;
+                (name, format!("{project}{word}"), lead)
+            } else {
+                (name, abbreviate_end(word, facts_room), 2)
+            }
+        } else {
+            let facts = detail.trim_start().to_owned();
+            let name = abbreviate_end(runtime.display_name(), room);
+            let facts_room = room.saturating_sub(name.chars().count() + 2);
+            (name, abbreviate_end(&facts, facts_room), 0)
+        };
         let used = 3
             + name.chars().count()
             + if facts.is_empty() {
@@ -777,7 +850,7 @@ fn session_item(
                 2 + facts.chars().count()
             };
         let gap = width.saturating_sub(used + age.chars().count() + 1);
-        return ListItem::new(Line::from(vec![
+        let mut spans = vec![
             Span::raw(" "),
             Span::styled(
                 state.glyph(),
@@ -785,25 +858,47 @@ fn session_item(
             ),
             Span::raw(" "),
             Span::styled(name, name_style),
-            Span::styled(
-                if facts.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {facts}")
-                },
-                if dimmed { faint(colors) } else { muted(colors) },
-            ),
+        ];
+        if !facts.is_empty() {
+            let facts = format!("  {facts}");
+            if needs_you {
+                // `  {project} · ` muted when it fits, the word in warn.
+                let (head, tail) = split_chars(&facts, lead);
+                spans.push(Span::styled(head, facts_style));
+                spans.push(Span::styled(tail, warn));
+            } else {
+                spans.push(Span::styled(facts, facts_style));
+            }
+        }
+        spans.extend([
             Span::raw(" ".repeat(gap)),
             Span::styled(age, faint(colors)),
             Span::raw(" "),
-        ]));
+        ]);
+        return ListItem::new(Line::from(spans));
     }
     let detail = abbreviate_end(&detail, width.saturating_sub(1));
-    let second = Line::styled(
-        format!("{detail:<width$}", width = width),
-        if dimmed { faint(colors) } else { muted(colors) },
-    );
+    let second = if needs_you {
+        let (head, tail) = split_chars(&detail, prefix.chars().count());
+        let pad = width.saturating_sub(detail.chars().count());
+        Line::from(vec![
+            Span::styled(head, facts_style),
+            Span::styled(tail, warn),
+            Span::styled(" ".repeat(pad), facts_style),
+        ])
+    } else {
+        Line::styled(format!("{detail:<width$}", width = width), facts_style)
+    };
     ListItem::new(vec![first, second])
+}
+
+/// Splits `text` after `count` characters.
+fn split_chars(text: &str, count: usize) -> (String, String) {
+    let index = text
+        .char_indices()
+        .nth(count)
+        .map_or(text.len(), |(index, _)| index);
+    (text[..index].to_owned(), text[index..].to_owned())
 }
 
 fn draw_sessions(
@@ -818,6 +913,7 @@ fn draw_sessions(
     if list.width > 0 {
         let records = app.filtered_sessions().collect::<Vec<_>>();
         draw_filter_row(frame, app, list, records.len(), colors);
+        let reading = records.is_empty() && app.data == DataSource::None && app.query.is_empty();
         let items = records
             .iter()
             .enumerate()
@@ -831,14 +927,23 @@ fn draw_sessions(
                 )
             })
             .collect();
-        selectable(
-            frame,
-            &app.list_offset,
-            list_rows(app, list),
-            items,
-            app.selected,
-            colors,
-        );
+        if reading {
+            // No cache and no read yet (§8.3): one muted line.
+            frame.render_widget(
+                Paragraph::new(Line::styled(" Reading sessions…", muted(colors)))
+                    .block(panel(colors)),
+                list_rows(app, list),
+            );
+        } else {
+            selectable(
+                frame,
+                &app.list_offset,
+                list_rows(app, list),
+                items,
+                app.selected,
+                colors,
+            );
+        }
         if let Some(footer) = list_footer(app, list) {
             draw_footer_row(
                 frame,
@@ -918,10 +1023,13 @@ fn draw_sessions(
     }
 }
 
-/// The one line shown when a pane cannot be mirrored.
+/// The one line shown when a pane cannot be mirrored. Before the first
+/// read (no cache) there is nothing to mirror yet: the pane stays empty
+/// rather than saying `offline` while RMUX is linked.
 fn unavailable_line(app: &App, detail: Option<&str>) -> String {
     let detail = detail.map(str::trim).filter(|detail| !detail.is_empty());
     match app.current_session() {
+        None if app.data == DataSource::None => String::new(),
         Some(runtime) if !runtime.live => {
             let at = local_hour_minute(runtime.last_activity);
             if runtime.resumable() {
@@ -1010,7 +1118,7 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         ));
     }
     let size = format!("{}×{}", app.preview_width, app.preview_height);
-    let right = if app.preview_scroll > 0 {
+    let mut right = if app.preview_scroll > 0 {
         vec![Span::styled(
             format!("history -{}", app.preview_scroll),
             muted(colors),
@@ -1023,6 +1131,25 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
     } else {
         vec![Span::styled(format!("preview · {size}"), faint(colors))]
     };
+    // A session that needs you says so in warn before the size (§4.4),
+    // when it fits beside the name and place without cutting them.
+    if app.row_state_of(runtime).kind == StateKind::NeedsYou
+        && let Some(signal) = runtime.signal.as_ref()
+    {
+        let word = match signal.state {
+            crate::data::SignalState::Waiting => "◆ asks",
+            crate::data::SignalState::Attention if signal.reason.starts_with("failed") => {
+                "◆ failed"
+            }
+            crate::data::SignalState::Attention => "◆ done",
+        };
+        if spans_width(&left) + spans_width(&right) + word.chars().count() + 4
+            <= usize::from(rect.width)
+        {
+            right.insert(0, Span::raw("   "));
+            right.insert(0, Span::styled(word, Style::default().fg(colors.warning)));
+        }
+    }
     // The working directory left the list rows. It is shown here only when
     // it fits whole, so it never pushes out the parts before it.
     let cwd = format!("   {}", home_relative(&runtime.cwd));
@@ -1565,24 +1692,34 @@ fn state_style(kind: StateKind, colors: Palette) -> Style {
     }
 }
 
+/// The glyph of a MCP row: ● ok only for a logged connection, ✕ err for a
+/// failure, ✕ warn for a needed sign-in, ⊘ for disabled, ○ otherwise.
+fn mcp_glyph(state: McpState, colors: Palette) -> (&'static str, Style) {
+    match state {
+        McpState::Connected => ("●", Style::default().fg(colors.success)),
+        McpState::Failed | McpState::SetupRequired => ("✕", Style::default().fg(colors.error)),
+        McpState::NeedsAuth => ("✕", Style::default().fg(colors.warning)),
+        McpState::Disabled => ("⊘", muted(colors)),
+        McpState::SignedIn | McpState::NotChecked => ("○", muted(colors)),
+    }
+}
+
 fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Palette) {
     let (list_area, detail_area) = panes(app, area, size);
     if list_area.width > 0 {
         // Spec 4.8: the letters column goes below 52 terminal columns; the
         // 120-column list (49 wide) still fits the 41-cell row.
         let letters_shown = area.width >= 52 && list_area.width >= 42;
+        let now = app.now();
         let items = app
             .filtered_mcp()
             .map(|record| {
-                let (kind, word) = mcp_display(record);
-                let glyph = match kind {
-                    StateKind::Failed => "✕",
-                    StateKind::Ended => "⊘",
-                    _ => "○",
-                };
+                let state = mcp_state(record, now);
+                let (kind, word) = mcp_display(record, now);
+                let (glyph, glyph_style) = mcp_glyph(state, colors);
                 let mut spans = vec![
                     Span::raw(" "),
-                    Span::styled(glyph, state_style(kind, colors)),
+                    Span::styled(glyph, glyph_style),
                     Span::raw(" "),
                     Span::styled(
                         format!("{:<18}", abbreviate_end(&record.name, 18)),
@@ -1598,10 +1735,11 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                         .join(" ");
                     spans.push(Span::styled(format!(" {letters:<7}"), faint(colors)));
                 }
-                let word_style = if word == "not checked" {
-                    faint(colors)
-                } else {
-                    state_style(kind, colors)
+                let word_style = match state {
+                    McpState::NotChecked => faint(colors),
+                    McpState::NeedsAuth => Style::default().fg(colors.warning),
+                    McpState::Connected => muted(colors),
+                    _ => state_style(kind, colors),
                 };
                 spans.push(Span::styled(format!(" {word}"), word_style));
                 ListItem::new(Line::from(spans))
@@ -1640,7 +1778,7 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                 })
             },
             |record| {
-                let (_, word) = mcp_display(record);
+                let (_, _, word) = mcp_display_full(record, app.now());
                 let mut lines = vec![
                     item_title(
                         &record.name,
@@ -1648,7 +1786,7 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                         colors,
                     ),
                     Line::raw(""),
-                    field("Status", word, colors),
+                    field("Status", &word, colors),
                     field("Used by", &record.sources.join(" · "), colors),
                 ];
                 for (index, config) in record.configs.iter().enumerate() {
@@ -1662,8 +1800,9 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                     field("Command", "‹redacted›", colors),
                     Line::raw(""),
                     Line::styled(
-                        "AGK does not probe servers. Status is the last result an agent session \
-                         reported; \"not checked\" means no session has reported one yet.",
+                        "AGK does not probe servers. Status is the last connection Claude Code \
+                         logged on this Mac. Codex and Hermes report nothing yet, so a server \
+                         only they use reads \"not checked\".",
                         muted(colors),
                     ),
                 ]);
@@ -2410,6 +2549,24 @@ fn settings_lines(
             });
             first_line = false;
         }
+        if row == SettingsRow::Alert {
+            let indent = if compact { 4 } else { SETTINGS_LABEL };
+            let room = inner.saturating_sub(indent).max(1);
+            for part in wrap_words(
+                "rings when a session starts needing you; never for the one you are typing into",
+                room,
+            ) {
+                lines.push(SettingsLine {
+                    row: Some(row),
+                    left: vec![
+                        Span::raw(" ".repeat(indent)),
+                        Span::styled(part, faint(colors)),
+                    ],
+                    right: Vec::new(),
+                    choices: Vec::new(),
+                });
+            }
+        }
         if row == SettingsRow::Theme {
             let older = Theme::ALL.len() - Theme::PICKER.len();
             let suffix = format!(" · {older} older themes stay in ctrl-p");
@@ -2447,14 +2604,51 @@ fn settings_lines(
     // fact is cut (spec 5.5).
     let health = |label: &str, value: String, note: &str| -> Vec<SettingsLine> {
         if !compact {
+            let head = format!("  {label:<10}");
             let mut spans = vec![
-                Span::styled(format!("  {label:<10}"), muted(colors)),
-                Span::styled(value, text(colors)),
+                Span::styled(head.clone(), muted(colors)),
+                Span::styled(value.clone(), text(colors)),
             ];
             if !note.is_empty() {
                 spans.push(Span::styled(format!("   {note}"), faint(colors)));
             }
-            return vec![plain(fit_spans(spans, inner))];
+            if spans_width(&spans) <= inner {
+                return vec![plain(spans)];
+            }
+            // Too long (RMUX retrying, a long note): wrap at the `   `
+            // separators under the value column, so no fact is cut.
+            let indent = head.chars().count();
+            let room = inner.saturating_sub(indent).max(8);
+            let mut pieces = value
+                .split("   ")
+                .map(|piece| (piece.to_owned(), false))
+                .collect::<Vec<_>>();
+            if !note.is_empty() {
+                pieces.push((note.to_owned(), true));
+            }
+            let mut out = Vec::new();
+            let mut line = vec![Span::styled(head, muted(colors))];
+            let mut used = 0usize;
+            for (piece, is_note) in pieces {
+                let piece = abbreviate_end(&piece, room);
+                let width = Span::raw(piece.as_str()).width();
+                if used > 0 && used + 3 + width > room {
+                    out.push(plain(std::mem::replace(
+                        &mut line,
+                        vec![Span::raw(" ".repeat(indent))],
+                    )));
+                    used = 0;
+                }
+                if used > 0 {
+                    line.push(Span::raw("   "));
+                    used += 3;
+                }
+                let style = if is_note { faint(colors) } else { text(colors) };
+                line.push(Span::styled(piece, style));
+                used += width;
+            }
+            out.push(plain(line));
+            return out;
         }
         let mut out = vec![plain(vec![Span::styled(
             format!("  {label}"),
@@ -2502,6 +2696,9 @@ fn settings_lines(
         }
         out
     };
+    let now = Instant::now();
+    lines.extend(health("Data", health_data_line(app, now), ""));
+    lines.extend(health("Signals", health_signals_line(app), ""));
     lines.extend(health(
         "Host",
         format!(
@@ -2584,6 +2781,85 @@ fn settings_lines(
     lines
 }
 
+/// Health's Data line: data age, RMUX link, key-to-pane and frame times,
+/// dropped keys (§7.3).
+pub fn health_data_line(app: &App, now: Instant) -> String {
+    let data = match app.data {
+        DataSource::None => "not read yet".to_owned(),
+        DataSource::Cached { saved_at } => {
+            format!("cached · {} old", short_age(app.now() - saved_at))
+        }
+        DataSource::Fresh { at } => {
+            format!(
+                "{} old",
+                short_age(now.saturating_duration_since(at).as_secs_f64())
+            )
+        }
+    };
+    let health = &app.health;
+    let rmux = health_rmux_word(health, now);
+    let millis = |window: &crate::model::LatencyWindow| {
+        window
+            .slowest(now)
+            .map_or_else(|| "—".to_owned(), |took| format!("{} ms", took.as_millis()))
+    };
+    format!(
+        "{data}   RMUX {rmux}   key to pane {}   frame {}   dropped keys {}",
+        millis(&health.key_to_pane),
+        millis(&health.frame),
+        health.dropped_keys
+    )
+}
+
+/// `linked`, `retrying · n failures`, or `reconnected Ns ago` for a minute
+/// after a recovery.
+pub fn health_rmux_word(health: &crate::model::HealthCounters, now: Instant) -> String {
+    if health.refresh_failures > 0 {
+        let failures = health.refresh_failures;
+        return format!(
+            "retrying · {failures} failure{}",
+            if failures == 1 { "" } else { "s" }
+        );
+    }
+    match health.recovered_at {
+        Some(at) if now.saturating_duration_since(at).as_secs() < 60 => format!(
+            "reconnected {} ago",
+            short_age(now.saturating_duration_since(at).as_secs_f64())
+        ),
+        _ => "linked".to_owned(),
+    }
+}
+
+/// Health's Signals line: when each provider's hook last wrote (§7.3).
+pub fn health_signals_line(app: &App) -> String {
+    if !app.snapshot.signal_columns {
+        return "not checked".to_owned();
+    }
+    let now = app.now();
+    ["claude", "codex", "hermes"]
+        .iter()
+        .map(|provider| {
+            let newest = app
+                .snapshot
+                .runtimes
+                .iter()
+                .filter_map(|runtime| runtime.signal_stamp.as_ref())
+                .filter(|(source, _)| {
+                    source == provider || source.starts_with(&format!("{provider}/"))
+                })
+                .map(|(_, at)| *at)
+                .fold(None, |newest: Option<f64>, at| {
+                    Some(newest.map_or(at, |newest| newest.max(at)))
+                });
+            match newest {
+                Some(at) => format!("{provider} {}", age_ago(now, at)),
+                None => format!("{provider} never"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// The Settings overlay. The chip is the cursor; there is no row fill.
 fn settings_content(
     app: &App,
@@ -2621,7 +2897,16 @@ fn settings_content(
         .filter(|(_, line)| line.row == Some(state.row))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let mut scroll = usize::from(state.scroll).min(max);
+    // `u16::MAX` (the `s` key) puts the Health heading at the top, or as
+    // near as the end of the content allows.
+    let health_top = lines.iter().position(|line| {
+        line.row.is_none() && line.left.len() == 1 && line.left[0].content == "Health"
+    });
+    let mut scroll = if state.scroll == u16::MAX {
+        health_top.unwrap_or(max).min(max)
+    } else {
+        usize::from(state.scroll).min(max)
+    };
     if let (Some(first), Some(last)) = (cursor.first(), cursor.last()) {
         let first = first.saturating_sub(usize::from(
             SettingsRow::ALL
@@ -2784,9 +3069,18 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                 } else {
                     item.hint.clone()
                 };
+                // A `Needs you` row draws its ◆ in warn, like the list (A9).
+                let left = match item.label.strip_prefix("◆ ") {
+                    Some(rest) if item.group == "Needs you" => vec![
+                        Span::raw(" "),
+                        Span::styled("◆", Style::default().fg(colors.warning)),
+                        Span::styled(format!(" {rest}"), text(colors)),
+                    ],
+                    _ => vec![Span::styled(format!(" {}", item.label), text(colors))],
+                };
                 rows.push(OverlayRow {
                     item: Some(index),
-                    left: vec![Span::styled(format!(" {}", item.label), text(colors))],
+                    left,
                     right: vec![Span::styled(hint, faint(colors))],
                 });
                 index += 1;
@@ -3602,6 +3896,9 @@ mod tests {
     ) -> RuntimeRecord {
         RuntimeRecord {
             archived_at: None,
+            signal: None,
+            seen_at: None,
+            signal_stamp: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: title.map(str::to_owned),
@@ -3735,9 +4032,66 @@ mod tests {
         }
     }
 
+    /// A provider signal for the fixture rows (§11.1).
+    fn signal(state: crate::data::SignalState, reason: &str, at: f64) -> crate::data::Signal {
+        crate::data::Signal {
+            state,
+            reason: reason.into(),
+            at,
+            source: "claude".into(),
+        }
+    }
+
+    /// The step-3 rows: Ship Dusty asks (2 m), a dead row with a stale
+    /// question, the last hook per provider.
+    fn signal_runtimes() -> Vec<RuntimeRecord> {
+        use crate::data::SignalState;
+        let mut runtimes = screen_runtimes();
+        for runtime in &mut runtimes {
+            match runtime.name.as_str() {
+                "dusty-release" => {
+                    runtime.signal = Some(signal(
+                        SignalState::Waiting,
+                        "allow Bash(git push)?",
+                        CLOCK - 120.0,
+                    ));
+                    runtime.signal_stamp = Some(("claude".into(), CLOCK - 120.0));
+                }
+                "raycast-audio" => {
+                    runtime.signal = Some(signal(
+                        SignalState::Waiting,
+                        "allow Edit(x)?",
+                        CLOCK - 90_000.0,
+                    ));
+                }
+                "nova-ep4" => runtime.signal_stamp = Some(("hermes".into(), CLOCK - 3_600.0)),
+                _ => {}
+            }
+        }
+        runtimes
+    }
+
+    /// Fix Stripe's turn end, read or unread.
+    fn stripe_done(app: &mut App, read: bool) {
+        let mut snapshot = app.snapshot.clone();
+        for runtime in &mut snapshot.runtimes {
+            if runtime.name == "stripe-retries" {
+                runtime.signal = Some(signal(
+                    crate::data::SignalState::Attention,
+                    "done",
+                    CLOCK - 5.0,
+                ));
+                runtime.signal_stamp = Some(("claude".into(), CLOCK - 5.0));
+                runtime.seen_at = read.then_some(CLOCK);
+            }
+        }
+        app.set_snapshot(snapshot);
+    }
+
     fn fixture_snapshot() -> RegistrySnapshot {
         RegistrySnapshot {
-            runtimes: screen_runtimes(),
+            runtimes: signal_runtimes(),
+            signal_columns: true,
             objects: vec![crate::data::ControlObject {
                 id: "project-dusty".into(),
                 environment: "operator".into(),
@@ -3785,6 +4139,7 @@ mod tests {
     fn fixture_library() -> LibrarySnapshot {
         let mut mcp_servers: Vec<CapabilityRecord> = (0..31)
             .map(|index| CapabilityRecord {
+                report: None,
                 name: format!("server-{index:02}"),
                 sources: vec!["Claude".into()],
                 transport: "stdio".into(),
@@ -3794,6 +4149,7 @@ mod tests {
             })
             .collect();
         mcp_servers.push(CapabilityRecord {
+            report: None,
             name: "Composio".into(),
             sources: vec!["Composio".into()],
             transport: "CLI · link/tools list".into(),
@@ -3812,6 +4168,25 @@ mod tests {
             ],
             configs: mcp_config("composio"),
         });
+        // §11.1: three connected, one failed, one needing a sign-in, one
+        // connected report older than 7 days, the rest none.
+        let report = |outcome, at| {
+            Some(crate::data::McpReport {
+                outcome,
+                at,
+                source: "Claude Code".into(),
+            })
+        };
+        for (index, server) in mcp_servers.iter_mut().enumerate() {
+            use crate::data::McpOutcome;
+            server.report = match index {
+                3..=5 => report(McpOutcome::Connected, CLOCK - 180.0),
+                6 => report(McpOutcome::Failed, CLOCK - 300.0),
+                7 => report(McpOutcome::NeedsAuth, CLOCK - 600.0),
+                9 => report(McpOutcome::Connected, CLOCK - 8.0 * 86_400.0),
+                _ => None,
+            };
+        }
         let mut skills: Vec<SkillEntry> = (0..100)
             .map(|index| SkillEntry {
                 name: format!("skill-{index:03}"),
@@ -3965,6 +4340,32 @@ mod tests {
             app.mode = Mode::Terminal;
             app.focus = Focus::Detail;
         }
+        let now = Instant::now();
+        app.data = DataSource::Fresh {
+            at: now
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or(now),
+        };
+        app.health
+            .key_to_pane
+            .push(now, std::time::Duration::from_millis(4));
+        app.health
+            .key_to_pane
+            .push(now, std::time::Duration::from_millis(9));
+        app.health
+            .frame
+            .push(now, std::time::Duration::from_millis(4));
+        app
+    }
+
+    /// The fixture with every signal cleared: the step-2 screens, where
+    /// nobody needs you (screen 1b).
+    fn quiet(mut app: App) -> App {
+        let mut snapshot = app.snapshot.clone();
+        for runtime in &mut snapshot.runtimes {
+            runtime.signal = None;
+        }
+        app.set_snapshot(snapshot);
         app
     }
 
@@ -4069,7 +4470,17 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Screen {
         Home,
+        /// 1b: the two signals cleared, nobody waiting.
+        HomeQuiet,
         Typing,
+        /// 2b: Fix Stripe's turn end unread.
+        Unread,
+        /// 7: data three seconds late.
+        Late,
+        /// 9: the first frame from the saved snapshot.
+        Cached,
+        /// 9b: the first frame with no saved snapshot.
+        NoCache,
         Launcher,
         LauncherName,
         Palette,
@@ -4081,9 +4492,14 @@ mod tests {
         Archive,
     }
 
-    const SCREENS: [Screen; 11] = [
+    const SCREENS: [Screen; 16] = [
         Screen::Home,
+        Screen::HomeQuiet,
         Screen::Typing,
+        Screen::Unread,
+        Screen::Late,
+        Screen::Cached,
+        Screen::NoCache,
         Screen::Launcher,
         Screen::LauncherName,
         Screen::Palette,
@@ -4105,7 +4521,31 @@ mod tests {
         let key =
             |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         match which {
-            Screen::Home | Screen::Typing => {}
+            Screen::Home => {}
+            Screen::HomeQuiet => app = quiet(app),
+            Screen::Typing => {
+                // Typing into Fix Stripe, whose turn end was just read.
+                app.select_index(0);
+                stripe_done(&mut app, true);
+            }
+            Screen::Unread => stripe_done(&mut app, false),
+            Screen::Late => {
+                let now = Instant::now();
+                app.data = DataSource::Fresh {
+                    at: now
+                        .checked_sub(std::time::Duration::from_secs(3))
+                        .unwrap_or(now),
+                };
+            }
+            Screen::Cached => {
+                app.data = DataSource::Cached {
+                    saved_at: CLOCK - 240.0,
+                };
+            }
+            Screen::NoCache => {
+                app.set_snapshot(RegistrySnapshot::default());
+                app.data = DataSource::None;
+            }
             Screen::Launcher | Screen::LauncherName => {
                 crate::input::handle_key_for_layout(
                     &mut app,
@@ -4145,6 +4585,292 @@ mod tests {
             Screen::Archive => app.set_view(View::Archive),
         }
         app
+    }
+
+    // ------------------------------------------------------- step 3
+
+    #[test]
+    fn needs_you_rows_show_the_signal_age_and_a_warn_reason() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            let colors = theme.palette();
+            // Unselected: Fix Stripe is selected, Ship Dusty asks.
+            let mut app = test_app_redesign(theme, Mode::Control);
+            app.select_index(0);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let dusty = row_of(&buffer, "Ship Dusty").unwrap();
+            assert_eq!(buffer[(1, dusty)].symbol(), "◆");
+            assert_eq!(buffer[(1, dusty)].fg, colors.warning);
+            // The age is of the signal (2 m), not of the last output.
+            let list = row(&buffer, dusty).chars().take(49).collect::<String>();
+            assert!(list.trim_end().ends_with("2m"), "{list}");
+            let asks = column_of(&buffer, dusty + 1, "asks: allow Bash(git push)?").unwrap();
+            assert_eq!(buffer[(asks, dusty + 1)].fg, colors.warning);
+            let provider = column_of(&buffer, dusty + 1, "claude").unwrap();
+            assert_ne!(buffer[(provider, dusty + 1)].fg, colors.warning);
+
+            // One-line rows keep the glyph, the age and the warn reason.
+            let mut app = test_app_redesign(theme, Mode::Control);
+            app.preferences.row_lines = crate::theme::RowLines::One;
+            app.select_index(0);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let dusty = row_of(&buffer, "Ship Dusty").unwrap();
+            assert_eq!(buffer[(1, dusty)].symbol(), "◆");
+            let list = row(&buffer, dusty).chars().take(49).collect::<String>();
+            assert!(list.trim_end().ends_with("2m"), "{list}");
+            let asks = column_of(&buffer, dusty, "asks: ").expect("the asks word");
+            assert_eq!(buffer[(asks, dusty)].fg, colors.warning);
+            // The word survives the compact width too, for both signals.
+            for (size, needle) in [((48, 27), "asks: "), ((120, 30), "asks: ")] {
+                let mut app = test_app_redesign(theme, Mode::Control);
+                app.preferences.row_lines = crate::theme::RowLines::One;
+                app.select_index(0);
+                let buffer =
+                    render_buffer(&mut app, size.0, size.1, SessionPreview::Unavailable(None));
+                let found = (0..size.1).find_map(|y| column_of(&buffer, y, needle).map(|x| (x, y)));
+                let (x, y) = found.unwrap_or_else(|| panic!("{needle} at {size:?}"));
+                assert_eq!(buffer[(x, y)].fg, colors.warning, "{needle} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pane_header_names_a_failed_turn_as_failed() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let mut snapshot = app.snapshot.clone();
+        for runtime in &mut snapshot.runtimes {
+            if runtime.name == "dusty-release" {
+                runtime.signal = Some(signal(
+                    crate::data::SignalState::Attention,
+                    "failed: tests red in api/payments",
+                    CLOCK - 60.0,
+                ));
+            }
+        }
+        app.set_snapshot(snapshot);
+        app.select_index(1);
+        // Wide enough for the word beside the name and the place.
+        let buffer = render_buffer(
+            &mut app,
+            160,
+            30,
+            SessionPreview::Captured(&["$ ".to_owned()]),
+        );
+        let all = (0..30)
+            .map(|y| row(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("◆ failed"), "{all}");
+        assert!(!all.contains("◆ done"), "{all}");
+    }
+
+    #[test]
+    fn palette_needs_you_rows_draw_the_glyph_in_warn() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            // Two sessions need you; the first palette row is selected.
+            let mut app = screen_app(Screen::Unread, theme);
+            app.overlay = Overlay::Palette {
+                query: String::new(),
+                selected: 0,
+            };
+            let colors = app.palette();
+            for (width, height) in [(120u16, 30u16), (48, 27)] {
+                let buffer =
+                    render_buffer(&mut app, width, height, SessionPreview::Unavailable(None));
+                let group = (0..height)
+                    .find(|y| row(&buffer, *y).contains("Needs you"))
+                    .expect("Needs you group");
+                let unselected = group + 2;
+                let x = column_of(&buffer, unselected, "◆").expect("second needs-you row");
+                let cell = &buffer[(x, unselected)];
+                assert_ne!(cell.bg, colors.selection_bg, "{width}x{height}");
+                assert_eq!(cell.fg, colors.warning, "{width}x{height} {theme:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn space_hint_appears_only_when_someone_needs_you() {
+        let app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let output = render(app, 120, 30);
+        let hint = output.lines().last().unwrap().to_owned();
+        assert!(hint.contains("⏎ type   space next ◆   n new"), "{hint}");
+        let calm = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        let output = render(calm, 120, 30);
+        let hint = output.lines().last().unwrap().to_owned();
+        assert!(!hint.contains("space"), "{hint}");
+        assert!(hint.contains("⏎ type   n new"), "{hint}");
+        // The key sheet always lists it.
+        let sheet = key_sheet_lines(Theme::AgentikDark.palette(), None)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sheet.contains("space"), "{sheet}");
+        assert!(
+            sheet.contains("Jump to the next session that needs you, wrapping"),
+            "{sheet}"
+        );
+    }
+
+    #[test]
+    fn data_badge_shows_only_when_late_or_cached() {
+        let now = Instant::now();
+        let ago = |seconds: u64| {
+            now.checked_sub(std::time::Duration::from_secs(seconds))
+                .unwrap_or(now)
+        };
+        assert_eq!(data_age(DataSource::Fresh { at: ago(1) }, now, CLOCK), None);
+        assert_eq!(
+            data_age(DataSource::Fresh { at: ago(3) }, now, CLOCK).as_deref(),
+            Some("3s")
+        );
+        assert_eq!(
+            data_age(DataSource::Fresh { at: ago(75) }, now, CLOCK).as_deref(),
+            Some("1m")
+        );
+        assert_eq!(
+            data_age(
+                DataSource::Cached {
+                    saved_at: CLOCK - 240.0
+                },
+                now,
+                CLOCK
+            )
+            .as_deref(),
+            Some("4m")
+        );
+        assert_eq!(data_age(DataSource::None, now, CLOCK), None);
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        assert_eq!(data_badge(&app), None);
+        app.data = DataSource::Cached {
+            saved_at: CLOCK - 240.0,
+        };
+        assert_eq!(data_badge(&app).as_deref(), Some("data 4m"));
+    }
+
+    #[test]
+    fn still_reading_status_stays_readable_on_the_compact_line() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.data = DataSource::Cached {
+            saved_at: CLOCK - 240.0,
+        };
+        app.status = Some(crate::input::STILL_READING.into());
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 26);
+        assert!(hint.contains("Still reading…"), "{hint}");
+        assert_eq!(hint.matches('…').count(), 1, "{hint}");
+        assert!(hint.trim_end().ends_with("data 4m"), "{hint}");
+        // Wide, it is never elided in the middle either.
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let wide = row(&buffer, 29);
+        assert!(wide.contains("Still reading"), "{wide}");
+    }
+
+    #[test]
+    fn health_data_wraps_instead_of_cutting_when_rmux_is_retrying_or_reconnected() {
+        for setup in 0..2 {
+            let mut app = screen_app(Screen::Settings, Theme::AgentikDark);
+            if setup == 0 {
+                app.health.refresh_failures = 3;
+                app.data = DataSource::Cached {
+                    saved_at: CLOCK - 7_200.0,
+                };
+            } else {
+                app.health.recovered_at = Some(Instant::now());
+            }
+            // Health, scrolled into view with `s`.
+            crate::input::open_settings(&mut app, SettingsRow::Agents, true);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let all = (0..30)
+                .map(|y| row(&buffer, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let heading = row_of(&buffer, "Health").expect("Health");
+            let data = format!(
+                "{}\n{}",
+                row(&buffer, heading + 1),
+                row(&buffer, heading + 2)
+            );
+            for piece in ["RMUX ", "key to pane", "frame ", "dropped keys"] {
+                assert!(data.contains(piece), "{piece} (setup {setup}):\n{all}");
+            }
+            assert!(!data.contains('…'), "setup {setup}:\n{all}");
+            assert!(all.contains("Signals"), "{all}");
+        }
+    }
+
+    #[test]
+    fn health_names_the_last_hook_per_provider() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        assert_eq!(
+            health_signals_line(&app),
+            "claude 2m ago · codex never · hermes 1h ago"
+        );
+        // A subagent source counts for its provider; the newest wins.
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[0].signal_stamp = Some(("claude/reviewer".into(), CLOCK - 30.0));
+        snapshot.runtimes[1].signal_stamp = Some(("codex".into(), CLOCK - 600.0));
+        app.set_snapshot(snapshot);
+        let line = health_signals_line(&app);
+        assert!(line.starts_with("claude "), "{line}");
+        assert!(!line.contains("claude 2m ago"), "{line}");
+        assert!(line.contains("codex 10m ago"), "{line}");
+        // A database the migration has not reached: not checked.
+        let mut snapshot = app.snapshot.clone();
+        snapshot.signal_columns = false;
+        app.set_snapshot(snapshot);
+        assert_eq!(health_signals_line(&app), "not checked");
+    }
+
+    #[test]
+    fn health_rmux_word_follows_failures_and_recovery() {
+        let now = Instant::now();
+        let mut health = crate::model::HealthCounters::default();
+        assert_eq!(health_rmux_word(&health, now), "linked");
+        health.refresh_failures = 1;
+        assert_eq!(health_rmux_word(&health, now), "retrying · 1 failure");
+        health.refresh_failures = 2;
+        assert_eq!(health_rmux_word(&health, now), "retrying · 2 failures");
+        health.refresh_failures = 0;
+        health.recovered_at = now.checked_sub(std::time::Duration::from_secs(10));
+        assert_eq!(health_rmux_word(&health, now), "reconnected 10s ago");
+        health.recovered_at = now.checked_sub(std::time::Duration::from_secs(61));
+        assert_eq!(health_rmux_word(&health, now), "linked");
+    }
+
+    #[test]
+    fn first_frame_draws_the_cached_snapshot_with_its_age() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            let colors = theme.palette();
+            let mut app = screen_app(Screen::Cached, theme);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let all = screen(&buffer);
+            assert!(all.contains("Fix Stripe webhook retries"), "{all}");
+            assert!(row(&buffer, 0).contains("● 4 working"), "{all}");
+            let hint = row(&buffer, 29);
+            assert!(hint.ends_with("data 4m"), "{hint}");
+            let badge = column_of(&buffer, 29, "data 4m").unwrap();
+            assert_eq!(buffer[(badge, 29)].fg, colors.warning);
+            assert!(!all.contains("Refresh failed"), "{all}");
+            // Health says where the rows come from.
+            assert!(health_data_line(&app, Instant::now()).starts_with("cached · 4m old"));
+            // Without a cache: "Reading sessions…" and no counts.
+            let mut app = screen_app(Screen::NoCache, theme);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            assert!(screen(&buffer).contains("Reading sessions…"));
+            // RMUX is linked; AGK has not read yet. Never `offline`.
+            assert!(!screen(&buffer).contains("offline"), "{}", screen(&buffer));
+            assert!(!row(&buffer, 0).contains("idle"), "{}", row(&buffer, 0));
+            assert_eq!(
+                health_data_line(&app, Instant::now()).split("   ").next(),
+                Some("not read yet")
+            );
+        }
     }
 
     fn shared_assertions(which: Screen, app: &App, buffer: &Buffer, width: u16, height: u16) {
@@ -4233,6 +4959,43 @@ mod tests {
                 }
             }
         }
+        // A9: every ◆ outside the pane is warn (a selected row takes the
+        // selection colours), and ◆ shows only when a live session needs
+        // you. The hint label `next ◆` is muted by design.
+        let needs_you = app
+            .snapshot
+            .runtimes
+            .iter()
+            .any(|runtime| app.row_state_of(runtime).kind == StateKind::NeedsYou);
+        let colors = app.palette();
+        let palette_left = matches!(app.overlay, Overlay::Palette { .. })
+            .then(|| (0..height).find_map(|y| column_of(buffer, y, "Needs you")))
+            .flatten();
+        for y in 0..height.saturating_sub(1) {
+            for x in 0..width {
+                if buffer[(x, y)].symbol() != "◆"
+                    || pane.is_some_and(|pane| pane.contains((x, y).into()))
+                {
+                    continue;
+                }
+                assert!(needs_you, "{label}: ◆ at {x},{y} with nobody waiting");
+                // The palette's `Needs you` rows follow the same rule; the
+                // screen behind an overlay is dimmed and not checked.
+                let in_palette = palette_left.is_some_and(|left| x >= left && y > 0);
+                if app.overlay == Overlay::None || in_palette {
+                    let cell = &buffer[(x, y)];
+                    assert!(
+                        cell.fg == colors.warning || cell.bg == colors.selection_bg,
+                        "{label}: ◆ at {x},{y} is {:?}",
+                        cell.fg
+                    );
+                }
+            }
+        }
+        if !needs_you {
+            assert!(!row(buffer, height - 1).contains("next ◆"), "{label}");
+            assert!(!row(buffer, 0).contains("needs you"), "{label}");
+        }
         // A7
         if app.overlay == Overlay::None {
             let accent = app.palette().accent;
@@ -4274,11 +5037,33 @@ mod tests {
         }
     }
 
-    /// Text renders of every step-2 screen, for review:
-    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step2_snapshots`.
+    /// The snapshot file stem for a screen: `{n}-{screen}`.
+    fn screen_name(which: Screen) -> &'static str {
+        match which {
+            Screen::Home => "1-home",
+            Screen::HomeQuiet => "1b-home-quiet",
+            Screen::Typing => "2-typing",
+            Screen::Unread => "2b-unread",
+            Screen::Launcher => "3-launcher",
+            Screen::LauncherName => "3b-launcher-name",
+            Screen::Palette => "4-palette",
+            Screen::PaletteQuery => "4b-palette-query",
+            Screen::Library => "5-library-mcp",
+            Screen::Skills => "5b-library-skills",
+            Screen::Settings => "6-settings",
+            Screen::SettingsMidnight => "6b-settings-midnight",
+            Screen::Late => "7-data-late",
+            Screen::Cached => "7b-data-cached",
+            Screen::NoCache => "7c-no-cache",
+            Screen::Archive => "8-archive",
+        }
+    }
+
+    /// Text renders of every step-3 screen, for review:
+    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step3_snapshots`.
     #[test]
     #[ignore = "writes files; run on demand"]
-    fn write_step2_snapshots() {
+    fn write_step3_snapshots() {
         let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
             return;
         };
@@ -4288,28 +5073,22 @@ mod tests {
             for which in SCREENS {
                 for (width, height) in [(120u16, 30u16), (48, 27)] {
                     let mut app = screen_app(which, theme);
-                    let buffer =
-                        render_buffer(&mut app, width, height, SessionPreview::Captured(&text));
-                    // The snapshots-step1 layout: `{n}-{screen}-{w}x{h}-{dark|light}`.
-                    let screen_name = match which {
-                        Screen::Home => "1-home",
-                        Screen::Typing => "2-typing",
-                        Screen::Launcher => "3-launcher",
-                        Screen::LauncherName => "3b-launcher-name",
-                        Screen::Palette => "4-palette",
-                        Screen::PaletteQuery => "4b-palette-query",
-                        Screen::Library => "5-library-mcp",
-                        Screen::Skills => "5b-library-skills",
-                        Screen::Settings => "6-settings",
-                        Screen::SettingsMidnight => "6b-settings-midnight",
-                        Screen::Archive => "8-archive",
+                    // The real first frame has no pane to mirror.
+                    let preview = if which == Screen::NoCache {
+                        SessionPreview::Unavailable(None)
+                    } else {
+                        SessionPreview::Captured(&text)
                     };
+                    let buffer = render_buffer(&mut app, width, height, preview);
                     let shade = if theme == Theme::AgentikLight {
                         "light"
                     } else {
                         "dark"
                     };
-                    let name = format!("{directory}/{screen_name}-{width}x{height}-{shade}.txt");
+                    let name = format!(
+                        "{directory}/{}-{width}x{height}-{shade}.txt",
+                        screen_name(which)
+                    );
                     std::fs::write(name, screen(&buffer) + "\n").unwrap();
                 }
             }
@@ -4319,7 +5098,38 @@ mod tests {
     fn compact_screen_checks(which: Screen, app: &App, buffer: &Buffer) {
         let all = screen(buffer);
         let height = buffer.area.height;
+        let header = row(buffer, 0);
+        let hint = row(buffer, height - 1);
         match which {
+            Screen::Home => {
+                assert!(header.contains("◆ 1  ● 4  ○ 3"), "{header}");
+                assert!(all.contains('◆') && all.contains("asks:"), "{all}");
+                assert!(hint.contains("⏎ type   space next ◆   n new"), "{hint}");
+            }
+            Screen::HomeQuiet => {
+                assert!(!all.contains('◆'), "{all}");
+                assert!(!hint.contains("space next"), "{hint}");
+            }
+            Screen::Typing => assert!(header.contains("◆ 1"), "{header}"),
+            Screen::Unread => assert!(header.contains("◆ 2"), "{header}"),
+            Screen::Late => {
+                // Screen 7.
+                assert!(
+                    header.contains("Sessions ›") && header.contains("◆ 1"),
+                    "{header}"
+                );
+                assert!(hint.contains("space next ◆   n new"), "{hint}");
+                assert!(hint.ends_with("data 3s"), "{hint}");
+            }
+            Screen::Cached => assert!(hint.ends_with("data 4m"), "{hint}"),
+            Screen::NoCache => assert!(all.contains("Reading sessions…"), "{all}"),
+            Screen::Palette => {
+                let waiting = row(buffer, row_of(buffer, "◆ Ship").expect("needs you row"));
+                assert!(
+                    waiting.trim_end_matches(['│', ' ']).ends_with("2m"),
+                    "{waiting}"
+                );
+            }
             Screen::Launcher | Screen::LauncherName => {
                 let rect = overlay_rect(buffer).expect("launcher");
                 assert_eq!(rect.width, 46);
@@ -4358,12 +5168,50 @@ mod tests {
     fn screen_checks(which: Screen, app: &App, buffer: &Buffer, colors: Palette) {
         let all = screen(buffer);
         match which {
-            Screen::Home => {
+            Screen::Home | Screen::HomeQuiet => {
                 let header = row(buffer, 0);
                 assert!(header.ends_with("OLED"), "{header}");
                 assert!(header.contains("● 4 working"), "{header}");
                 assert!(header.contains("○ 3 idle"), "{header}");
-                assert!(!all.contains('◆'), "{all}");
+                let hint = row(buffer, 29);
+                if which == Screen::Home {
+                    // Screen 1: Ship Dusty asks; the header and hint say so.
+                    let needs = column_of(buffer, 0, "◆ 1 needs you").expect("needs you");
+                    assert_eq!(buffer[(needs, 0)].fg, colors.warning);
+                    let right = header[header.find("◆ 1 needs you").unwrap()..].to_owned();
+                    assert!(right.starts_with("◆ 1 needs you   ● 4 working"), "{header}");
+                    assert_eq!(buffer[(1, 4)].symbol(), "◆");
+                    assert!(row(buffer, 4).contains("Ship Dusty 1.2 release notes"));
+                    assert!(
+                        row(buffer, 4)
+                            .chars()
+                            .take(49)
+                            .collect::<String>()
+                            .trim_end()
+                            .ends_with("2m")
+                    );
+                    assert!(
+                        row(buffer, 5).contains("claude · dusty · asks: allow Bash(git push)?"),
+                        "{all}"
+                    );
+                    assert!(
+                        hint.trim_start()
+                            .starts_with("LIST  ⏎ type   space next ◆   n new"),
+                        "{hint}"
+                    );
+                    // The dead row with a stale question is not ◆.
+                    let raycast = row_of(buffer, "Raycast audio routing").unwrap();
+                    assert_ne!(buffer[(1, raycast)].symbol(), "◆");
+                } else {
+                    // 1b: nobody waiting, no ◆ anywhere, no jump hint.
+                    assert!(!all.contains('◆'), "{all}");
+                    assert!(!all.contains("needs you"), "{all}");
+                    assert!(!hint.contains("space next ◆"), "{hint}");
+                    assert!(
+                        hint.trim_start().starts_with("LIST  ⏎ type   n new"),
+                        "{hint}"
+                    );
+                }
                 assert_eq!(buffer[(1, 2)].symbol(), "●");
                 assert_eq!(buffer[(1, 2)].fg, colors.success);
                 for y in 2..=27 {
@@ -4407,10 +5255,26 @@ mod tests {
                 assert!(pane_header.contains("69×25"), "{pane_header}");
                 let live = column_of(buffer, 2, "live").expect("live");
                 assert_eq!(buffer[(live, 2)].fg, colors.success);
-                // Not selected: muted text, glyph keeps its role colour.
-                assert_eq!(buffer[(3, 2)].fg, colors.text_muted);
-                assert_eq!(buffer[(1, 2)].fg, colors.success);
-                assert_eq!(buffer[(10, 4)].bg, colors.selection_bg);
+                // Screen 2: typing into Fix Stripe, whose turn end is read.
+                assert_eq!(buffer[(1, 2)].symbol(), "○");
+                assert!(
+                    row(buffer, 3).contains("claude · mbc-api · your turn"),
+                    "{all}"
+                );
+                assert_eq!(buffer[(10, 2)].bg, colors.selection_bg);
+                // Not selected: muted name, the glyph and the reason in warn.
+                assert_eq!(buffer[(3, 4)].fg, colors.text_muted);
+                assert_eq!(buffer[(1, 4)].symbol(), "◆");
+                assert_eq!(buffer[(1, 4)].fg, colors.warning);
+                let asks = column_of(buffer, 5, "asks: allow Bash(git push)?").expect("asks");
+                assert_eq!(buffer[(asks, 5)].fg, colors.warning);
+                assert_eq!(buffer[(3, 5)].fg, colors.faint);
+                assert!(
+                    row(buffer, 0).contains("◆ 1 needs you"),
+                    "{}",
+                    row(buffer, 0)
+                );
+                assert!(row(buffer, 0).contains("● 3 working"), "{}", row(buffer, 0));
                 let control = layout::frame_layout(
                     Size::new(120, 30),
                     View::Sessions,
@@ -4472,12 +5336,35 @@ mod tests {
             }
             Screen::Palette => {
                 assert!(overlay_rect(buffer).is_some());
-                assert!(!all.contains('◆') && !all.contains("Needs you"), "{all}");
                 let prompt = row_of(buffer, "›").unwrap();
                 let column = column_of(buffer, prompt, "›").unwrap();
                 assert_eq!(buffer[(column, prompt)].fg, colors.accent);
+                // Screen 4: "Needs you" first, the longest wait first.
                 let first_group = row(buffer, prompt + 2);
-                assert!(first_group.contains("This session · "), "{all}");
+                assert!(first_group.contains("Needs you"), "{all}");
+                let waiting = row(buffer, prompt + 3);
+                assert!(
+                    waiting
+                        .contains("◆ Ship Dusty 1.2 release notes · asks: allow Bash(git push)?"),
+                    "{all}"
+                );
+                assert!(
+                    waiting.trim_end_matches(['│', ' ']).ends_with("2m"),
+                    "{waiting}"
+                );
+                let this = row_of(buffer, "This session · ").expect("This session");
+                assert!(this > prompt + 3, "{all}");
+                // The 1b state: the group is gone.
+                let mut calm = quiet(screen_app(Screen::Palette, app.theme));
+                calm.overlay = Overlay::Palette {
+                    query: String::new(),
+                    selected: 0,
+                };
+                let output = render(calm, 120, 30);
+                assert!(
+                    !output.contains('◆') && !output.contains("Needs you"),
+                    "{output}"
+                );
                 let title = row(buffer, row_of(buffer, "Set title…").unwrap());
                 assert!(title.trim_end_matches(['│', ' ']).ends_with('r'), "{title}");
                 let archive = row(
@@ -4521,8 +5408,15 @@ mod tests {
                 let list: String = (3..28)
                     .map(|y| row(buffer, y).chars().take(49).collect::<String>() + "\n")
                     .collect();
-                assert!(!list.contains("connected"), "{list}");
-                assert!(!list.contains('●'), "{list}");
+                // Screen 5: failing first, logged connections green.
+                let first = row(buffer, row_of(buffer, "server-").unwrap());
+                assert!(
+                    first.contains("✕ server-06") && first.contains("failed 5m"),
+                    "{list}"
+                );
+                let connected = row_of(buffer, "connected 3m").expect("connected");
+                assert_eq!(buffer[(1, connected)].symbol(), "●");
+                assert_eq!(buffer[(1, connected)].fg, colors.success);
                 assert!(list.contains("not checked"), "{list}");
                 assert!(all.contains("signed in"), "{all}");
                 let hint = row(buffer, 29);
@@ -4569,6 +5463,7 @@ mod tests {
                     "Preview",
                     "While typing",
                     "Resize session",
+                    "Alert on ◆",
                 ] {
                     let y = (2..28)
                         .find(|y| row(buffer, *y).contains(&format!("  {label}  ")))
@@ -4590,22 +5485,87 @@ mod tests {
                     [app.settings_value(state, SettingsRow::Theme)]
                 .clone();
                 assert_eq!(chip.trim(), current, "the chip sits on the current theme");
-                assert!(!all.contains("Alert"), "{all}");
+                let alert = row_of(buffer, "  Alert on ◆").expect("Alert on ◆");
+                assert!(
+                    row(buffer, alert).contains("Off  Bell  Notification"),
+                    "{all}"
+                );
+                assert!(
+                    row(buffer, alert + 1).contains("rings when a session starts needing you"),
+                    "{all}"
+                );
                 for kind in SessionKind::ALL {
                     assert!(all.contains(kind.label()), "{}\n{all}", kind.label());
                 }
-                assert!(!all.contains("dropped keys"), "{all}");
                 // The header still shows the view underneath, dimmed.
                 let sessions = column_of(buffer, 0, "Sessions").unwrap();
                 assert_eq!(buffer[(sessions, 0)].fg, colors.faint);
                 // Health, scrolled into view with `s`.
                 let mut health = screen_app(Screen::Settings, app.theme);
                 crate::input::open_settings(&mut health, SettingsRow::Agents, true);
-                let output = render(health, 120, 30);
+                let buffer = render_buffer(&mut health, 120, 30, SessionPreview::Unavailable(None));
+                let output = screen(&buffer);
                 assert!(output.contains("CPU"), "{output}");
                 assert!(
                     output.contains("read only while this page is open"),
                     "{output}"
+                );
+                // Screen 6: Data, then Signals, then Host.
+                let heading = row_of(&buffer, "Health").expect("Health");
+                let data = row(&buffer, heading + 1);
+                for piece in [
+                    "Data",
+                    "1s old",
+                    "RMUX linked",
+                    "key to pane 9 ms",
+                    "frame 4 ms",
+                    "dropped keys 0",
+                ] {
+                    assert!(data.contains(piece), "{piece}: {data}");
+                }
+                let signals = row(&buffer, heading + 2);
+                assert!(
+                    signals.contains("Signals   claude 2m ago · codex never · hermes 1h ago"),
+                    "{signals}"
+                );
+                assert!(row(&buffer, heading + 3).contains("Host"), "{output}");
+            }
+            Screen::Unread => {
+                // 2b: Fix Stripe's turn end is unread; Ship Dusty selected.
+                assert_eq!(buffer[(1, 2)].symbol(), "◆");
+                assert_eq!(buffer[(1, 2)].fg, colors.warning);
+                assert!(
+                    row(buffer, 3).contains("claude · mbc-api · done, unread"),
+                    "{all}"
+                );
+                assert!(
+                    row(buffer, 0).contains("◆ 2 needs you"),
+                    "{}",
+                    row(buffer, 0)
+                );
+            }
+            Screen::Late => {
+                let hint = row(buffer, 29);
+                assert!(hint.ends_with("data 3s"), "{hint}");
+                let badge = column_of(buffer, 29, "data 3s").unwrap();
+                assert_eq!(buffer[(badge, 29)].fg, colors.warning);
+            }
+            Screen::Cached => {
+                assert!(all.contains("Fix Stripe webhook retries"), "{all}");
+                let hint = row(buffer, 29);
+                assert!(hint.ends_with("data 4m"), "{hint}");
+                let badge = column_of(buffer, 29, "data 4m").unwrap();
+                assert_eq!(buffer[(badge, 29)].fg, colors.warning);
+                assert!(!all.contains("Refresh failed"), "{all}");
+            }
+            Screen::NoCache => {
+                let reading = row_of(buffer, "Reading sessions…").expect("reading");
+                let column = column_of(buffer, reading, "Reading").unwrap();
+                assert_eq!(buffer[(column, reading)].fg, colors.text_muted);
+                let header = row(buffer, 0);
+                assert!(
+                    !header.contains("working") && !header.contains('●'),
+                    "{header}"
                 );
             }
             Screen::SettingsMidnight => {
@@ -5194,12 +6154,16 @@ mod tests {
         for expected in ["Composio", "signed in", "discordbot", "youtube", "Config"] {
             assert!(output.contains(expected), "missing {expected:?}\n{output}");
         }
-        assert!(!output.contains("connected"), "{output}");
+        // A Composio sign-in is not a connection result.
+        assert!(output.contains("Status        signed in"), "{output}");
+        assert!(!output.contains("reported by"), "{output}");
     }
 
     #[test]
     fn mcp_rows_read_not_checked_unless_a_real_result_exists() {
+        // B4 (step 2), extended by M3: without a report nothing is green.
         let record = |status: &str| CapabilityRecord {
+            report: None,
             name: "x".into(),
             sources: Vec::new(),
             transport: "stdio".into(),
@@ -5207,15 +6171,29 @@ mod tests {
             toolkits: Vec::new(),
             configs: Vec::new(),
         };
-        assert_eq!(mcp_display(&record("configured")).1, "not checked");
-        assert_eq!(mcp_display(&record("unknown")).1, "not checked");
-        assert_eq!(mcp_display(&record("disabled")).1, "disabled");
-        assert_eq!(mcp_display(&record("connected")).1, "signed in");
-        assert_eq!(mcp_display(&record("setup-required")).1, "needs sign-in");
-        assert_ne!(mcp_display(&record("configured")).0, StateKind::Working);
-        assert_ne!(mcp_display(&record("connected")).0, StateKind::Working);
-        // No green glyph anywhere in the MCP list.
+        assert_eq!(mcp_display(&record("configured"), CLOCK).1, "not checked");
+        assert_eq!(mcp_display(&record("unknown"), CLOCK).1, "not checked");
+        assert_eq!(mcp_display(&record("disabled"), CLOCK).1, "disabled");
+        assert_eq!(mcp_display(&record("connected"), CLOCK).1, "signed in");
+        assert_eq!(
+            mcp_display(&record("setup-required"), CLOCK).1,
+            "needs sign-in"
+        );
+        assert_ne!(
+            mcp_display(&record("configured"), CLOCK).0,
+            StateKind::Working
+        );
+        assert_ne!(
+            mcp_display(&record("connected"), CLOCK).0,
+            StateKind::Working
+        );
+        // No green glyph anywhere in a MCP list without reports.
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let mut library = fixture_library();
+        for server in &mut library.mcp_servers {
+            server.report = None;
+        }
+        app.set_library(library);
         app.set_view(View::Mcp);
         let colors = app.palette();
         let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
@@ -5224,6 +6202,89 @@ mod tests {
                 assert_ne!(buffer[(x, y)].fg, colors.success, "{x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn mcp_rows_show_reported_status_or_not_checked() {
+        use crate::data::{McpOutcome, McpReport};
+        let record = |status: &str, report: Option<(McpOutcome, f64)>| CapabilityRecord {
+            report: report.map(|(outcome, at)| McpReport {
+                outcome,
+                at,
+                source: "Claude Code".into(),
+            }),
+            name: "x".into(),
+            sources: Vec::new(),
+            transport: "stdio".into(),
+            status: status.into(),
+            toolkits: Vec::new(),
+            configs: Vec::new(),
+        };
+        let connected = record("configured", Some((McpOutcome::Connected, CLOCK - 180.0)));
+        assert_eq!(
+            crate::model::mcp_display_full(&connected, CLOCK),
+            (
+                StateKind::Working,
+                "connected 3m".into(),
+                "connected 3m ago · reported by Claude Code".into()
+            )
+        );
+        let failed = record("configured", Some((McpOutcome::Failed, CLOCK - 300.0)));
+        assert_eq!(
+            mcp_display(&failed, CLOCK),
+            (StateKind::Failed, "failed 5m".into())
+        );
+        // A report under a minute old reads "just now", never "now ago".
+        let fresh = record("configured", Some((McpOutcome::Failed, CLOCK - 5.0)));
+        assert_eq!(
+            crate::model::mcp_display_full(&fresh, CLOCK).2,
+            "failed just now · reported by Claude Code"
+        );
+        let auth = record("configured", Some((McpOutcome::NeedsAuth, CLOCK - 60.0)));
+        assert_eq!(mcp_display(&auth, CLOCK).1, "needs sign-in");
+        // Older than 7 days: honest-but-unknown, never green.
+        let old = record(
+            "configured",
+            Some((McpOutcome::Connected, CLOCK - 8.0 * 86_400.0)),
+        );
+        assert_eq!(mcp_display(&old, CLOCK).1, "not checked");
+        // Disabled wins over any report.
+        let disabled = record("disabled", Some((McpOutcome::Connected, CLOCK - 60.0)));
+        assert_eq!(mcp_display(&disabled, CLOCK).1, "disabled");
+        // Screen 5: failing first, connected rows green, the old report
+        // reads not checked, the detail names the reporter.
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.set_view(View::Mcp);
+        let colors = app.palette();
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let first = row(&buffer, row_of(&buffer, "server-").expect("a server row"));
+        assert!(
+            first.contains('✕') && first.contains("failed 5m"),
+            "{first}"
+        );
+        let connected_row = row_of(&buffer, "connected 3m").expect("connected row");
+        assert_eq!(buffer[(1, connected_row)].symbol(), "●");
+        assert_eq!(buffer[(1, connected_row)].fg, colors.success);
+        let all = screen(&buffer);
+        assert!(all.contains("not checked"), "{all}");
+        let index = app
+            .mcp_servers()
+            .iter()
+            .position(|server| server.name == "server-05")
+            .unwrap();
+        app.select_index(index);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
+        assert!(all.contains("reported by Claude Code"), "{all}");
+        let index = app
+            .mcp_servers()
+            .iter()
+            .position(|server| server.name == "server-09")
+            .unwrap();
+        app.select_index(index);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let detail = screen(&buffer);
+        assert!(detail.contains("Status        not checked"), "{detail}");
     }
 
     #[test]
@@ -5273,7 +6334,7 @@ mod tests {
     fn top_menu_is_uppercase_left_aligned_with_gap_and_separator() {
         // Now sentence case, left-aligned after ` agk`, with a blank row
         // instead of a separator line.
-        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
         let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
         let header = row(&buffer, 0);
         assert!(
@@ -5330,7 +6391,7 @@ mod tests {
     fn footer_is_one_clean_line_with_context_metrics_and_live_count() {
         // The footer is now the hint line: one row, no host metrics and no
         // live counter. The live counts moved to the header.
-        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
         app.footer.cpu_percent = Some(42.0);
         app.footer.ram_percent = Some(64.0);
         let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
@@ -5719,7 +6780,23 @@ mod tests {
         for y in health..26 {
             assert!(!row(&buffer, y).contains('…'), "{all}");
         }
-        // `s` shows the whole Health group, down to the version line.
+        // `s` starts at the Health heading; step 3 adds Data and Signals.
+        let data = row_of(&buffer, "  Data").expect("Data");
+        assert_eq!(data, health + 1, "{all}");
+        assert!(all.contains("Signals"), "{all}");
+        // Each value wraps at its separators, never inside a word.
+        for piece in [
+            "RMUX linked",
+            "key to pane 9 ms",
+            "frame 4 ms",
+            "dropped keys 0",
+        ] {
+            assert!(all.contains(piece), "{piece}\n{all}");
+        }
+        // A taller phone shows the whole group, down to the version line.
+        let mut tall = settings_at(SettingsRow::Agents, true);
+        let buffer = render_buffer(&mut tall, 48, 60, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
         assert!(all.contains("Warnings"), "{all}");
         assert!(all.contains("AGK quits"), "{all}");
     }

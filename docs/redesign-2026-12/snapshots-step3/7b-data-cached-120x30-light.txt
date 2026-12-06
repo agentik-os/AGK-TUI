@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook retries                now │ Ship Dusty 1.2 release notes  dusty-release  ◆ asks   preview · 69×25
+   claude · mbc-api · working                    │ ⏺ Update(docs/releases/1.2.md)
+ ◆ Ship Dusty 1.2 release notes               2m │   ⎿  Updated with 18 additions and 2 removals
+   claude · dusty · asks: allow Bash(git push)?  │
+ ● AGK-TUI input thread rewrite              now │ ⏺ Bash(git push origin main --tags)
+   codex · AGK-TUI · working                     │ ╭──────────────────────────────╮
+ ● Nova episode 4 shot list                  now │ │ Bash command                 │
+   hermes · altreality · working                 │ ╰──────────────────────────────╯
+ ○ Sort Agentik and MoonBase inboxes         41m │
+   claude · email · idle                         │
+ ● video-ops mirror check                    now │
+   codex · video-ops · working                   │
+ ○ Wave 3 checkpoint review                   2h │
+   hermes · Agentik-Hub · idle                   │
+ ○ unlock-notes                               3h │
+   unlock · ~ · idle · local, no cloud           │
+ ⊘ Raycast audio routing                      1d │
+   claude · raycast · interrupted · ⏎ resumes    │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 14 archived                                   A │
+
+ LIST  ⏎ type   space next ◆   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys   data 4m

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 4 working   ○ 0 idle   altreality
+
+ ● tui                                       now │ gamma  gamma   ~/work/gamma                           preview · 69×25
+   agk-tui · AGK-TUI · working                   │ x@altreality gamma %
+ ● beta                                       2m │
+   shell · beta · working                        │
+ ● gamma                                      2m │
+   shell · gamma · working                       │
+ ● alpha                                      2m │
+   shell · alpha · working                       │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands RMUX and MCP registries refreshed

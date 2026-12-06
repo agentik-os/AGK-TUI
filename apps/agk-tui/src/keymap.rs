@@ -8,6 +8,8 @@ use crate::model::{LauncherField, SettingsRow};
 pub enum Cmd {
     Select,
     Open,
+    /// Space: the next session that needs you (step 3).
+    NextNeedsYou,
     LeaveTyping,
     ViewSessions,
     ViewProjects,
@@ -82,6 +84,14 @@ pub const CONTROL: u16 = LIST | ARCHIVE;
 pub const OVERLAYS: u16 =
     LAUNCHER | PALETTE | SEARCH | CONFIRM | FIELD | KEYSHEET | EDITOR | SETTINGS;
 
+/// When a binding shows on the hint line. The key sheet always lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Always,
+    /// Only while at least one session needs you.
+    NeedsYou,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub cmd: Cmd,
@@ -95,6 +105,7 @@ pub struct Binding {
     pub ctx: u16,
     /// Hint-line order, lower first.
     pub rank: u8,
+    pub when: When,
 }
 
 const fn bind(
@@ -112,6 +123,27 @@ const fn bind(
         sheet,
         ctx,
         rank,
+        when: When::Always,
+    }
+}
+
+const fn bind_when(
+    cmd: Cmd,
+    keys: &'static str,
+    hint: &'static str,
+    sheet: &'static str,
+    ctx: u16,
+    rank: u8,
+    when: When,
+) -> Binding {
+    Binding {
+        cmd,
+        keys,
+        hint,
+        sheet,
+        ctx,
+        rank,
+        when,
     }
 }
 
@@ -119,6 +151,7 @@ const fn bind(
 pub const KEYMAP: &[Binding] = &[
     // The list views.
     bind(Cmd::Open, "⏎", "type", "Open the selected session and type into it", SESSIONS, 1),
+    bind_when(Cmd::NextNeedsYou, "space", "next ◆", "Jump to the next session that needs you, wrapping", SESSIONS | PROJECTS | LIBRARY | ARCHIVE, 1, When::NeedsYou),
     bind(Cmd::Open, "⏎", "open", "Open the selected item; in Projects, the live session there", PROJECTS, 1),
     bind(Cmd::Open, "⏎", "", "Open the selected item", LIBRARY, 3),
     bind(Cmd::NextSection, "tab", "section", "Next Library section; shift-tab goes back", LIBRARY, 1),
@@ -231,18 +264,33 @@ pub fn in_launcher_field(binding: &Binding, field: LauncherField) -> bool {
     }
 }
 
-/// Hint-line bindings for a context, in rank order.
+/// Hint-line bindings for a context, in rank order, as when nobody needs
+/// you.
+#[cfg(test)]
 pub fn hints(ctx: u16, compact: bool) -> impl Iterator<Item = &'static Binding> {
+    hints_for(ctx, compact, false)
+}
+
+/// Hint-line bindings for a context, in rank order. `needs_you` shows the
+/// bindings that only make sense while a session needs you (Space).
+pub fn hints_for(
+    ctx: u16,
+    compact: bool,
+    needs_you: bool,
+) -> impl Iterator<Item = &'static Binding> {
     let mut rows = KEYMAP
         .iter()
         .filter(move |binding| {
-            !binding.hint.is_empty()
+            (needs_you || binding.when == When::Always)
+                && !binding.hint.is_empty()
                 && binding.ctx & ctx != 0
                 && !(compact && binding.ctx & COMPACT_HIDE != 0)
                 && !(!compact && binding.ctx & COMPACT_ONLY != 0)
         })
         .collect::<Vec<_>>();
-    rows.sort_by_key(|binding| binding.rank);
+    // A conditional hint follows the fixed hints of its rank, so the
+    // view's own ⏎ stays first (`⏎ resume   space next ◆` in the Archive).
+    rows.sort_by_key(|binding| (binding.rank, binding.when != When::Always));
     rows.into_iter()
 }
 
@@ -306,6 +354,7 @@ pub fn parse_keys(keys: &str) -> Vec<Vec<crossterm::event::KeyEvent>> {
             "pgup" => (KeyCode::PageUp, KeyModifiers::NONE),
             "F5" => (KeyCode::F(5), KeyModifiers::NONE),
             "shift-⏎" => (KeyCode::Enter, KeyModifiers::SHIFT),
+            "space" => (KeyCode::Char(' '), KeyModifiers::NONE),
             _ => {
                 if let Some(rest) = token.strip_prefix("ctrl-") {
                     let mut chars = rest.chars();
@@ -342,6 +391,74 @@ pub fn parse_keys(keys: &str) -> Vec<Vec<crossterm::event::KeyEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hint_lines_match_the_step_three_screens() {
+        let labels = |ctx, compact, needs_you| {
+            hints_for(ctx, compact, needs_you)
+                .map(|binding| format!("{} {}", binding.keys, binding.hint))
+                .collect::<Vec<_>>()
+        };
+        // Screen 1: someone needs you.
+        assert_eq!(
+            labels(SESSIONS, false, true),
+            [
+                "⏎ type",
+                "space next ◆",
+                "n new",
+                "r title",
+                "a auto-title",
+                "x close",
+                "/ filter",
+                "ctrl-p commands",
+                "? keys"
+            ]
+        );
+        // Nobody: step 2 unchanged.
+        assert!(
+            !labels(SESSIONS, false, false)
+                .iter()
+                .any(|label| label.starts_with("space"))
+        );
+        assert_eq!(
+            labels(SESSIONS, false, false),
+            hints(SESSIONS, false)
+                .map(|binding| format!("{} {}", binding.keys, binding.hint))
+                .collect::<Vec<_>>()
+        );
+        // Screen 7: compact.
+        assert_eq!(
+            labels(SESSIONS, true, true)[..3],
+            ["⏎ type", "space next ◆", "n new"]
+        );
+        // The view's own ⏎ stays first elsewhere.
+        assert_eq!(
+            labels(PROJECTS, false, true)[..2],
+            ["⏎ open", "space next ◆"]
+        );
+        assert_eq!(
+            labels(ARCHIVE, false, true)[..2],
+            ["⏎ resume", "space next ◆"]
+        );
+        assert_eq!(
+            labels(LIBRARY, false, true)[..2],
+            ["tab section", "space next ◆"]
+        );
+        // Never in typing or an overlay.
+        for ctx in [TYPING, SETTINGS, LAUNCHER, PALETTE] {
+            assert!(
+                !labels(ctx, false, true)
+                    .iter()
+                    .any(|label| label.starts_with("space")),
+                "{ctx}"
+            );
+        }
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        assert_eq!(
+            parse_keys("space"),
+            [vec![KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)]]
+        );
+    }
 
     #[test]
     fn hint_lines_match_the_step_two_screens() {

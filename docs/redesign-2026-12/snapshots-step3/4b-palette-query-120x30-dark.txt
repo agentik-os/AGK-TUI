@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook╭────────────────────────────────────────────────────────────────────────────╮sks   preview · 69×25
+   claude · mbc-api ·│                                                                            │
+ ◆ Ship Dusty 1.2 rel│  › dus▌                                                                    │
+   claude · dusty · a│                                                                            │
+ ● AGK-TUI input thre│  Sessions                                                                  │
+   codex · AGK-TUI · │   ◆ Ship Dusty 1.2 release not… claude · asks: allow Bash(git push)?   2m  │
+ ● Nova episode 4 sho│                                                                            │
+   hermes · altrealit│  Create                                                                    │
+ ○ Sort Agentik and M│   New Claude session in dusty-release                                      │
+   claude · email · i│                                                                            │
+ ● video-ops mirror c│  Projects                                                                  │
+   codex · video-ops │   ▫ Dusty                                                project · 1 live  │
+ ○ Wave 3 checkpoint │                                                                            │
+   hermes · Agentik-H╰────────────────────────────────────────────────────────────────────────────╯
+ ○ unlock-notes                               3h │
+   unlock · ~ · idle · local, no cloud           │
+ ⊘ Raycast audio routing                      1d │
+   claude · raycast · interrupted · ⏎ resumes    │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 14 archived                                   A │
+
+ LIST  ↑↓ move   ⏎ run   esc close                       searches 9 sessions · 1 project · 141 library items · settings

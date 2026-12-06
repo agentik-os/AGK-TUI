@@ -1,5 +1,5 @@
 """The control registry (docs/redesign-2026-12/CONTROLS.md) stays honest:
-every control has a home after step 2, and every test it names exists."""
+every control has a home after steps 2 and 3, and every test it names exists."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def _tables(text: str) -> dict[str, tuple[list[str], list[list[str]]]]:
     tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     section = None
     for line in text.splitlines():
-        heading = re.match(r"^## ([A-K])\. ", line)
+        heading = re.match(r"^## ([A-L])\. ", line)
         if heading:
             section = heading.group(1)
             continue
@@ -41,7 +41,7 @@ def _tables(text: str) -> dict[str, tuple[list[str], list[list[str]]]]:
 
 def _defined_ids() -> set[str]:
     ids: set[str] = set()
-    for spec in ("STEP1-SPEC.md", "STEP2-SPEC.md"):
+    for spec in ("STEP1-SPEC.md", "STEP2-SPEC.md", "STEP3-SPEC.md"):
         text = (DOCS / spec).read_text(encoding="utf-8")
         block = text.split("### 11.3", 1)[1].split("### 11.4", 1)[0]
         ids.update(re.findall(r"^\| ([A-Z]{1,2}[0-9]+) ", block, flags=re.M))
@@ -72,6 +72,26 @@ def test_every_control_has_a_step_two_home():
     header, rows = tables["K"]
     numbers = [int(row[0]) for row in rows]
     assert numbers == list(range(125, 138))
+
+
+def test_every_control_has_a_step_three_home():
+    tables = _tables(CONTROLS.read_text(encoding="utf-8"))
+    assert set("ABCDEFGHIJKL") <= set(tables), sorted(tables)
+    for section in "ABCDEFGHIJK":
+        header, rows = tables[section]
+        column = header.index("After step 3")
+        assert header[column - 1] == "After step 2", (section, header)
+        for row in rows:
+            assert len(row) == len(header), (section, row)
+            assert row[column], (section, row[0])
+    header, rows = tables["L"]
+    assert header == ["#", "Control", "After step 3", "Test", "Clicked (step 3)"], header
+    assert [int(row[0]) for row in rows] == list(range(138, 151))
+    for row in rows:
+        assert len(row) == len(header), row
+        assert all(row), row
+    keys = [row[0] for row in tables["J"][1]]
+    assert any(key.startswith("alert ") for key in keys), keys
 
 
 def test_controls_registry_names_only_existing_tests():

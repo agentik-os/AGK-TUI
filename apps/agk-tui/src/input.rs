@@ -5,8 +5,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::{
     keymap::{self, Cmd},
     model::{
-        App, Focus, LauncherField, LauncherState, Overlay, SessionKind, SessionTarget, SettingsRow,
-        SettingsState, StateKind, View, matches_query, row_state,
+        App, DataSource, Focus, Jump, LauncherField, LauncherState, Overlay, SessionKind,
+        SessionTarget, SettingsRow, SettingsState, StateKind, View, matches_query,
+        next_needing_you,
     },
     theme::{CustomColors, RgbColor, Theme},
 };
@@ -398,16 +399,26 @@ fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
         .collect::<Vec<_>>();
     if terms.is_empty() {
         let mut items = Vec::new();
-        // Only a real waiting status produces this group; nothing writes it
-        // before roadmap step 3, so it never appears in step 2.
+        // Sessions that need you, the longest wait first (§4.3). Built from
+        // the classifier, so local seen and input marks apply.
         let now = app.now();
-        for runtime in app
+        let mut waiting = app
             .snapshot
             .runtimes
             .iter()
-            .filter(|runtime| row_state(runtime).kind == StateKind::NeedsYou)
-        {
-            let state = row_state(runtime);
+            .filter_map(|runtime| {
+                let state = app.row_state_of(runtime);
+                (state.kind == StateKind::NeedsYou).then_some((runtime, state))
+            })
+            .collect::<Vec<_>>();
+        let since = |runtime: &crate::data::RuntimeRecord| {
+            runtime
+                .signal
+                .as_ref()
+                .map_or(runtime.last_activity, |signal| signal.at)
+        };
+        waiting.sort_by(|left, right| since(left.0).total_cmp(&since(right.0)));
+        for (runtime, state) in waiting {
             items.push(PaletteItem {
                 group: "Needs you".to_owned(),
                 label: format!(
@@ -416,7 +427,7 @@ fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
                     runtime.display_name(),
                     state.word
                 ),
-                hint: crate::ui::age(now, runtime.last_activity),
+                hint: crate::ui::age(now, since(runtime)),
                 command: Some(PaletteCommand::Session(runtime.id.clone())),
             });
         }
@@ -699,6 +710,7 @@ pub fn handle_key_for_layout(
             };
             Action::None
         }
+        KeyCode::Char(' ') => jump_to_needs_you(app),
         KeyCode::Char('A') if app.view == View::Sessions => set_view(app, View::Archive),
         KeyCode::Char('A') if archive => set_view(app, View::Sessions),
         KeyCode::Char('x') if archive => {
@@ -989,7 +1001,62 @@ fn restore_selected(app: &mut App) -> Action {
 
 /// Refuses a second action on a row that has a job running or is still a
 /// placeholder.
+/// The status while the rows on screen are the saved snapshot (§8.3).
+pub const STILL_READING: &str = "Still reading sessions…";
+
+/// True, with a status, while the rows come from the saved snapshot:
+/// actions that depend on live truth wait for the first fresh read.
+fn refuse_until_fresh(app: &mut App) -> bool {
+    if matches!(app.data, DataSource::Cached { .. }) {
+        app.status = Some(STILL_READING.into());
+        return true;
+    }
+    false
+}
+
+/// Space (§5.1): selects the next session that needs you, wrapping. It
+/// only selects; it never enters typing, so a jump sends no keys.
+fn jump_to_needs_you(app: &mut App) -> Action {
+    if refuse_until_fresh(app) {
+        return Action::None;
+    }
+    if app.counts.needs_you == 0
+        && !app
+            .launching
+            .iter()
+            .chain(app.snapshot.runtimes.iter())
+            .any(|runtime| app.row_state_of(runtime).kind == StateKind::NeedsYou)
+    {
+        app.status = Some("No session needs you".into());
+        return Action::None;
+    }
+    if app.view != View::Sessions {
+        app.set_view(View::Sessions);
+    }
+    match next_needing_you(app) {
+        Jump::To(index) => {
+            let only = index == app.selected;
+            app.select_index(index);
+            app.focus = Focus::List;
+            if only && let Some(runtime) = app.current_session() {
+                app.status = Some(format!("{} is the only one", runtime.display_name()));
+            }
+        }
+        Jump::NoneWaiting => app.status = Some("No session needs you".into()),
+        Jump::HiddenByFilter(count) => {
+            app.status = Some(format!(
+                "{count} need{} you outside the filter · esc clears it",
+                if count == 1 { "s" } else { "" }
+            ));
+        }
+    }
+    Action::None
+}
+
 fn refuse_busy(app: &mut App, name: &str) -> bool {
+    if refuse_until_fresh(app) {
+        return true;
+    }
     if let Some(word) = app.busy_word(name) {
         app.status = Some(format!("{name} is still {word}"));
         return true;
@@ -1443,10 +1510,16 @@ fn handle_settings_key(app: &mut App, mut state: Box<SettingsState>, key: KeyEve
             state.row = state.row.previous();
         }
         KeyCode::Down | KeyCode::Char('j') => {
+            let health_shown = state.scroll == u16::MAX;
             state.scroll = app.settings_scroll.get();
             if state.row == SettingsRow::Agents {
-                // ↓ on the last row brings the Health group into view.
-                state.scroll = u16::MAX;
+                // ↓ on the last row brings the Health group into view, then
+                // scrolls on through it on a short terminal.
+                state.scroll = if health_shown {
+                    state.scroll.saturating_add(3)
+                } else {
+                    u16::MAX
+                };
             }
             state.row = state.row.next();
         }
@@ -2031,6 +2104,9 @@ mod tests {
         app.set_snapshot(RegistrySnapshot {
             runtimes: vec![RuntimeRecord {
                 archived_at: None,
+                signal: None,
+                seen_at: None,
+                signal_stamp: None,
                 id: "runtime-moon".into(),
                 name: "moon".into(),
                 title: None,
@@ -2129,6 +2205,7 @@ mod tests {
 
     fn mcp(name: &str, status: &str) -> crate::data::CapabilityRecord {
         crate::data::CapabilityRecord {
+            report: None,
             name: name.into(),
             sources: vec!["Claude".into()],
             transport: "stdio".into(),
@@ -2777,6 +2854,9 @@ mod tests {
         app.overlay = Overlay::None;
         app.snapshot.runtimes.push(RuntimeRecord {
             archived_at: None,
+            signal: None,
+            seen_at: None,
+            signal_stamp: None,
             id: "runtime-weekly".into(),
             name: "operator-research-agent-weekly".into(),
             title: None,
@@ -3434,6 +3514,11 @@ mod tests {
                         Cmd::ColorDepth => app.preferences.color_mode != before_depth,
                         Cmd::Confirm => app.overlay != before_overlay || action != Action::None,
                         Cmd::Cancel => app.overlay == Overlay::None,
+                        // Nobody needs you in the fixture: it only says so.
+                        Cmd::NextNeedsYou => {
+                            app.status.as_deref() == Some("No session needs you")
+                                && app.selected == before_selected
+                        }
                         _ => true,
                     };
                     assert!(ok, "{label}: action {action:?}, overlay {:?}", app.overlay);
@@ -3451,10 +3536,296 @@ mod tests {
             "FolderPick",
             "Health",
             "Settings",
+            "NextNeedsYou",
         ] {
             assert!(seen.contains(cmd), "{cmd} was never driven");
         }
         assert!(checked > 70, "only {checked} bindings checked");
+    }
+
+    // ------------------------------------------------------- step 3
+
+    fn ask(app: &mut App, name: &str, state: crate::data::SignalState, reason: &str, at: f64) {
+        let mut snapshot = app.snapshot.clone();
+        for runtime in &mut snapshot.runtimes {
+            if runtime.name == name {
+                runtime.signal = Some(crate::data::Signal {
+                    state,
+                    reason: reason.into(),
+                    at,
+                    source: "claude".into(),
+                });
+            }
+        }
+        app.set_snapshot(snapshot);
+    }
+
+    /// Four live sessions, in list order a b c d.
+    fn four_sessions() -> App {
+        let mut app = app();
+        app.clock = Some(1_000.0);
+        add_session(&mut app);
+        let mut snapshot = app.snapshot.clone();
+        let template = snapshot.runtimes[0].clone();
+        snapshot.runtimes = ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut runtime = template.clone();
+                runtime.id = format!("runtime-{name}");
+                runtime.name = (*name).into();
+                runtime.rmux_session = (*name).into();
+                runtime.created_at = 10.0 - index as f64;
+                runtime
+            })
+            .collect();
+        app.set_snapshot(snapshot);
+        app
+    }
+
+    fn selected_name(app: &App) -> String {
+        app.current_session().unwrap().name.clone()
+    }
+
+    #[test]
+    fn palette_needs_you_group_lists_the_longest_waiting_first() {
+        use crate::data::SignalState;
+        let mut app = four_sessions();
+        ask(&mut app, "b", SignalState::Attention, "done", 990.0);
+        ask(
+            &mut app,
+            "d",
+            SignalState::Waiting,
+            "allow Bash(git push)?",
+            880.0,
+        );
+        let items = palette_items(&app, "");
+        let needs = items
+            .iter()
+            .filter(|item| item.group == "Needs you")
+            .collect::<Vec<_>>();
+        assert_eq!(needs.len(), 2);
+        assert_eq!(needs[0].label, "◆ d · asks: allow Bash(git push)?");
+        assert_eq!(needs[0].hint, "2m");
+        assert_eq!(needs[1].label, "◆ b · done, unread");
+        assert_eq!(needs[1].hint, "now");
+        assert_eq!(items[0].group, "Needs you");
+        assert!(items[2].group.starts_with("This session · "));
+        // A read turn end leaves the group.
+        app.mark_seen("runtime-b");
+        let items = palette_items(&app, "");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.group == "Needs you")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn space_jumps_to_the_next_session_needing_you_and_wraps() {
+        use crate::data::SignalState;
+        let mut app = four_sessions();
+        ask(&mut app, "b", SignalState::Waiting, "allow a tool?", 900.0);
+        ask(&mut app, "d", SignalState::Attention, "done", 950.0);
+        app.select_index(0);
+        let space = key(KeyCode::Char(' '));
+        assert_eq!(handle_key(&mut app, space, true), Action::None);
+        assert_eq!(selected_name(&app), "b");
+        handle_key(&mut app, space, true);
+        assert_eq!(selected_name(&app), "d");
+        // Wraps.
+        handle_key(&mut app, space, true);
+        assert_eq!(selected_name(&app), "b");
+        assert_eq!(
+            app.mode,
+            crate::model::Mode::Control,
+            "a jump never enters typing"
+        );
+        // From Projects and the Library, Space comes back to Sessions.
+        for view in [View::Projects, View::Mcp] {
+            app.set_view(view);
+            handle_key(&mut app, space, true);
+            assert_eq!(app.view, View::Sessions);
+            assert!(["b", "d"].contains(&selected_name(&app).as_str()));
+        }
+        // The single candidate: it says so.
+        let mut app = four_sessions();
+        ask(&mut app, "c", SignalState::Waiting, "allow a tool?", 900.0);
+        app.select_index(2);
+        app.status = None;
+        handle_key(&mut app, space, true);
+        assert_eq!(selected_name(&app), "c");
+        assert_eq!(app.status.as_deref(), Some("c is the only one"));
+    }
+
+    #[test]
+    fn space_with_nobody_waiting_only_says_so() {
+        let mut app = four_sessions();
+        app.select_index(1);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char(' ')), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some("No session needs you"));
+        assert_eq!(selected_name(&app), "b");
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn space_reports_sessions_hidden_by_the_filter() {
+        use crate::data::SignalState;
+        let mut app = four_sessions();
+        ask(&mut app, "d", SignalState::Waiting, "allow a tool?", 900.0);
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[0].title = Some("Apollo".into());
+        app.set_snapshot(snapshot);
+        app.query = "apollo".into();
+        assert_eq!(app.visible_len(), 1);
+        handle_key(&mut app, key(KeyCode::Char(' ')), true);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("1 needs you outside the filter · esc clears it")
+        );
+        assert_eq!(selected_name(&app), "a");
+        ask(&mut app, "c", SignalState::Waiting, "allow a tool?", 910.0);
+        handle_key(&mut app, key(KeyCode::Char(' ')), true);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("2 need you outside the filter · esc clears it")
+        );
+    }
+
+    #[test]
+    fn space_types_inside_overlays_and_typing() {
+        use crate::data::SignalState;
+        let mut app = four_sessions();
+        ask(&mut app, "d", SignalState::Waiting, "allow a tool?", 900.0);
+        app.select_index(0);
+        let space = key(KeyCode::Char(' '));
+        // The palette query.
+        app.overlay = Overlay::Palette {
+            query: "ab".into(),
+            selected: 0,
+        };
+        handle_key(&mut app, space, true);
+        assert!(
+            matches!(&app.overlay, Overlay::Palette { query, .. } if query == "ab "),
+            "{:?}",
+            app.overlay
+        );
+        assert_eq!(selected_name(&app), "a");
+        // The launcher Name field.
+        app.overlay = Overlay::None;
+        open_launcher(&mut app);
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.field = LauncherField::Name;
+            state.name = "my".into();
+        }
+        handle_key(&mut app, space, true);
+        assert!(
+            matches!(app.overlay, Overlay::Launcher(_)),
+            "{:?}",
+            app.overlay
+        );
+        assert_eq!(launcher(&app).field, LauncherField::Name);
+        assert_ne!(app.status.as_deref(), Some("No session needs you"));
+        assert_eq!(selected_name(&app), "a");
+        // TYPING never reaches this dispatcher: main.rs forwards every key
+        // but ctrl-g to the agent (pinned by `space_in_typing_goes_to_the_agent`).
+    }
+
+    #[test]
+    fn settings_alert_row_changes_live_and_reverts() {
+        use crate::theme::AlertMode;
+        let mut app = app();
+        assert_eq!(app.preferences.alert, AlertMode::Off);
+        open_settings(&mut app, SettingsRow::Alert, false);
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(app.preferences.alert, AlertMode::Bell, "live");
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.preferences.alert, AlertMode::Off, "esc reverts");
+        assert_eq!(app.overlay, Overlay::None);
+
+        open_settings(&mut app, SettingsRow::Alert, false);
+        handle_key(&mut app, key(KeyCode::Right), true);
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(app.preferences.alert, AlertMode::Notification);
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(
+            app.preferences.alert,
+            AlertMode::Notification,
+            "no wrap past the end"
+        );
+        handle_key(&mut app, key(KeyCode::Left), true);
+        assert_eq!(app.preferences.alert, AlertMode::Bell);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::PersistPreferences
+        );
+        assert_eq!(app.preferences.alert, AlertMode::Bell);
+        // The row sits between Resize session and Agents.
+        let rows = SettingsRow::ALL;
+        let at = rows
+            .iter()
+            .position(|row| *row == SettingsRow::Alert)
+            .unwrap();
+        assert_eq!(rows[at - 1], SettingsRow::ResizeSession);
+        assert_eq!(rows[at + 1], SettingsRow::Agents);
+    }
+
+    #[test]
+    fn session_actions_wait_for_the_first_fresh_snapshot() {
+        use crate::data::SignalState;
+        let mut app = four_sessions();
+        ask(&mut app, "d", SignalState::Waiting, "allow a tool?", 900.0);
+        app.select_index(0);
+        app.data = crate::model::DataSource::Cached { saved_at: 900.0 };
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('x'),
+            KeyCode::Char('r'),
+            KeyCode::Char('a'),
+            KeyCode::Char('R'),
+            KeyCode::Char(' '),
+        ] {
+            app.status = None;
+            assert_eq!(
+                handle_key(&mut app, key(code), true),
+                Action::None,
+                "{code:?}"
+            );
+            assert_eq!(app.overlay, Overlay::None, "{code:?}");
+            assert_eq!(app.status.as_deref(), Some(STILL_READING), "{code:?}");
+            assert_eq!(selected_name(&app), "a", "{code:?}");
+        }
+        // A palette session row.
+        let items = palette_items(&app, "");
+        let row = items
+            .iter()
+            .position(|item| matches!(item.command, Some(PaletteCommand::Session(_))))
+            .unwrap();
+        app.status = None;
+        app.overlay = Overlay::Palette {
+            query: String::new(),
+            selected: row,
+        };
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some(STILL_READING));
+        // Fresh data: the same keys work.
+        app.overlay = Overlay::None;
+        app.data = crate::model::DataSource::Fresh {
+            at: std::time::Instant::now(),
+        };
+        app.select_index(0);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::EnterTerminal
+        );
     }
 
     #[test]
@@ -3661,11 +4032,6 @@ mod tests {
         let items = palette_items(&app, "");
         assert!(items.iter().all(|item| item.group != "Needs you"));
         assert!(items[0].group.starts_with("This session · "));
-        let mut snapshot = app.snapshot.clone();
-        snapshot.runtimes[0].status = "waiting".into();
-        app.set_snapshot(snapshot);
-        let items = palette_items(&app, "");
-        assert_eq!(items[0].group, "Needs you");
     }
 
     #[test]

@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::{
     data::{
-        AgentRecord, CapabilityRecord, ControlObject, LibrarySnapshot, OsPackage, PaneFacts,
-        RegistrySnapshot, RuleRecord, RuntimeRecord, SkillEntry, attach_agent_state,
+        AgentRecord, CapabilityRecord, ControlObject, LibrarySnapshot, McpOutcome, OsPackage,
+        PaneFacts, RegistrySnapshot, RuleRecord, RuntimeRecord, SignalState, SkillEntry,
+        attach_agent_state,
     },
     input::PaletteItem,
     selection::{PreviewGrid, Selection},
     system_info::FooterSnapshot,
     theme::{
-        ColorMode, CustomColors, Palette, Preferences, ResizePolicy, ResolvedPalette, RowLines,
-        SessionOrder, TerminalProfile, Theme,
+        AlertMode, ColorMode, CustomColors, Palette, Preferences, ResizePolicy, ResolvedPalette,
+        RowLines, SessionOrder, TerminalProfile, Theme,
     },
 };
 use ratatui::layout::Rect;
@@ -135,11 +137,13 @@ pub enum SettingsRow {
     Preview,
     WhileTyping,
     ResizeSession,
+    /// Bell or notification when a session starts needing you (step 3).
+    Alert,
     Agents,
 }
 
 impl SettingsRow {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Theme,
         Self::Rows,
         Self::ColourDepth,
@@ -147,6 +151,7 @@ impl SettingsRow {
         Self::Preview,
         Self::WhileTyping,
         Self::ResizeSession,
+        Self::Alert,
         Self::Agents,
     ];
 
@@ -159,6 +164,7 @@ impl SettingsRow {
             Self::Preview => "Preview",
             Self::WhileTyping => "While typing",
             Self::ResizeSession => "Resize session",
+            Self::Alert => "Alert on ◆",
             Self::Agents => "Agents",
         }
     }
@@ -166,7 +172,11 @@ impl SettingsRow {
     pub const fn group(self) -> &'static str {
         match self {
             Self::Theme | Self::Rows | Self::ColourDepth => "Appearance",
-            Self::ListOrder | Self::Preview | Self::WhileTyping | Self::ResizeSession => "Sessions",
+            Self::ListOrder
+            | Self::Preview
+            | Self::WhileTyping
+            | Self::ResizeSession
+            | Self::Alert => "Sessions",
             Self::Agents => "Agents",
         }
     }
@@ -420,23 +430,111 @@ pub fn suggest_name(base: &str, agent_key: &str, taken: &HashSet<String>) -> Str
         .unwrap_or_default()
 }
 
-/// What a MCP row shows. AGK has no connection result, so nothing reads
-/// connected: a configured server is `not checked`.
-pub fn mcp_display(record: &CapabilityRecord) -> (StateKind, &'static str) {
-    match record.status.as_str() {
-        "disabled" => (StateKind::Ended, "disabled"),
-        "connected" => (StateKind::Other, "signed in"),
-        "setup-required" => (StateKind::Failed, "needs sign-in"),
-        _ => (StateKind::Other, "not checked"),
+/// How a MCP row reads (STEP3-SPEC §9.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpState {
+    Disabled,
+    /// A Composio connection that needs a sign-in.
+    SetupRequired,
+    Failed,
+    NeedsAuth,
+    Connected,
+    /// Composio signed in; not a connection result.
+    SignedIn,
+    NotChecked,
+}
+
+/// A report newer than this is shown; older ones read `not checked`.
+pub const MCP_REPORT_SHOWN: f64 = crate::data::MCP_REPORT_MAX_AGE;
+
+/// What a MCP row shows: its state kind, its word and its detail status.
+/// AGK does not probe servers; only a connection outcome Claude Code
+/// logged on this Mac produces `connected`, and only an explicit
+/// "Successfully connected" line makes it green.
+pub fn mcp_display(record: &CapabilityRecord, now: f64) -> (StateKind, String) {
+    let (kind, word, _) = mcp_display_full(record, now);
+    (kind, word)
+}
+
+/// `mcp_display` plus the detail's Status line.
+pub fn mcp_display_full(record: &CapabilityRecord, now: f64) -> (StateKind, String, String) {
+    let state = mcp_state(record, now);
+    let age = record
+        .report
+        .as_ref()
+        .map(|report| crate::ui::age(now, report.at))
+        .unwrap_or_default();
+    // `2m ago`, or `just now` (never `now ago`).
+    let ago = record
+        .report
+        .as_ref()
+        .map(|report| crate::ui::age_ago(now, report.at))
+        .unwrap_or_default();
+    let source = record
+        .report
+        .as_ref()
+        .map(|report| report.source.clone())
+        .unwrap_or_default();
+    match state {
+        McpState::Disabled => (StateKind::Ended, "disabled".into(), "disabled".into()),
+        McpState::SetupRequired => (
+            StateKind::Failed,
+            "needs sign-in".into(),
+            "needs sign-in".into(),
+        ),
+        McpState::Failed => (
+            StateKind::Failed,
+            format!("failed {age}"),
+            format!("failed {ago} · reported by {source}"),
+        ),
+        McpState::NeedsAuth => (
+            StateKind::Failed,
+            "needs sign-in".into(),
+            format!("needs sign-in · reported by {source} {ago}"),
+        ),
+        McpState::Connected => (
+            StateKind::Working,
+            format!("connected {age}"),
+            format!("connected {ago} · reported by {source}"),
+        ),
+        McpState::SignedIn => (StateKind::Other, "signed in".into(), "signed in".into()),
+        McpState::NotChecked => (StateKind::Other, "not checked".into(), "not checked".into()),
     }
 }
 
-/// MCP order: needs sign-in first, then by name, disabled last.
-fn mcp_rank(record: &CapabilityRecord) -> u8 {
-    match mcp_display(record).0 {
-        StateKind::Failed => 0,
-        StateKind::Ended => 2,
-        _ => 1,
+pub fn mcp_state(record: &CapabilityRecord, now: f64) -> McpState {
+    if record.status == "disabled" {
+        return McpState::Disabled;
+    }
+    if record.status == "setup-required" {
+        return McpState::SetupRequired;
+    }
+    if let Some(report) = record
+        .report
+        .as_ref()
+        .filter(|report| now - report.at <= MCP_REPORT_SHOWN)
+    {
+        return match report.outcome {
+            McpOutcome::Failed => McpState::Failed,
+            McpOutcome::NeedsAuth => McpState::NeedsAuth,
+            McpOutcome::Connected => McpState::Connected,
+        };
+    }
+    if record.status == "connected" {
+        McpState::SignedIn
+    } else {
+        McpState::NotChecked
+    }
+}
+
+/// MCP order: failing first (failed, then needs sign-in), then by name,
+/// disabled last.
+fn mcp_rank(record: &CapabilityRecord, now: f64) -> u8 {
+    match mcp_state(record, now) {
+        McpState::Failed => 0,
+        McpState::SetupRequired | McpState::NeedsAuth => 1,
+        McpState::Disabled => 3,
+        _ => 2,
     }
 }
 
@@ -669,6 +767,180 @@ pub fn row_state(runtime: &RuntimeRecord) -> RowState {
     RowState { kind, word }
 }
 
+/// The signal part of a row's state (STEP3-SPEC §3.3). `None` means the
+/// row shows its RMUX status. A `waiting` signal is ◆ until answered; an
+/// `attention` (turn end) signal is ◆ while unread, then `your turn`.
+pub fn signal_state(runtime: &RuntimeRecord, seen_at: f64, input_at: f64) -> Option<RowState> {
+    let signal = runtime.signal.as_ref()?;
+    if !runtime.live || runtime.archived_at.is_some() {
+        return None;
+    }
+    let (kind, word) = match signal.state {
+        SignalState::Waiting if input_at > signal.at => return None,
+        SignalState::Waiting => (StateKind::NeedsYou, format!("asks: {}", signal.reason)),
+        SignalState::Attention => {
+            let reason = if signal.reason.is_empty() {
+                "done"
+            } else {
+                signal.reason.as_str()
+            };
+            let unread = signal.at > seen_at && signal.at > input_at;
+            if unread {
+                (StateKind::NeedsYou, format!("{reason}, unread"))
+            } else if reason.starts_with("failed") {
+                (StateKind::Failed, reason.to_owned())
+            } else if let Some(rest) = reason.strip_prefix("done · ") {
+                (StateKind::Idle, format!("your turn · {rest}"))
+            } else {
+                (StateKind::Idle, "your turn".to_owned())
+            }
+        }
+    };
+    Some(RowState { kind, word })
+}
+
+/// Where Space goes (STEP3-SPEC §5.1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Jump {
+    /// The list index of the next session that needs you.
+    To(usize),
+    NoneWaiting,
+    /// No candidate in the filtered list; this many in the whole list.
+    HiddenByFilter(usize),
+}
+
+/// The next row of the filtered Sessions list that needs you, after the
+/// selection, wrapping. Pure.
+pub fn next_needing_you(app: &App) -> Jump {
+    let candidates = app
+        .filtered_sessions()
+        .enumerate()
+        .filter(|(_, runtime)| app.row_state_of(runtime).kind == StateKind::NeedsYou)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if let Some(index) = candidates
+        .iter()
+        .find(|index| **index > app.selected)
+        .or_else(|| candidates.first())
+    {
+        return Jump::To(*index);
+    }
+    let hidden = app
+        .launching
+        .iter()
+        .chain(app.snapshot.runtimes.iter())
+        .filter(|runtime| app.row_state_of(runtime).kind == StateKind::NeedsYou)
+        .count();
+    if hidden > 0 {
+        Jump::HiddenByFilter(hidden)
+    } else {
+        Jump::NoneWaiting
+    }
+}
+
+/// Where the shown registry rows come from (STEP3-SPEC §7.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DataSource {
+    /// Nothing read yet and no cache.
+    #[default]
+    None,
+    /// The saved snapshot of an earlier run.
+    Cached { saved_at: f64 },
+    /// The last background refresh that finished.
+    Fresh { at: Instant },
+}
+
+impl DataSource {
+    pub const fn is_fresh(self) -> bool {
+        matches!(self, Self::Fresh { .. })
+    }
+}
+
+/// Data is late after this long without a finished refresh.
+pub const DATA_LATE: Duration = Duration::from_secs(3);
+
+/// `Ns` under a minute, else the row-age units.
+pub fn short_age(seconds: f64) -> String {
+    let seconds = seconds.max(0.0);
+    if seconds < 60.0 {
+        format!("{}s", seconds as u64)
+    } else {
+        crate::ui::age(seconds, 0.0)
+    }
+}
+
+/// The age shown by the `data Ns` badge, or `None` while data is on time
+/// (STEP3-SPEC §7.2).
+pub fn data_age(data: DataSource, now: Instant, wall_now: f64) -> Option<String> {
+    match data {
+        DataSource::None => None,
+        DataSource::Cached { saved_at } => Some(short_age(wall_now - saved_at)),
+        DataSource::Fresh { at } => {
+            let late = now.saturating_duration_since(at);
+            (late >= DATA_LATE).then(|| short_age(late.as_secs_f64()))
+        }
+    }
+}
+
+/// Slowest-of-the-last-minute timings for Health (STEP3-SPEC §7.3).
+#[derive(Clone, Debug, Default)]
+pub struct LatencyWindow {
+    samples: VecDeque<(Instant, Duration)>,
+}
+
+impl LatencyWindow {
+    pub const CAPACITY: usize = 128;
+    pub const SPAN: Duration = Duration::from_secs(60);
+
+    pub fn push(&mut self, at: Instant, took: Duration) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(seen, _)| at.saturating_duration_since(*seen) > Self::SPAN)
+        {
+            self.samples.pop_front();
+        }
+        if self.samples.len() >= Self::CAPACITY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((at, took));
+    }
+
+    pub fn slowest(&self, now: Instant) -> Option<Duration> {
+        self.samples
+            .iter()
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= Self::SPAN)
+            .map(|(_, took)| *took)
+            .max()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+}
+
+/// Counters Health shows. Updated on events, never sampled on a timer.
+#[derive(Clone, Debug, Default)]
+pub struct HealthCounters {
+    /// Event read to `send_text` returned.
+    pub key_to_pane: LatencyWindow,
+    /// `terminal.draw` duration.
+    pub frame: LatencyWindow,
+    /// Keys AGK could not deliver.
+    pub dropped_keys: u64,
+    /// Consecutive failed registry refreshes.
+    pub refresh_failures: u32,
+    /// When AGK last recovered from a lost RMUX connection.
+    pub recovered_at: Option<Instant>,
+}
+
+/// A new needs-you to ring for: the display names, in list order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Alert {
+    pub names: Vec<String>,
+}
+
 /// Header counts, cached when a snapshot arrives and never recomputed per
 /// draw.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -780,6 +1052,24 @@ pub struct App {
     pub host_label: String,
     /// Fixed clock (unix seconds) for tests; `None` reads the real time.
     pub clock: Option<f64>,
+    /// Local seen marks by runtime id, applied at once (STEP3-SPEC §3.2).
+    pub seen: HashMap<String, f64>,
+    /// Last time AGK delivered a key to a session, by RMUX name.
+    pub input_at: HashMap<String, f64>,
+    /// Questions answered here (runtime id, answer time) whose runtime.db
+    /// clear the event loop has not queued yet (§3.2).
+    pub answered: Vec<(String, f64)>,
+    /// `signal.at` already alerted, by runtime id (§6.3).
+    pub alerted: HashMap<String, f64>,
+    /// False until the first fresh snapshot seeded `alerted`.
+    pub alerts_seeded: bool,
+    /// Where the shown rows come from, for the `data Ns` badge (§7).
+    pub data: DataSource,
+    pub health: HealthCounters,
+    /// Last key or mouse event that reached AGK: "the person is present".
+    pub last_user_input: Option<Instant>,
+    /// The selected session and since when, for the seen dwell (§5.2).
+    pub dwell: Option<(String, Instant)>,
     last_session: Option<String>,
 }
 
@@ -839,6 +1129,15 @@ impl App {
             pending_marks: HashMap::new(),
             host_label,
             clock: None,
+            seen: HashMap::new(),
+            input_at: HashMap::new(),
+            answered: Vec::new(),
+            alerted: HashMap::new(),
+            alerts_seeded: false,
+            data: DataSource::None,
+            health: HealthCounters::default(),
+            last_user_input: None,
+            dwell: None,
             last_session: None,
         }
     }
@@ -852,7 +1151,8 @@ impl App {
         })
     }
 
-    /// The row state, with in-memory pending states taking precedence.
+    /// The row state: in-memory pending states first, then a provider
+    /// signal, then the RMUX status.
     pub fn row_state_of(&self, runtime: &RuntimeRecord) -> RowState {
         if let Some(mark) = self.pending_marks.get(&runtime.name) {
             return RowState {
@@ -860,7 +1160,138 @@ impl App {
                 word: mark.word.to_owned(),
             };
         }
-        row_state(runtime)
+        self.signal_state_of(runtime)
+            .unwrap_or_else(|| row_state(runtime))
+    }
+
+    /// `signal_state` with this instance's seen and input marks.
+    pub fn signal_state_of(&self, runtime: &RuntimeRecord) -> Option<RowState> {
+        runtime.signal.as_ref()?;
+        signal_state(runtime, self.seen_at_of(runtime), self.input_at_of(runtime))
+    }
+
+    /// The newer of the shared and the local seen mark.
+    pub fn seen_at_of(&self, runtime: &RuntimeRecord) -> f64 {
+        runtime
+            .seen_at
+            .unwrap_or(0.0)
+            .max(self.seen.get(&runtime.id).copied().unwrap_or(0.0))
+    }
+
+    pub fn input_at_of(&self, runtime: &RuntimeRecord) -> f64 {
+        self.input_at
+            .get(&runtime.rmux_session)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Header counts from the classifier, pending marks excluded. Cached
+    /// in `counts`; drawing never recomputes them.
+    pub fn recount(&self) -> Counts {
+        let mut counts = Counts::default();
+        for runtime in &self.snapshot.runtimes {
+            let kind = self
+                .signal_state_of(runtime)
+                .map_or_else(|| row_state(runtime).kind, |state| state.kind);
+            match kind {
+                StateKind::NeedsYou => counts.needs_you += 1,
+                StateKind::Working => counts.working += 1,
+                StateKind::Idle => counts.idle += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+
+    /// Marks a session seen now (§5.2). Returns the mark to persist when it
+    /// changes what the row shows: only a signal newer than the session's
+    /// seen mark makes a write worth it.
+    pub fn mark_seen(&mut self, id: &str) -> Option<(String, f64)> {
+        let now = self.now();
+        let runtime = self
+            .snapshot
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == id)?;
+        let signal_at = runtime.signal.as_ref()?.at;
+        if signal_at <= self.seen_at_of(runtime) {
+            return None;
+        }
+        let at = now.max(signal_at);
+        self.seen.insert(id.to_owned(), at);
+        self.counts = self.recount();
+        self.generation = self.generation.wrapping_add(1);
+        Some((id.to_owned(), at))
+    }
+
+    /// Records that AGK delivered a key to `rmux_session` (§3.2). Returns
+    /// true when that changes a row: an open question answered here. The
+    /// first key after a `waiting` question also queues its runtime.db
+    /// clear in `answered`, so the answer outlives this instance.
+    pub fn note_input(&mut self, rmux_session: &str) -> bool {
+        let now = self.now();
+        let before = self.input_at.insert(rmux_session.to_owned(), now);
+        let mut changes = false;
+        for runtime in &self.snapshot.runtimes {
+            if runtime.rmux_session != rmux_session {
+                continue;
+            }
+            let Some(signal) = runtime.signal.as_ref() else {
+                continue;
+            };
+            if signal.at < before.unwrap_or(0.0) {
+                continue;
+            }
+            changes = true;
+            if signal.state == SignalState::Waiting && runtime.live && signal.at <= now {
+                self.answered.push((runtime.id.clone(), now));
+            }
+        }
+        if changes {
+            self.counts = self.recount();
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changes
+    }
+
+    /// Records new needs-you rows in `alerted` and returns the alert to
+    /// give, if any (§6.3). The first fresh snapshot, and any snapshot
+    /// before it, only seeds; the TYPING session never alerts; the mode
+    /// only decides whether the result is used.
+    pub fn collect_alerts(&mut self) -> Option<Alert> {
+        let typing = (self.mode == Mode::Terminal)
+            .then(|| self.current_session().map(|runtime| runtime.id.clone()))
+            .flatten();
+        let mut names = Vec::new();
+        let mut due = Vec::new();
+        for runtime in &self.snapshot.runtimes {
+            let Some(signal) = runtime.signal.as_ref() else {
+                continue;
+            };
+            if self.row_state_of(runtime).kind != StateKind::NeedsYou {
+                continue;
+            }
+            if self
+                .alerted
+                .get(&runtime.id)
+                .is_some_and(|alerted| *alerted >= signal.at)
+            {
+                continue;
+            }
+            due.push((runtime.id.clone(), signal.at));
+            if typing.as_deref() != Some(runtime.id.as_str()) {
+                names.push(runtime.display_name().to_owned());
+            }
+        }
+        self.alerted.extend(due);
+        let seeding = !self.alerts_seeded || !self.data.is_fresh();
+        if self.data.is_fresh() {
+            self.alerts_seeded = true;
+        }
+        if seeding || names.is_empty() || self.preferences.alert == AlertMode::Off {
+            return None;
+        }
+        Some(Alert { names })
     }
 
     /// Marks a session with an in-memory pending state.
@@ -1015,7 +1446,7 @@ impl App {
         self.launching
             .retain(|placeholder| !landed.iter().any(|(id, _)| *id == placeholder.id));
         self.snapshot = snapshot;
-        self.counts = count_states(&self.snapshot.runtimes);
+        self.counts = self.recount();
         if let Some(library) = self.library.as_mut() {
             attach_agent_state(&mut library.agents, &self.snapshot.runtimes);
         }
@@ -1363,9 +1794,10 @@ impl App {
     /// selection kept by key.
     pub fn set_library(&mut self, mut library: LibrarySnapshot) {
         attach_agent_state(&mut library.agents, &self.snapshot.runtimes);
+        let now = self.now();
         library.mcp_servers.sort_by(|left, right| {
-            mcp_rank(left)
-                .cmp(&mcp_rank(right))
+            mcp_rank(left, now)
+                .cmp(&mcp_rank(right, now))
                 .then_with(|| left.name.cmp(&right.name))
         });
         let identity = self.current_key();
@@ -1434,6 +1866,9 @@ impl App {
                 created_at: now,
                 last_activity: now,
                 archived_at: None,
+                signal: None,
+                seen_at: None,
+                signal_stamp: None,
                 tokens: 0,
                 model_usage: Vec::new(),
                 managed: false,
@@ -1657,6 +2092,12 @@ impl App {
             SettingsRow::Preview => &["Beside the list", "Off"],
             SettingsRow::WhileTyping => &["Keep the list", "Hide the list"],
             SettingsRow::ResizeSession => &["Only while I type", "Never"],
+            SettingsRow::Alert => {
+                return AlertMode::ALL
+                    .iter()
+                    .map(|mode| mode.label().to_owned())
+                    .collect();
+            }
         };
         words.iter().map(|word| (*word).to_owned()).collect()
     }
@@ -1683,6 +2124,7 @@ impl App {
             SettingsRow::ResizeSession => {
                 usize::from(preferences.resize_session == ResizePolicy::Never)
             }
+            SettingsRow::Alert => preferences.alert.index(),
             SettingsRow::Agents => state.agent.min(SessionKind::ALL.len() - 1),
         }
     }
@@ -1723,6 +2165,7 @@ impl App {
                     ResizePolicy::Typing
                 };
             }
+            SettingsRow::Alert => self.preferences.alert = AlertMode::ALL[index],
             SettingsRow::Agents => state.agent = index,
         }
     }
@@ -2031,19 +2474,6 @@ fn order_runtimes(runtimes: &mut [RuntimeRecord], order: SessionOrder) {
     }
 }
 
-fn count_states(runtimes: &[RuntimeRecord]) -> Counts {
-    let mut counts = Counts::default();
-    for runtime in runtimes {
-        match row_state(runtime).kind {
-            StateKind::NeedsYou => counts.needs_you += 1,
-            StateKind::Working => counts.working += 1,
-            StateKind::Idle => counts.idle += 1,
-            _ => {}
-        }
-    }
-    counts
-}
-
 /// The header host label: tui.conf `host_label`, then `AGK_HOST_LABEL`,
 /// then the short hostname.
 pub fn resolve_host_label(
@@ -2119,6 +2549,9 @@ mod tests {
     fn runtime(name: &str) -> RuntimeRecord {
         RuntimeRecord {
             archived_at: None,
+            signal: None,
+            seen_at: None,
+            signal_stamp: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -2179,6 +2612,216 @@ mod tests {
             assignments: vec!["profile:mission".into()],
             available: true,
         }
+    }
+
+    fn signalled(name: &str, state: SignalState, reason: &str, at: f64) -> RuntimeRecord {
+        let mut runtime = runtime(name);
+        runtime.kind = "claude".into();
+        runtime.signal = Some(crate::data::Signal {
+            state,
+            reason: reason.into(),
+            at,
+            source: "claude".into(),
+        });
+        runtime
+    }
+
+    fn word(state: Option<RowState>) -> Option<(StateKind, String)> {
+        state.map(|state| (state.kind, state.word))
+    }
+
+    #[test]
+    fn waiting_needs_you_until_answered_here_or_cleared() {
+        let ask = signalled("a", SignalState::Waiting, "allow Bash(git push)?", 100.0);
+        let asks = Some((
+            StateKind::NeedsYou,
+            "asks: allow Bash(git push)?".to_owned(),
+        ));
+        // Seen does not answer a question; only input after it does.
+        assert_eq!(word(signal_state(&ask, 0.0, 0.0)), asks);
+        assert_eq!(word(signal_state(&ask, 500.0, 0.0)), asks);
+        assert_eq!(word(signal_state(&ask, 0.0, 99.0)), asks);
+        assert_eq!(word(signal_state(&ask, 0.0, 100.0)), asks);
+        assert_eq!(signal_state(&ask, 0.0, 101.0), None);
+        // Cleared by the hook: no signal, the RMUX status shows.
+        let mut cleared = ask.clone();
+        cleared.signal = None;
+        assert_eq!(signal_state(&cleared, 0.0, 0.0), None);
+        let mut app = app();
+        app.snapshot.runtimes = vec![cleared];
+        assert_eq!(
+            app.row_state_of(&app.snapshot.runtimes[0]).kind,
+            StateKind::Working
+        );
+    }
+
+    #[test]
+    fn the_first_key_after_a_question_queues_its_runtime_db_clear() {
+        let mut app = app();
+        app.clock = Some(150.0);
+        let ask = signalled("a", SignalState::Waiting, "allow Bash(git push)?", 100.0);
+        let done = signalled("b", SignalState::Attention, "done", 100.0);
+        let (ask_session, done_session) = (ask.rmux_session.clone(), done.rmux_session.clone());
+        let ask_id = ask.id.clone();
+        app.snapshot.runtimes = vec![ask, done];
+        assert!(app.note_input(&ask_session));
+        assert_eq!(app.answered, vec![(ask_id, 150.0)]);
+        // Later keys to the same question queue nothing more.
+        app.answered.clear();
+        app.clock = Some(160.0);
+        app.note_input(&ask_session);
+        assert!(app.answered.is_empty());
+        // A turn end is read, not answered: no clear.
+        app.note_input(&done_session);
+        assert!(app.answered.is_empty());
+    }
+
+    #[test]
+    fn attention_is_needs_you_until_seen_then_your_turn() {
+        let done = signalled("a", SignalState::Attention, "done", 100.0);
+        assert_eq!(
+            word(signal_state(&done, 0.0, 0.0)),
+            Some((StateKind::NeedsYou, "done, unread".into()))
+        );
+        assert_eq!(
+            word(signal_state(&done, 100.0, 0.0)),
+            Some((StateKind::Idle, "your turn".into()))
+        );
+        assert_eq!(
+            word(signal_state(&done, 0.0, 150.0)),
+            Some((StateKind::Idle, "your turn".into()))
+        );
+        let tasks = signalled("b", SignalState::Attention, "done · 2 tasks running", 100.0);
+        assert_eq!(
+            word(signal_state(&tasks, 0.0, 0.0)),
+            Some((StateKind::NeedsYou, "done · 2 tasks running, unread".into()))
+        );
+        assert_eq!(
+            word(signal_state(&tasks, 200.0, 0.0)),
+            Some((StateKind::Idle, "your turn · 2 tasks running".into()))
+        );
+        let failed = signalled("c", SignalState::Attention, "failed: rate limit", 100.0);
+        assert_eq!(
+            word(signal_state(&failed, 0.0, 0.0)),
+            Some((StateKind::NeedsYou, "failed: rate limit, unread".into()))
+        );
+        assert_eq!(
+            word(signal_state(&failed, 300.0, 0.0)),
+            Some((StateKind::Failed, "failed: rate limit".into()))
+        );
+        // An empty reason reads as done.
+        let bare = signalled("d", SignalState::Attention, "", 100.0);
+        assert_eq!(
+            word(signal_state(&bare, 0.0, 0.0)),
+            Some((StateKind::NeedsYou, "done, unread".into()))
+        );
+    }
+
+    #[test]
+    fn signals_on_sessions_that_are_not_live_are_ignored() {
+        let mut dead = signalled("a", SignalState::Waiting, "allow a tool?", 100.0);
+        dead.live = false;
+        dead.status = "exited".into();
+        assert_eq!(signal_state(&dead, 0.0, 0.0), None);
+        let mut archived = signalled("b", SignalState::Attention, "done", 100.0);
+        archived.archived_at = Some(200.0);
+        assert_eq!(signal_state(&archived, 0.0, 0.0), None);
+        let mut app = app();
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![dead, archived],
+            ..RegistrySnapshot::default()
+        });
+        assert_eq!(app.counts.needs_you, 0);
+        assert_eq!(
+            app.row_state_of(&app.snapshot.runtimes[0]).kind,
+            StateKind::Ended
+        );
+    }
+
+    #[test]
+    fn header_counts_follow_signals_seen_marks_and_input() {
+        let mut app = app();
+        app.clock = Some(1_000.0);
+        let mut quiet = runtime("quiet");
+        quiet.status = "idle".into();
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![
+                signalled("ask", SignalState::Waiting, "allow a tool?", 900.0),
+                signalled("done", SignalState::Attention, "done", 950.0),
+                quiet,
+            ],
+            ..RegistrySnapshot::default()
+        });
+        assert_eq!(app.counts.needs_you, 2);
+        assert_eq!(app.counts.idle, 1);
+
+        // A seen mark reads the turn end: needs-you down, idle up.
+        let generation = app.generation;
+        assert_eq!(
+            app.mark_seen("runtime-done"),
+            Some(("runtime-done".into(), 1_000.0))
+        );
+        assert_eq!(app.counts.needs_you, 1);
+        assert_eq!(app.counts.idle, 2);
+        assert_ne!(app.generation, generation);
+        // Marking again changes nothing and writes nothing.
+        assert_eq!(app.mark_seen("runtime-done"), None);
+        // A session without a signal never needs a write.
+        assert_eq!(app.mark_seen("runtime-quiet"), None);
+
+        // Input answers the question.
+        app.clock = Some(1_001.0);
+        assert!(app.note_input("ask"));
+        assert_eq!(app.counts.needs_you, 0);
+        // More input to the same session changes no row.
+        app.clock = Some(1_002.0);
+        assert!(!app.note_input("ask"));
+
+        // A refresh with a newer question brings it back.
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![
+                signalled("ask", SignalState::Waiting, "allow Bash(ls)?", 1_005.0),
+                signalled("done", SignalState::Attention, "done", 950.0),
+            ],
+            ..RegistrySnapshot::default()
+        });
+        assert_eq!(app.counts.needs_you, 1);
+        assert_eq!(app.counts, app.recount());
+    }
+
+    #[test]
+    fn latency_windows_keep_the_slowest_of_the_last_minute() {
+        let start = Instant::now();
+        let mut window = LatencyWindow::default();
+        assert_eq!(window.slowest(start), None);
+        window.push(start, Duration::from_millis(40));
+        window.push(start + Duration::from_secs(10), Duration::from_millis(4));
+        assert_eq!(
+            window.slowest(start + Duration::from_secs(20)),
+            Some(Duration::from_millis(40))
+        );
+        // The slow sample expires after a minute.
+        assert_eq!(
+            window.slowest(start + Duration::from_secs(65)),
+            Some(Duration::from_millis(4))
+        );
+        assert_eq!(window.slowest(start + Duration::from_secs(200)), None);
+        // A push drops samples older than the span.
+        window.push(start + Duration::from_secs(120), Duration::from_millis(9));
+        assert_eq!(window.len(), 1);
+        // Capacity is bounded.
+        let later = start + Duration::from_secs(300);
+        for index in 0..(LatencyWindow::CAPACITY as u64 + 50) {
+            window.push(
+                later + Duration::from_millis(index),
+                Duration::from_millis(index),
+            );
+        }
+        assert_eq!(window.len(), LatencyWindow::CAPACITY);
+        assert_eq!(
+            window.slowest(later + Duration::from_secs(1)),
+            Some(Duration::from_millis(LatencyWindow::CAPACITY as u64 + 49))
+        );
     }
 
     #[test]
@@ -2369,6 +3012,9 @@ mod session_order_tests {
     fn timed(name: &str, created_at: f64, last_activity: f64) -> RuntimeRecord {
         RuntimeRecord {
             archived_at: None,
+            signal: None,
+            seen_at: None,
+            signal_stamp: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,

@@ -1270,8 +1270,17 @@ impl Theme {
             palette.surface_alt = Color::Reset;
         }
         let depth = mode.depth(terminal.depth);
+        let mut palette = palette.mapped(|color| downgrade(color, depth));
+        // Amber marks a state (◆ needs you, `data Ns`) and red a failure.
+        // Light themes' dark amber lands on ANSI red; keep them apart.
+        if depth == ColorDepth::Ansi16 && palette.warning == palette.error {
+            palette.warning = match palette.error {
+                Color::LightRed => Color::LightYellow,
+                _ => Color::Yellow,
+            };
+        }
         ResolvedPalette {
-            palette: palette.mapped(|color| downgrade(color, depth)),
+            palette,
             paints_background,
             adapted: mismatch,
             depth,
@@ -1303,6 +1312,8 @@ pub struct Preferences {
     pub row_lines: RowLines,
     /// When AGK may resize a session's RMUX window.
     pub resize_session: ResizePolicy,
+    /// What AGK does when a session starts needing you (STEP3-SPEC §6).
+    pub alert: AlertMode,
 }
 
 /// The agent keys `last_agent` accepts.
@@ -1357,6 +1368,45 @@ impl ResizePolicy {
     }
 }
 
+/// The alert on a new needs-you signal; off by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AlertMode {
+    #[default]
+    Off,
+    Bell,
+    Notification,
+}
+
+impl AlertMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Bell, Self::Notification];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bell => "bell",
+            Self::Notification => "notification",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Bell => "Bell",
+            Self::Notification => "Notification",
+        }
+    }
+
+    pub fn from_slug(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.slug().eq_ignore_ascii_case(value.trim()))
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0)
+    }
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -1371,6 +1421,7 @@ impl Default for Preferences {
             last_agent: None,
             row_lines: RowLines::default(),
             resize_session: ResizePolicy::default(),
+            alert: AlertMode::default(),
         }
     }
 }
@@ -1435,6 +1486,9 @@ impl Preferences {
         }
         if self.resize_session != ResizePolicy::default() {
             contents.push_str(&format!("resize_session={}\n", self.resize_session.slug()));
+        }
+        if self.alert != AlertMode::default() {
+            contents.push_str(&format!("alert={}\n", self.alert.slug()));
         }
         for index in 0..CustomColors::LEN {
             contents.push_str(&format!(
@@ -1510,6 +1564,11 @@ impl Preferences {
                     "never" => preferences.resize_session = ResizePolicy::Never,
                     _ => {}
                 },
+                "alert" => {
+                    if let Some(mode) = AlertMode::from_slug(value) {
+                        preferences.alert = mode;
+                    }
+                }
                 "refresh_ms" => {
                     if let Ok(refresh_ms) = value.parse::<u64>()
                         && refresh_ms > 0
@@ -1676,7 +1735,49 @@ mod tests {
         );
         assert!(contents.contains("host_label=OLED"), "{contents}");
 
-        assert_eq!(Preferences::load_from(path).unwrap(), expected);
+        assert_eq!(Preferences::load_from(&path).unwrap(), expected);
+        // Step 3: a saved midnight theme with a bell alert round-trips.
+        fs::write(&path, "theme=midnight\nalert=bell\n").unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(
+            (loaded.theme, loaded.alert),
+            (Theme::Midnight, AlertMode::Bell)
+        );
+        loaded.save_to(&path).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("theme=midnight"), "{contents}");
+        assert!(contents.contains("alert=bell"), "{contents}");
+        assert_eq!(Preferences::load_from(&path).unwrap(), loaded);
+    }
+
+    #[test]
+    fn alerts_are_off_by_default_and_round_trip_in_tui_conf() {
+        let directory = TestDirectory::new();
+        let path = directory.config();
+        assert_eq!(Preferences::default().alert, AlertMode::Off);
+        Preferences::default().save_to(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("alert"));
+        for (text, mode) in [
+            ("alert=off", AlertMode::Off),
+            ("alert=Bell", AlertMode::Bell),
+            ("alert=NOTIFICATION", AlertMode::Notification),
+            ("alert=siren", AlertMode::Off),
+            ("alert=", AlertMode::Off),
+        ] {
+            fs::write(&path, format!("{text}\n")).unwrap();
+            assert_eq!(Preferences::load_from(&path).unwrap().alert, mode, "{text}");
+        }
+        let notification = Preferences {
+            alert: AlertMode::Notification,
+            ..Preferences::default()
+        };
+        notification.save_to(&path).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("alert=notification")
+        );
+        assert_eq!(Preferences::load_from(&path).unwrap(), notification);
     }
 
     #[test]
@@ -1697,6 +1798,7 @@ mod tests {
         assert!(!contents.contains("last_agent"), "{contents}");
         assert!(!contents.contains("row_lines"), "{contents}");
         assert!(!contents.contains("resize_session"), "{contents}");
+        assert!(!contents.contains("alert"), "{contents}");
         // Unknown agent keys are ignored.
         fs::write(&path, "last_agent=gemini\nrow_lines=7\n").unwrap();
         let loaded = Preferences::load_from(&path).unwrap();
@@ -2119,6 +2221,23 @@ mod tests {
             downgrade(Color::Rgb(0, 0, 0), ColorDepth::Ansi16),
             Color::Black
         );
+    }
+
+    #[test]
+    fn sixteen_color_warning_never_shares_the_error_color() {
+        for background in [(16, 16, 20), (246, 245, 243)] {
+            let mut profile = terminal(background);
+            profile.depth = ColorDepth::Ansi16;
+            for theme in Theme::ALL {
+                let palette = theme
+                    .resolve(CustomColors::default(), profile, ColorMode::Ansi16)
+                    .palette;
+                assert_ne!(
+                    palette.warning, palette.error,
+                    "{theme:?} on {background:?}"
+                );
+            }
+        }
     }
 
     #[test]

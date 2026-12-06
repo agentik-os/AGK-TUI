@@ -1,0 +1,27 @@
+ agk   Sessions ›                 ◆ 1  ● 4  ○ 3
+
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  Settings                                  │
+ │  Appearance                                │
+ │    Theme                                   │
+ │      Auto  Dark  Light  Custom…  Midnight  │
+ │      Deep blue control room with cool      │
+ │      electric highlights. · 14 older       │
+ │      themes stay in ctrl-p                 │
+ │    Rows                                    │
+ │      Two lines  One line                   │
+ │    Colour depth                            │
+ │      Auto  24-bit  256  16                 │
+ │                                            │
+ │  Sessions                                  │
+ │    List order                              │
+ │      Fixed  By activity                    │
+ │    Preview                                 │
+ │      Beside the list  Off                  │
+ │    While typing                            │
+ │      Keep the list  Hide the list          │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change   ⏎ save   esc revert

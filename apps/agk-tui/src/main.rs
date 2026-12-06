@@ -7,6 +7,7 @@ mod layout;
 mod model;
 mod paste;
 mod selection;
+mod snapshot_cache;
 mod system_info;
 mod terminal;
 mod theme;
@@ -42,7 +43,9 @@ use crossterm::{
 use data::RegistryClient;
 use input::Action;
 use jobs::{JobKind, JobOutcome, Jobs, PendingPrompt, PromptDue};
-use model::{App, Density, Focus, Mode, Overlay, SessionKind, SessionTarget, View, density};
+use model::{
+    App, DataSource, Density, Focus, Mode, Overlay, SessionKind, SessionTarget, View, density,
+};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_rmux::PaneState;
 use rmux_sdk::{Pane, PaneCursor, PaneId, PaneSnapshot, Rmux};
@@ -153,6 +156,16 @@ fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
             {
                 app.refresh_launcher_name(&mut state);
                 app.overlay = Overlay::Launcher(state);
+            }
+        }
+        // Seen marks and snapshot saves are quiet: the local state is
+        // already right, a failure is only logged.
+        (
+            JobKind::MarkSeen { .. } | JobKind::SaveSnapshot { .. } | JobKind::ClearAnswered { .. },
+            JobOutcome::Quiet(result),
+        ) => {
+            if let Err(error) = result {
+                log_event(&format!("background write failed: {error}"));
             }
         }
         (JobKind::SavePreferences { .. }, JobOutcome::Saved(result)) => match result {
@@ -336,8 +349,11 @@ fn run_job(kind: &JobKind, registry: &RegistryClient) -> JobOutcome {
                 .load_archived()
                 .map_err(|error| format!("{error:#}")),
         ),
-        // Saves run through `Jobs::save`.
+        // Saves and seen marks run through `Jobs`.
         JobKind::SavePreferences { .. } => JobOutcome::Saved(Ok(())),
+        JobKind::MarkSeen { .. } | JobKind::SaveSnapshot { .. } | JobKind::ClearAnswered { .. } => {
+            JobOutcome::Quiet(Ok(()))
+        }
     }
 }
 
@@ -361,12 +377,27 @@ async fn main() -> Result<()> {
         ),
     };
     let registry = Arc::new(RegistryClient::discover(environment.clone()));
+    // The instant first frame (STEP3-SPEC §8): the saved snapshot is read
+    // before the screen exists, a few milliseconds; the registry is read in
+    // the background once the loop runs.
+    let cache_path = snapshot_path(&environment);
+    let cached = cache_path.as_deref().and_then(|path| {
+        match snapshot_cache::load(path, &environment, unix_now()) {
+            Ok(cached) => cached,
+            Err(error) => {
+                log_event(&format!("snapshot cache ignored: {error}"));
+                None
+            }
+        }
+    });
     let mut rmux = connect_rmux().await?;
 
     let mut app = App::new(preferences);
     app.current_rmux_session = current_rmux_session();
     app.status = preference_warning;
-    refresh(&rmux, &registry, &mut app).await?;
+    if let Some(cached) = cached {
+        apply_cached_snapshot(&mut app, cached);
+    }
 
     enable_raw_mode().context("enable terminal raw mode")?;
     let _restore = RestoreTerminal;
@@ -394,6 +425,7 @@ async fn main() -> Result<()> {
             return Err(error.context("AGK could not recover; see ~/.agentik/logs/agk-tui.log"));
         }
         app.status = Some(format!("Recovered · {error:#}"));
+        app.health.recovered_at = Some(Instant::now());
         app.selection = None;
         tokio::time::sleep(Duration::from_millis(400)).await;
         match connect_rmux().await {
@@ -527,20 +559,122 @@ fn unix_now() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
-async fn refresh(rmux: &Rmux, registry: &RegistryClient, app: &mut App) -> Result<()> {
-    let live_names = rmux
-        .list_sessions()
-        .await
-        .context("list RMUX sessions")?
-        .into_iter()
-        .map(|name| name.as_ref().to_owned())
-        .collect::<Vec<_>>();
-    let mut snapshot = registry.load(&live_names);
-    // Without fresh facts the modes are unknown, which reads as "plain pane".
-    app.pane_facts = pane_facts().unwrap_or_default();
-    data::apply_pane_facts(&mut snapshot, &app.pane_facts, unix_now());
-    app.set_snapshot(snapshot);
-    Ok(())
+/// `~/.agentik/agk-tui/snapshot-{environment}.json`, when HOME is known.
+fn snapshot_path(environment: &str) -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| snapshot_cache::path_for(std::path::Path::new(&home), environment))
+}
+
+/// Shows a saved snapshot as the first frame: its rows, its selection and
+/// its age. Session actions wait for the first fresh read (§8.3).
+fn apply_cached_snapshot(app: &mut App, cached: snapshot_cache::CachedSnapshot) {
+    app.selected_id = cached.selected_id.clone();
+    app.set_snapshot(cached.snapshot);
+    let index = cached
+        .selected_id
+        .and_then(|id| app.filtered_sessions().position(|runtime| runtime.id == id));
+    if let Some(index) = index {
+        app.select_index(index);
+    }
+    app.data = DataSource::Cached {
+        saved_at: cached.saved_at,
+    };
+}
+
+/// The startup plan, in order (F5): nothing reads the registry before the
+/// first frame is drawn. `main` follows it; the test pins it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupStep {
+    LoadPreferences,
+    LoadCachedSnapshot,
+    ConnectRmux,
+    EnterScreen,
+    FirstDraw,
+    /// The first background registry read, on the first loop pass.
+    BackgroundRefresh,
+}
+
+#[cfg(test)]
+const fn startup_steps() -> [StartupStep; 6] {
+    [
+        StartupStep::LoadPreferences,
+        StartupStep::LoadCachedSnapshot,
+        StartupStep::ConnectRmux,
+        StartupStep::EnterScreen,
+        StartupStep::FirstDraw,
+        StartupStep::BackgroundRefresh,
+    ]
+}
+
+/// True when the event loop starts with a registry refresh requested.
+const INITIAL_REFRESH_REQUESTED: bool = true;
+
+/// The snapshot to save after a refresh, with the current selection.
+fn snapshot_to_save(app: &App, environment: &str, now: f64) -> snapshot_cache::CachedSnapshot {
+    snapshot_cache::CachedSnapshot::new(
+        &app.snapshot,
+        environment,
+        &app.host_label,
+        app.selected_id.clone(),
+        now,
+    )
+}
+
+/// Health and the input mark after a send (§3.2, §7.3): a delivered send
+/// records its key-to-pane time and marks the session as answered here; an
+/// undelivered one counts its keys as dropped.
+fn record_send(app: &mut App, session: &str, delivered: bool, keys: u64, read_at: Instant) {
+    let now = Instant::now();
+    if delivered {
+        app.health
+            .key_to_pane
+            .push(now, now.saturating_duration_since(read_at));
+        app.note_input(session);
+    } else {
+        app.health.dropped_keys = app.health.dropped_keys.saturating_add(keys);
+        app.status = Some("Provider pane is not ready; that input was not delivered".into());
+    }
+}
+
+/// How long the selection must rest on a row, with the person present,
+/// before an unread turn end counts as read (§5.2).
+const SEEN_DWELL: Duration = Duration::from_secs(2);
+/// "Present": a key or mouse event reached AGK this recently.
+const PRESENT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The session to mark seen now, from in-memory state only (§5.2): the
+/// TYPING session, or the row the selection rested on for `SEEN_DWELL`
+/// with its preview visible while the person is present. Updates the dwell
+/// tracker.
+fn seen_due(app: &mut App, now: Instant, preview_visible: bool) -> Option<String> {
+    if app.view != View::Sessions {
+        app.dwell = None;
+        return None;
+    }
+    let id = app.current_session().map(|runtime| runtime.id.clone())?;
+    if app.mode == Mode::Terminal {
+        app.dwell = None;
+        return Some(id);
+    }
+    match &app.dwell {
+        Some((dwelling, _)) if *dwelling == id => {}
+        _ => app.dwell = Some((id.clone(), now)),
+    }
+    let rested = app
+        .dwell
+        .as_ref()
+        .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= SEEN_DWELL);
+    let present = app
+        .last_user_input
+        .is_some_and(|at| now.saturating_duration_since(at) <= PRESENT_WINDOW);
+    (rested && present && preview_visible && !app.overlay.is_open()).then_some(id)
+}
+
+/// The badge redraw rule (§7.2): redraw only when its text changes.
+fn badge_changed(drawn: Option<&str>, current: Option<&str>) -> bool {
+    drawn != current
 }
 
 /// One cheap CLI call that tells what every session is really doing.
@@ -676,7 +810,9 @@ async fn run(
     let footer = FooterWorker::start();
     let mut footer_context: Option<FooterContext> = None;
     let mut last_refresh = Instant::now();
-    let mut refresh_requested = false;
+    // The first frame never waits for the registry: the first read starts
+    // on the first loop pass (§8.3).
+    let mut refresh_requested = INITIAL_REFRESH_REQUESTED;
     let mut refresh_job: Option<(Instant, tokio::task::JoinHandle<RefreshOutcome>)> = None;
     let mut manual_refresh_in_flight = false;
     // The screen is drawn only when something it shows has changed.
@@ -701,7 +837,31 @@ async fn run(
     // Row ages are whole minutes; one redraw when the minute turns keeps
     // them true on an idle screen without drawing on every tick.
     let mut drawn_minute = age_minute(unix_now());
-    let mut jobs = Jobs::default();
+    let environment = registry.environment.clone();
+    let runtime_db = registry.paths.runtime_db.clone();
+    let answered_db = runtime_db.clone();
+    let cache_path = snapshot_path(&environment);
+    let mut jobs = Jobs::default()
+        .with_writers(
+            Arc::new(move |id: &str, at: f64| {
+                data::write_seen(&runtime_db, id, at).map_err(|error| format!("{error:#}"))
+            }),
+            Arc::new(
+                move |cached: &snapshot_cache::CachedSnapshot| match &cache_path {
+                    Some(path) => {
+                        snapshot_cache::save(path, cached).map_err(|error| error.to_string())
+                    }
+                    None => Ok(()),
+                },
+            ),
+        )
+        .with_answered_writer(Arc::new(move |id: &str, at: f64| {
+            data::clear_answered(&answered_db, id, at).map_err(|error| format!("{error:#}"))
+        }));
+    // The `data Ns` badge text last drawn; it redraws only when it changes.
+    let mut drawn_badge: Option<String> = None;
+    // An alert waiting for the frame to be drawn first.
+    let mut pending_alert: Option<model::Alert> = None;
     let mut pending_prompt: Option<PendingPrompt> = None;
     let mut previous_view = app.view;
     let mut library_forced = false;
@@ -865,6 +1025,7 @@ async fn run(
             match job.await {
                 Ok(outcome) => {
                     refresh_failures = 0;
+                    app.data = DataSource::Fresh { at: Instant::now() };
                     if app.pane_facts != outcome.pane_facts {
                         app.pane_facts = outcome.pane_facts;
                         dirty = true;
@@ -873,8 +1034,16 @@ async fn run(
                         app.cwd_branches = outcome.branches;
                         dirty = true;
                     }
-                    if app.set_snapshot(outcome.snapshot) {
+                    let changed = app.set_snapshot(outcome.snapshot);
+                    if changed {
                         dirty = true;
+                    }
+                    if let Some(alert) = app.collect_alerts() {
+                        pending_alert = Some(alert);
+                    }
+                    if snapshot_cache::save_due(changed, jobs.last_snapshot_save, Instant::now()) {
+                        let cached = snapshot_to_save(app, &environment, unix_now());
+                        jobs.save_snapshot(app, cached);
                     }
                     let resolution = pending_session
                         .as_ref()
@@ -1060,6 +1229,24 @@ async fn run(
             preview_cache.clear();
             dirty = true;
         }
+        app.health.refresh_failures = refresh_failures;
+        // Seen marks: the TYPING session, or a rested selection (§5.2).
+        // In-memory only; the runtime.db write is a job.
+        let visible = preview_is_visible(app);
+        if let Some(id) = seen_due(app, Instant::now(), visible)
+            && let Some((id, at)) = app.mark_seen(&id)
+        {
+            jobs.mark_seen(app, id, at);
+            dirty = true;
+        }
+        // Questions answered through AGK: the runtime.db clear is a job.
+        for (id, at) in std::mem::take(&mut app.answered) {
+            jobs.clear_answered(app, id, at);
+        }
+        let badge = model::data_age(app.data, Instant::now(), unix_now());
+        if badge_changed(drawn_badge.as_deref(), badge.as_deref()) {
+            dirty = true;
+        }
         let minute = age_minute(unix_now());
         if minute != drawn_minute {
             drawn_minute = minute;
@@ -1070,6 +1257,7 @@ async fn run(
         }
         if needs_draw(dirty, grid_capture_pending, app.selecting()) {
             input::settle_palette(app);
+            let draw_started = Instant::now();
             let frame = terminal.draw(|frame| ui::draw(frame, app, preview_cache.view()))?;
             if grid_capture_pending || app.selecting() {
                 app.preview_grid = app
@@ -1077,7 +1265,16 @@ async fn run(
                     .map(|rect| ui::capture_preview_grid(frame.buffer, rect));
                 grid_capture_pending = false;
             }
+            let drawn_at = Instant::now();
+            app.health
+                .frame
+                .push(drawn_at, drawn_at.saturating_duration_since(draw_started));
+            drawn_badge = badge;
             dirty = false;
+        }
+        // An alert goes out after the frame, never inside `terminal.draw`.
+        if let Some(alert) = pending_alert.take() {
+            terminal::ring(app.preferences.alert, &alert.names);
         }
 
         if !input_pending && !event::poll(FRAME_TIME)? {
@@ -1090,6 +1287,12 @@ async fn run(
         while drain_started.elapsed() < INPUT_DRAIN_BUDGET && event::poll(Duration::ZERO)? {
             queued_events.push(event::read()?);
         }
+        if queued_events
+            .iter()
+            .any(|event| matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
+        {
+            app.last_user_input = Some(drain_started);
+        }
         if app.mode == Mode::Terminal && app.focus == Focus::Detail {
             // A drop or paste the host terminal typed instead of bracketing
             // reaches the provider as the paste it was (see burst.rs).
@@ -1099,7 +1302,7 @@ async fn run(
         let mut typed = String::new();
         for event in queued_events {
             if !typed.is_empty() && typed_character(&event).is_none() {
-                send_typed(rmux, app, &mut preview_cache, &mut typed).await;
+                send_typed(rmux, app, &mut preview_cache, &mut typed, drain_started).await;
             }
             if let Event::Mouse(mouse) = &event
                 && let Some(wheel) = program_wheel(app, mouse)
@@ -1195,7 +1398,15 @@ async fn run(
                         preview_refresh_requested = true;
                         continue;
                     }
-                    if send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await {
+                    let session = app
+                        .current_session()
+                        .map(|runtime| runtime.rmux_session.clone());
+                    let counts = matches!(event, Event::Key(_) | Event::Paste(_));
+                    let undelivered =
+                        send_terminal_event(rmux, app, &mut preview_cache, event.clone()).await;
+                    if let Some(session) = session.filter(|_| counts || undelivered) {
+                        record_send(app, &session, !undelivered, 1, drain_started);
+                    } else if undelivered {
                         app.status =
                             Some("Provider pane is not ready; that input was not delivered".into());
                     }
@@ -1269,6 +1480,7 @@ async fn run(
                 Action::None => {}
                 Action::Quit => {
                     jobs.flush_saves().await;
+                    save_snapshot_at_quit(app, &environment, &jobs).await;
                     break 'event_loop;
                 }
                 Action::Reload => {
@@ -1331,7 +1543,7 @@ async fn run(
             }
         }
         if !typed.is_empty() {
-            send_typed(rmux, app, &mut preview_cache, &mut typed).await;
+            send_typed(rmux, app, &mut preview_cache, &mut typed, drain_started).await;
         }
     }
     Ok(())
@@ -2669,23 +2881,45 @@ fn typed_character(event: &Event) -> Option<char> {
 
 /// Sends the characters typed since the last special key as one RPC, in
 /// order, then empties the buffer. One keystroke used to cost one round trip.
-async fn send_typed(rmux: &Rmux, app: &mut App, cache: &mut PreviewCache, typed: &mut String) {
+async fn send_typed(
+    rmux: &Rmux,
+    app: &mut App,
+    cache: &mut PreviewCache,
+    typed: &mut String,
+    read_at: Instant,
+) {
     let text = std::mem::take(typed);
     let Some(runtime) = app.current_session() else {
         return;
     };
     let session = runtime.rmux_session.clone();
+    let keys = text.chars().count() as u64;
     let Some(pane) = cached_primary_pane(rmux, &session, cache).await else {
-        if !live_input_target(&session).is_some_and(|target| send_cli_keys(&target, true, &[&text]))
-        {
-            app.status = Some("Provider pane is not ready; that input was not delivered".into());
-        }
+        let delivered = live_input_target(&session)
+            .is_some_and(|target| send_cli_keys(&target, true, &[&text]));
+        record_send(app, &session, delivered, keys, read_at);
         return;
     };
-    if pane.send_text(text).await.is_err() {
+    let delivered = pane.send_text(text).await.is_ok();
+    if !delivered {
         cache.invalidate_handle();
-        app.status = Some("Provider pane is not ready; that input was not delivered".into());
     }
+    record_send(app, &session, delivered, keys, read_at);
+}
+
+/// The snapshot save when AGK quits: bounded to 200 ms on the blocking
+/// pool, skipped if it does not finish (§8.2).
+async fn save_snapshot_at_quit(app: &App, environment: &str, jobs: &Jobs) {
+    if !app.data.is_fresh() {
+        return;
+    }
+    let cached = snapshot_to_save(app, environment, unix_now());
+    let writer = jobs.snapshot_writer();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::task::spawn_blocking(move || writer(&cached)),
+    )
+    .await;
 }
 
 async fn primary_pane(rmux: &Rmux, session_name: &str) -> Option<Pane> {
@@ -3433,6 +3667,9 @@ mod tests {
     fn runtime(name: &str, live: bool) -> RuntimeRecord {
         RuntimeRecord {
             archived_at: None,
+            signal: None,
+            seen_at: None,
+            signal_stamp: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -3807,6 +4044,7 @@ mod tests {
         app.set_library(data::LibrarySnapshot {
             mcp_servers: (0..32)
                 .map(|index| data::CapabilityRecord {
+                    report: None,
                     name: format!("server-{index:02}"),
                     sources: vec!["Claude".into()],
                     transport: "stdio".into(),
@@ -4564,6 +4802,472 @@ mod tests {
         snapshot.rows = 9;
         let cropped = crop_snapshot_to_height(snapshot, 2);
         assert_eq!(cropped.cells.len(), 4);
+    }
+
+    // ------------------------------------------------------- step 3
+
+    fn signalled(name: &str, state: data::SignalState, reason: &str, at: f64) -> RuntimeRecord {
+        let mut runtime = runtime(name, true);
+        runtime.kind = "claude".into();
+        runtime.signal = Some(data::Signal {
+            state,
+            reason: reason.into(),
+            at,
+            source: "claude".into(),
+        });
+        runtime
+    }
+
+    fn signal_app(runtimes: Vec<RuntimeRecord>) -> App {
+        let mut app = App::new(Preferences::default());
+        app.clock = Some(1_000.0);
+        app.set_snapshot(RegistrySnapshot {
+            runtimes,
+            signal_columns: true,
+            ..RegistrySnapshot::default()
+        });
+        app
+    }
+
+    type SeenLog = Arc<Mutex<Vec<(String, f64)>>>;
+
+    fn recording_jobs(delay: Duration) -> (Jobs, SeenLog) {
+        let seen: SeenLog = Arc::default();
+        let log = Arc::clone(&seen);
+        let jobs = test_jobs().with_writers(
+            Arc::new(move |id: &str, at: f64| {
+                std::thread::sleep(delay);
+                log.lock().unwrap().push((id.to_owned(), at));
+                Ok(())
+            }),
+            Arc::new(|_: &snapshot_cache::CachedSnapshot| Ok(())),
+        );
+        (jobs, seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn entering_typing_marks_the_session_seen_and_persists_it_off_the_loop() {
+        let mut app = signal_app(vec![signalled(
+            "stripe",
+            data::SignalState::Attention,
+            "done",
+            900.0,
+        )]);
+        assert_eq!(app.counts.needs_you, 1);
+        let (mut jobs, seen) = recording_jobs(Duration::from_millis(80));
+        app.select_index(0);
+        app.mode = Mode::Terminal;
+        let started = Instant::now();
+        let id = seen_due(&mut app, Instant::now(), true).expect("typing marks seen");
+        let (id, at) = app.mark_seen(&id).expect("a newer signal");
+        jobs.mark_seen(&mut app, id, at);
+        // The local mark is set at once; the write is a job, not awaited.
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "the loop waited"
+        );
+        assert_eq!(app.counts.needs_you, 0);
+        assert_eq!(
+            app.row_state_of(&app.snapshot.runtimes[0]).word,
+            "your turn"
+        );
+        assert!(jobs.any(|kind| matches!(kind, JobKind::MarkSeen { .. })));
+        assert!(seen.lock().unwrap().is_empty());
+        // A newer mark while the write runs is queued, then written.
+        jobs.mark_seen(&mut app, "runtime-stripe".into(), 1_200.0);
+        finish(&mut app, &mut jobs).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("runtime-stripe".to_owned(), 1_000.0),
+                ("runtime-stripe".to_owned(), 1_200.0)
+            ]
+        );
+        // Nothing new to read: no further mark.
+        assert_eq!(app.mark_seen("runtime-stripe"), None);
+    }
+
+    #[test]
+    fn selection_dwell_marks_seen_only_when_the_user_is_present() {
+        let mut app = signal_app(vec![signalled(
+            "stripe",
+            data::SignalState::Attention,
+            "done",
+            900.0,
+        )]);
+        app.select_index(0);
+        let start = Instant::now();
+        // Present: a key 5 s ago. The dwell starts on the first check.
+        app.last_user_input = Some(start);
+        assert_eq!(seen_due(&mut app, start, true), None);
+        assert_eq!(
+            seen_due(&mut app, start + Duration::from_millis(1_500), true),
+            None
+        );
+        assert_eq!(
+            seen_due(&mut app, start + SEEN_DWELL, true),
+            Some("runtime-stripe".into())
+        );
+        // Without a visible preview, nothing.
+        assert_eq!(seen_due(&mut app, start + SEEN_DWELL, false), None);
+        // Away: the last input was over a minute ago.
+        app.dwell = None;
+        app.last_user_input = Some(start);
+        let later = start + PRESENT_WINDOW + Duration::from_secs(5);
+        assert_eq!(seen_due(&mut app, later, true), None);
+        assert_eq!(seen_due(&mut app, later + SEEN_DWELL, true), None);
+        app.last_user_input = None;
+        assert_eq!(seen_due(&mut app, later + SEEN_DWELL * 2, true), None);
+        // Another view never marks.
+        app.last_user_input = Some(later);
+        app.view = View::Projects;
+        assert_eq!(seen_due(&mut app, later + SEEN_DWELL * 3, true), None);
+        assert_eq!(app.dwell, None);
+    }
+
+    #[test]
+    fn the_typing_session_reads_its_own_turn_end_at_once() {
+        let mut app = signal_app(vec![runtime("stripe", true)]);
+        app.select_index(0);
+        app.mode = Mode::Terminal;
+        assert_eq!(
+            seen_due(&mut app, Instant::now(), true).as_deref(),
+            Some("runtime-stripe")
+        );
+        assert_eq!(app.mark_seen("runtime-stripe"), None, "no signal, no write");
+        // A refresh brings a newer turn end while the person types here.
+        app.clock = Some(1_010.0);
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![signalled(
+                "stripe",
+                data::SignalState::Attention,
+                "done",
+                1_005.0,
+            )],
+            signal_columns: true,
+            ..RegistrySnapshot::default()
+        });
+        let id = seen_due(&mut app, Instant::now(), true).unwrap();
+        assert_eq!(app.mark_seen(&id), Some(("runtime-stripe".into(), 1_010.0)));
+        assert_eq!(
+            app.row_state_of(&app.snapshot.runtimes[0]).word,
+            "your turn"
+        );
+        assert_eq!(app.counts.needs_you, 0);
+    }
+
+    #[test]
+    fn alert_fires_once_per_new_needs_you_and_never_for_the_typing_session() {
+        let mut app = signal_app(Vec::new());
+        app.preferences.alert = theme::AlertMode::Bell;
+        app.data = DataSource::Fresh { at: Instant::now() };
+        assert_eq!(app.collect_alerts(), None, "the first fresh snapshot seeds");
+        let refresh = |app: &mut App, runtimes: Vec<RuntimeRecord>| {
+            app.set_snapshot(RegistrySnapshot {
+                runtimes,
+                signal_columns: true,
+                ..RegistrySnapshot::default()
+            });
+            app.data = DataSource::Fresh { at: Instant::now() };
+            app.collect_alerts()
+        };
+        let mut dusty = signalled(
+            "dusty",
+            data::SignalState::Waiting,
+            "allow Bash(git push)?",
+            950.0,
+        );
+        dusty.title = Some("Ship Dusty".into());
+        let stripe = signalled("stripe", data::SignalState::Attention, "done", 960.0);
+        // Two new rows coalesce into one alert.
+        let alert = refresh(&mut app, vec![dusty.clone(), stripe.clone()]).expect("alert");
+        assert_eq!(alert.names.len(), 2);
+        assert!(alert.names.contains(&"Ship Dusty".to_owned()));
+        // The same signals do not ring again.
+        assert_eq!(refresh(&mut app, vec![dusty.clone(), stripe.clone()]), None);
+        // A newer question on the same row rings once more.
+        let mut asked_again = dusty.clone();
+        asked_again.signal.as_mut().unwrap().at = 990.0;
+        let alert = refresh(&mut app, vec![asked_again.clone(), stripe.clone()]).unwrap();
+        assert_eq!(alert.names, ["Ship Dusty"]);
+        // The TYPING session never rings, but is recorded.
+        let fresh_stripe = signalled("stripe", data::SignalState::Attention, "done", 995.0);
+        let index = app
+            .filtered_sessions()
+            .position(|runtime| runtime.name == "stripe")
+            .unwrap();
+        app.select_index(index);
+        app.mode = Mode::Terminal;
+        assert_eq!(
+            refresh(&mut app, vec![asked_again.clone(), fresh_stripe.clone()]),
+            None
+        );
+        app.mode = Mode::Control;
+        assert_eq!(
+            refresh(&mut app, vec![asked_again.clone(), fresh_stripe.clone()]),
+            None
+        );
+        // Off records everything and rings nothing; turning it on later
+        // never replays old signals.
+        app.preferences.alert = theme::AlertMode::Off;
+        let mut newer = asked_again.clone();
+        newer.signal.as_mut().unwrap().at = 999.0;
+        assert_eq!(refresh(&mut app, vec![newer.clone()]), None);
+        app.preferences.alert = theme::AlertMode::Notification;
+        assert_eq!(refresh(&mut app, vec![newer]), None);
+    }
+
+    #[test]
+    fn first_snapshot_never_alerts() {
+        let waiting = signalled("dusty", data::SignalState::Waiting, "allow a tool?", 950.0);
+        // A cached first frame seeds.
+        let mut app = App::new(Preferences::default());
+        app.preferences.alert = theme::AlertMode::Bell;
+        apply_cached_snapshot(
+            &mut app,
+            snapshot_cache::CachedSnapshot::new(
+                &RegistrySnapshot {
+                    runtimes: vec![waiting.clone()],
+                    signal_columns: true,
+                    ..RegistrySnapshot::default()
+                },
+                "operator",
+                "OLED",
+                None,
+                900.0,
+            ),
+        );
+        assert_eq!(app.collect_alerts(), None);
+        assert!(app.alerted.contains_key("runtime-dusty"));
+        // The first fresh snapshot seeds too, with a signal new since the cache.
+        let other = signalled("stripe", data::SignalState::Attention, "done", 960.0);
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![waiting.clone(), other.clone()],
+            signal_columns: true,
+            ..RegistrySnapshot::default()
+        });
+        app.data = DataSource::Fresh { at: Instant::now() };
+        assert_eq!(app.collect_alerts(), None);
+        assert!(app.alerted.contains_key("runtime-stripe"));
+        // From then on, new signals ring.
+        let third = signalled("nova", data::SignalState::Waiting, "allow a tool?", 970.0);
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![waiting, other, third],
+            signal_columns: true,
+            ..RegistrySnapshot::default()
+        });
+        assert_eq!(app.collect_alerts().map(|alert| alert.names.len()), Some(1));
+    }
+
+    #[test]
+    fn space_in_typing_goes_to_the_agent() {
+        let mut app = signal_app(vec![
+            runtime("stripe", true),
+            signalled("dusty", data::SignalState::Waiting, "allow a tool?", 900.0),
+        ]);
+        assert!(app.select_session_by_name("stripe"));
+        app.mode = Mode::Terminal;
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(typing_key_route(&mut app, &space), TypingKey::Forward);
+        assert_eq!(app.current_session().unwrap().name, "stripe");
+    }
+
+    #[test]
+    fn badge_redraws_only_when_its_text_changes() {
+        assert!(!badge_changed(None, None));
+        assert!(badge_changed(None, Some("3s")));
+        assert!(!badge_changed(Some("3s"), Some("3s")));
+        assert!(badge_changed(Some("3s"), Some("4s")));
+        assert!(badge_changed(Some("4s"), None));
+        // The badge text is whole seconds, so within a second nothing changes.
+        let at = Instant::now();
+        let wall = 1_000.0;
+        let data = DataSource::Fresh { at };
+        let a = model::data_age(data, at + Duration::from_millis(3_100), wall);
+        let b = model::data_age(data, at + Duration::from_millis(3_900), wall);
+        assert_eq!(a.as_deref(), Some("3s"));
+        assert!(!badge_changed(a.as_deref(), b.as_deref()));
+        let c = model::data_age(data, at + Duration::from_millis(4_000), wall);
+        assert!(badge_changed(b.as_deref(), c.as_deref()));
+    }
+
+    #[test]
+    fn undelivered_keys_are_counted() {
+        let mut app = signal_app(vec![signalled(
+            "dusty",
+            data::SignalState::Waiting,
+            "allow a tool?",
+            900.0,
+        )]);
+        let read_at = Instant::now();
+        // The send_text path (one typed batch of 5 characters).
+        record_send(&mut app, "dusty", false, 5, read_at);
+        assert_eq!(app.health.dropped_keys, 5);
+        assert!(app.status.as_deref().unwrap().contains("not delivered"));
+        assert_eq!(
+            app.counts.needs_you, 1,
+            "an undelivered key answers nothing"
+        );
+        // The key path (one special key).
+        record_send(&mut app, "dusty", false, 1, read_at);
+        assert_eq!(app.health.dropped_keys, 6);
+        assert_eq!(app.health.key_to_pane.slowest(Instant::now()), None);
+        // A delivered key records its latency and answers the question.
+        app.clock = Some(1_001.0);
+        record_send(&mut app, "dusty", true, 1, read_at);
+        assert_eq!(app.health.dropped_keys, 6);
+        assert!(app.health.key_to_pane.slowest(Instant::now()).is_some());
+        assert_eq!(app.counts.needs_you, 0);
+    }
+
+    #[test]
+    fn cached_snapshot_round_trips_and_rejects_stale_or_foreign_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = snapshot_cache::path_for(directory.path(), "operator");
+        assert!(path.ends_with(".agentik/agk-tui/snapshot-operator.json"));
+        // Missing: nothing, no error.
+        assert_eq!(snapshot_cache::load(&path, "operator", 1_000.0), Ok(None));
+
+        let mut snapshot = RegistrySnapshot {
+            runtimes: vec![signalled(
+                "dusty",
+                data::SignalState::Waiting,
+                "allow a tool?",
+                900.0,
+            )],
+            signal_columns: true,
+            ..RegistrySnapshot::default()
+        };
+        snapshot.warnings.push("transient".into());
+        let cached = snapshot_cache::CachedSnapshot::new(
+            &snapshot,
+            "operator",
+            "OLED",
+            Some("runtime-dusty".into()),
+            1_000.0,
+        );
+        snapshot_cache::save(&path, &cached).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let folder = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(folder, 0o700);
+        // No temporary file is left behind.
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+
+        let loaded = snapshot_cache::load(&path, "operator", 2_000.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.selected_id.as_deref(), Some("runtime-dusty"));
+        assert_eq!(loaded.snapshot.runtimes, snapshot.runtimes);
+        assert!(
+            loaded.snapshot.warnings.is_empty(),
+            "warnings are never saved"
+        );
+        // Foreign environment, older than a day: ignored.
+        assert_eq!(snapshot_cache::load(&path, "mission", 2_000.0), Ok(None));
+        let day_later = 1_000.0 + snapshot_cache::MAX_AGE + 1.0;
+        assert_eq!(snapshot_cache::load(&path, "operator", day_later), Ok(None));
+        // Another version: ignored.
+        let mut future = cached.clone();
+        future.version = snapshot_cache::VERSION + 1;
+        snapshot_cache::save(&path, &future).unwrap();
+        assert_eq!(snapshot_cache::load(&path, "operator", 2_000.0), Ok(None));
+        // Corrupt: an error the caller logs.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(snapshot_cache::load(&path, "operator", 2_000.0).is_err());
+
+        // The selection comes back with the rows and the age.
+        snapshot_cache::save(&path, &cached).unwrap();
+        let loaded = snapshot_cache::load(&path, "operator", 2_000.0)
+            .unwrap()
+            .unwrap();
+        let mut app = App::new(Preferences::default());
+        apply_cached_snapshot(&mut app, loaded);
+        assert_eq!(app.data, DataSource::Cached { saved_at: 1_000.0 });
+        assert_eq!(
+            app.current_session().map(|runtime| runtime.name.as_str()),
+            Some("dusty")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_is_saved_off_the_input_loop_at_most_every_fifteen_seconds() {
+        use snapshot_cache::{SAVE_INTERVAL, save_due};
+        let start = Instant::now();
+        assert!(save_due(true, None, start));
+        assert!(
+            !save_due(false, None, start),
+            "an unchanged snapshot is not saved"
+        );
+        assert!(!save_due(
+            true,
+            Some(start),
+            start + Duration::from_secs(14)
+        ));
+        assert!(save_due(true, Some(start), start + SAVE_INTERVAL));
+
+        let saved: Arc<Mutex<Vec<f64>>> = Arc::default();
+        let log = Arc::clone(&saved);
+        let mut jobs = test_jobs().with_writers(
+            Arc::new(|_: &str, _: f64| Ok(())),
+            Arc::new(move |cached: &snapshot_cache::CachedSnapshot| {
+                std::thread::sleep(Duration::from_millis(60));
+                log.lock().unwrap().push(cached.saved_at);
+                Ok(())
+            }),
+        );
+        let mut app = App::new(Preferences::default());
+        let started = Instant::now();
+        for at in [1.0, 2.0, 3.0] {
+            let cached = snapshot_to_save(&app, "operator", at);
+            jobs.save_snapshot(&mut app, cached);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "the loop waited"
+        );
+        assert_eq!(jobs.snapshot_seq, 3);
+        assert!(jobs.last_snapshot_save.is_some());
+        finish(&mut app, &mut jobs).await;
+        // The running save finishes, then only the newest queued one runs.
+        assert_eq!(*saved.lock().unwrap(), [1.0, 3.0]);
+        // A snapshot job never marks a session busy.
+        assert!(app.busy.is_empty());
+    }
+
+    #[test]
+    fn startup_draws_before_the_first_registry_read() {
+        let steps = startup_steps();
+        let draw = steps
+            .iter()
+            .position(|step| *step == StartupStep::FirstDraw)
+            .unwrap();
+        let read = steps
+            .iter()
+            .position(|step| *step == StartupStep::BackgroundRefresh)
+            .unwrap();
+        assert!(draw < read);
+        assert!(
+            steps
+                .iter()
+                .position(|step| *step == StartupStep::LoadCachedSnapshot)
+                .unwrap()
+                < draw
+        );
+        assert_eq!(steps[0], StartupStep::LoadPreferences);
+        const { assert!(INITIAL_REFRESH_REQUESTED) };
+        // The first frame without a cache: no counts, "Reading sessions…".
+        let app = App::new(Preferences::default());
+        assert_eq!(app.data, DataSource::None);
+        assert_eq!(app.counts, model::Counts::default());
     }
 
     fn test_jobs() -> Jobs {

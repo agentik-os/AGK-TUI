@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                                               OLED
+
+ Reading sessions…                               │ No session selected
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys

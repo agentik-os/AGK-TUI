@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::theme::{ColorDepth, RgbColor, TerminalProfile};
+use crate::theme::{AlertMode, ColorDepth, RgbColor, TerminalProfile};
 
 /// OSC 52 payloads above this size are rejected by several terminals.
 const OSC52_MAX_BYTES: usize = 750_000;
@@ -371,6 +371,52 @@ pub fn set_title(title: &str) {
     emit(&format!("\x1b]2;{clean}\x07"));
 }
 
+/// The bytes of a needs-you alert (STEP3-SPEC §6.3): a bell, or an OSC 9
+/// notification naming the session (never the reason), wrapped for
+/// passthrough when AGK runs inside RMUX or tmux. Neither moves the cursor.
+pub fn alert_sequence(
+    mode: AlertMode,
+    names: &[String],
+    inside_multiplexer: bool,
+) -> Option<String> {
+    let sequence = match mode {
+        AlertMode::Off => return None,
+        AlertMode::Bell => return (!names.is_empty()).then(|| "\x07".to_owned()),
+        AlertMode::Notification => {
+            let text = match names {
+                [] => return None,
+                [one] => format!("AGK · {one} needs you"),
+                many => format!("AGK · {} sessions need you", many.len()),
+            };
+            let clean = text
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(160)
+                .collect::<String>();
+            format!("\x1b]9;{clean}\x07")
+        }
+    };
+    Some(if inside_multiplexer {
+        format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
+    } else {
+        sequence
+    })
+}
+
+/// True when AGK's terminal is a RMUX or tmux pane.
+pub fn inside_multiplexer() -> bool {
+    ["RMUX", "TMUX"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Gives an alert, after the frame is drawn.
+pub fn ring(mode: AlertMode, names: &[String]) {
+    if let Some(sequence) = alert_sequence(mode, names, inside_multiplexer()) {
+        emit(&sequence);
+    }
+}
+
 fn emit(sequence: &str) {
     let mut stdout = io::stdout().lock();
     let _ = stdout.write_all(sequence.as_bytes());
@@ -380,6 +426,50 @@ fn emit(sequence: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_sequence_is_wrapped_for_rmux_and_carries_no_reason() {
+        let one = ["Ship Dusty 1.2 release notes".to_owned()];
+        let two = ["Ship Dusty".to_owned(), "Fix Stripe".to_owned()];
+        assert_eq!(alert_sequence(AlertMode::Off, &one, false), None);
+        assert_eq!(
+            alert_sequence(AlertMode::Bell, &two, false).as_deref(),
+            Some("\x07")
+        );
+        assert_eq!(alert_sequence(AlertMode::Bell, &[], false), None);
+        assert_eq!(
+            alert_sequence(AlertMode::Notification, &one, false).as_deref(),
+            Some("\x1b]9;AGK · Ship Dusty 1.2 release notes needs you\x07")
+        );
+        assert_eq!(
+            alert_sequence(AlertMode::Notification, &two, false).as_deref(),
+            Some("\x1b]9;AGK · 2 sessions need you\x07")
+        );
+        // Inside RMUX or tmux: DCS passthrough, every ESC doubled.
+        assert_eq!(
+            alert_sequence(AlertMode::Notification, &two, true).as_deref(),
+            Some("\x1bPtmux;\x1b\x1b]9;AGK · 2 sessions need you\x07\x1b\\")
+        );
+        // A bell is the multiplexer's own business: it stays plain.
+        assert_eq!(
+            alert_sequence(AlertMode::Bell, &one, true).as_deref(),
+            Some("\x07")
+        );
+        // Only names go out: never a reason, never a control character.
+        let sneaky = ["evil\x07\x1b]0;title".to_owned()];
+        let sequence = alert_sequence(AlertMode::Notification, &sneaky, false).unwrap();
+        assert_eq!(sequence.matches('\x07').count(), 1);
+        assert_eq!(sequence.matches('\x1b').count(), 1);
+        for text in [
+            alert_sequence(AlertMode::Notification, &one, true).unwrap(),
+            alert_sequence(AlertMode::Notification, &two, false).unwrap(),
+        ] {
+            assert!(
+                !text.contains("allow") && !text.contains("git push"),
+                "{text:?}"
+            );
+        }
+    }
 
     fn depth(pairs: &[(&str, &str)]) -> ColorDepth {
         detect_depth(|name| {

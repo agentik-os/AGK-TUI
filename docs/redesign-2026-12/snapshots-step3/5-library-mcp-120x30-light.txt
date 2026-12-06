@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+
+ Agents 1   OS 0   MCP 32   Skills 104   Rules 4
+
+ ✕ server-06          C       failed 5m          │ server-06  MCP server · stdio
+ ✕ server-07          C       needs sign-in      │
+ ○ Composio           M       signed in          │ Status        failed 5m ago · reported by Claude Code
+ ● server-03          C       connected 3m       │ Used by       Claude
+ ● server-04          C       connected 3m       │ Config        ~/.claude.json → mcpServers.server-06
+ ● server-05          C       connected 3m       │ Command       ‹redacted›
+ ○ server-08          C       not checked        │
+ ○ server-09          C       not checked        │ AGK does not probe servers. Status is the last connection Claude
+ ○ server-10          C       not checked        │ Code logged on this Mac. Codex and Hermes report nothing yet, so a
+ ○ server-11          C       not checked        │ server only they use reads "not checked".
+ ○ server-12          C       not checked        │
+ ○ server-13          C       not checked        │
+ ○ server-14          C       not checked        │
+ ○ server-15          C       not checked        │
+ ○ server-16          C       not checked        │
+ ○ server-17          C       not checked        │
+ ○ server-18          C       not checked        │
+ ○ server-19          C       not checked        │
+ ○ server-20          C       not checked        │
+ ○ server-21          C       not checked        │
+ ○ server-22          C       not checked        │
+ ○ server-23          C       not checked        │
+ ○ server-24          C       not checked        │
+ 9 … C Claude · X Codex · H Hermes · O OpenCode  │
+
+ LIST  tab section   space next ◆   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands  library read 2m ago

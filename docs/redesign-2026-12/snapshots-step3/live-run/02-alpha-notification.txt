@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                ◆ 1 needs you   ● 3 working   ○ 0 idle   altreality
+
+ ● tui                                       now │ tui  tui · feat/redesign-2                            preview · 69×25
+   agk-tui · AGK-TUI · working                   │ this session runs AGK itself, not mirrored
+ ● gamma                                     now │
+   shell · gamma · working                       │
+ ● beta                                      now │
+   shell · beta · working                        │
+ ◆ alpha                                     now │
+   shell · alpha · asks: allow a tool?           │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  ⏎ type   space next ◆   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys

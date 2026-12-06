@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
+   claude · m│                                                                                            │
+ ◆ Ship Dusty│  Settings                                                 saved to ~/.config/agk/tui.conf  │
+   claude · d│  Appearance                                                                                │
+ ● AGK-TUI in│    Theme            Auto  Dark  Light  Custom…                                             │
+   codex · AG│                     Warm neutrals on a near-black canva… · 14 older themes stay in ctrl-p  │
+ ● Nova episo│    Rows             Two lines  One line                                                    │
+   hermes · a│    Colour depth     Auto  24-bit  256  16                                                  │
+ ○ Sort Agent│                                                                                            │
+   claude · e│  Sessions                                                                                  │
+ ● video-ops │    List order       Fixed  By activity                                                     │
+   codex · vi│    Preview          Beside the list  Off                                                   │
+ ○ Wave 3 che│    While typing     Keep the list  Hide the list                                           │
+   hermes · A│    Resize session   Only while I type  Never                                               │
+ ○ unlock-not│    Alert on ◆       Off  Bell  Notification                                                │
+   unlock · ~│                     rings when a session starts needing you; never for the one you are     │
+ ⊘ Raycast au│                     typing into                                                            │
+   claude · r│                                                                                            │
+             │  Agents                                                                                    │
+             │    Agents           Hermes ready  Codex ready  Claude ready  OpenCode not installed        │
+             │                     OpenRouter setup required  Terminal login shell                        │
+             │                     Unlock Agent local Qwen · no cloud                          ⏎ sets up  │
+             │                                                                                            │
+             │  Health                                                                                    │
+             │                                                                                            │
+ 14 archived ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

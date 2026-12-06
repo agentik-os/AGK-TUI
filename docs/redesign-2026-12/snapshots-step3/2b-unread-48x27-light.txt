@@ -1,0 +1,27 @@
+ agk   Sessions ›                 ◆ 2  ● 3  ○ 3
+
+ ◆ Fix Stripe webhook retries               now
+   claude · mbc-api · done, unread
+ ◆ Ship Dusty 1.2 release notes              2m
+   claude · dusty · asks: allow Bash(git push)?
+ ● AGK-TUI input thread rewrite             now
+   codex · AGK-TUI · working
+ ● Nova episode 4 shot list                 now
+   hermes · altreality · working
+ ○ Sort Agentik and MoonBase inboxes        41m
+   claude · email · idle
+ ● video-ops mirror check                   now
+   codex · video-ops · working
+ ○ Wave 3 checkpoint review                  2h
+   hermes · Agentik-Hub · idle
+ ○ unlock-notes                              3h
+   unlock · ~ · idle · local, no cloud
+ ⊘ Raycast audio routing                     1d
+   claude · raycast · interrupted · ⏎ resumes
+
+
+
+
+ 14 archived                                  A
+
+ LIST  ⏎ type   space next ◆   n new

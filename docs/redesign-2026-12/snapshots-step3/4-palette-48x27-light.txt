@@ -1,0 +1,27 @@
+ agk   Sessions ›                 ◆ 1  ● 4  ○ 3
+
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  › ▌Search sessions, actions, projects, …  │
+ │                                            │
+ │  Needs you                                 │
+ │   ◆ Ship Dusty 1.2 release notes · as… 2m  │
+ │                                            │
+ │  This session · Ship Dusty 1.2 release n…  │
+ │   Set title…                            r  │
+ │   Auto-title with the local model       a  │
+ │   Rename session id…                    R  │
+ │   Close and archive…                    x  │
+ │   Copy session id                          │
+ │   Open and type                         ⏎  │
+ │                                            │
+ │  Create                                    │
+ │   New session…                          n  │
+ │   New Claude session in dusty-release      │
+ │                                            │
+ │  Go to                                     │
+ │   Sessions                              1  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close

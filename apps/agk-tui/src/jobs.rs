@@ -3,6 +3,7 @@
 //! pool, so the input loop never waits on them (STEP2-SPEC §1.1).
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use crate::{
     data::{LibrarySnapshot, RuntimeRecord},
     model::{App, LIBRARY_TTL, Overlay, SessionKind, SessionTarget, View},
+    snapshot_cache::CachedSnapshot,
     theme::{Preferences, ResizePolicy},
 };
 
@@ -62,6 +64,20 @@ pub enum JobKind {
     LoadArchive {
         names_only: bool,
     },
+    /// Writes a seen mark into runtime.db (STEP3-SPEC §5.3).
+    MarkSeen {
+        id: String,
+        at: f64,
+    },
+    /// Saves the first-frame snapshot (STEP3-SPEC §8.2).
+    SaveSnapshot {
+        seq: u64,
+    },
+    /// Clears in runtime.db a question answered through AGK (§3.2).
+    ClearAnswered {
+        id: String,
+        at: f64,
+    },
 }
 
 impl JobKind {
@@ -88,7 +104,12 @@ impl JobKind {
                 ..
             }
             | Self::SendPrompt { name, .. } => Some(name),
-            Self::SavePreferences { .. } | Self::LoadLibrary | Self::LoadArchive { .. } => None,
+            Self::SavePreferences { .. }
+            | Self::LoadLibrary
+            | Self::LoadArchive { .. }
+            | Self::MarkSeen { .. }
+            | Self::SaveSnapshot { .. }
+            | Self::ClearAnswered { .. } => None,
         }
     }
 
@@ -101,7 +122,12 @@ impl JobKind {
             Self::Rename { .. } => "renaming",
             Self::Title { .. } => "titling",
             Self::SendPrompt { .. } => "sending",
-            Self::SavePreferences { .. } | Self::LoadLibrary | Self::LoadArchive { .. } => "busy",
+            Self::SavePreferences { .. }
+            | Self::LoadLibrary
+            | Self::LoadArchive { .. }
+            | Self::MarkSeen { .. }
+            | Self::SaveSnapshot { .. }
+            | Self::ClearAnswered { .. } => "busy",
         }
     }
 
@@ -119,6 +145,9 @@ impl JobKind {
             Self::SavePreferences { .. } => "Saving",
             Self::LoadLibrary => "Reading",
             Self::LoadArchive { .. } => "Reading",
+            Self::MarkSeen { .. } => "Marking seen in",
+            Self::SaveSnapshot { .. } => "Saving",
+            Self::ClearAnswered { .. } => "Clearing an answered question in",
         }
     }
 
@@ -127,6 +156,8 @@ impl JobKind {
         self.session().unwrap_or(match self {
             Self::SavePreferences { .. } => "tui.conf",
             Self::LoadLibrary => "the library",
+            Self::MarkSeen { .. } | Self::ClearAnswered { .. } => "runtime.db",
+            Self::SaveSnapshot { .. } => "the session snapshot",
             _ => "the archive",
         })
     }
@@ -139,6 +170,9 @@ pub enum JobOutcome {
     Library(Box<LibrarySnapshot>),
     Archive(Result<Vec<RuntimeRecord>, String>),
     Saved(Result<(), String>),
+    /// A seen mark, an answered-question clear or a snapshot save;
+    /// failures are logged, never shown.
+    Quiet(Result<(), String>),
 }
 
 struct Job {
@@ -149,6 +183,10 @@ struct Job {
 
 /// Writes the preferences; tests swap it for a temporary file.
 pub type Saver = Arc<dyn Fn(&Preferences) -> Result<(), String> + Send + Sync>;
+/// Writes a seen mark (runtime id, unix seconds) into runtime.db.
+pub type SeenWriter = Arc<dyn Fn(&str, f64) -> Result<(), String> + Send + Sync>;
+/// Writes the first-frame snapshot.
+pub type SnapshotWriter = Arc<dyn Fn(&CachedSnapshot) -> Result<(), String> + Send + Sync>;
 
 pub struct Jobs {
     running: Vec<Job>,
@@ -159,6 +197,19 @@ pub struct Jobs {
     /// A save waiting for the running one, so writes land in order.
     pending_save: Option<(u64, Preferences)>,
     saver: Saver,
+    /// Newer seen marks for ids whose write is running.
+    pending_seen: HashMap<String, f64>,
+    seen_writer: SeenWriter,
+    /// Newer answers for ids whose clear is running, and the clear writer
+    /// (same shape as the seen writer: runtime id, unix seconds).
+    pending_answered: HashMap<String, f64>,
+    answered_writer: SeenWriter,
+    /// Newest snapshot save queued, and the one waiting for the running one.
+    pub snapshot_seq: u64,
+    pending_snapshot: Option<(u64, Box<CachedSnapshot>)>,
+    snapshot_writer: SnapshotWriter,
+    /// When the last snapshot save was queued (at most every 15 s).
+    pub last_snapshot_save: Option<Instant>,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -187,7 +238,85 @@ impl Jobs {
             saved_seq: 0,
             pending_save: None,
             saver,
+            pending_seen: HashMap::new(),
+            seen_writer: Arc::new(|_: &str, _: f64| Ok(())),
+            pending_answered: HashMap::new(),
+            answered_writer: Arc::new(|_: &str, _: f64| Ok(())),
+            snapshot_seq: 0,
+            pending_snapshot: None,
+            snapshot_writer: Arc::new(|_: &CachedSnapshot| Ok(())),
+            last_snapshot_save: None,
         }
+    }
+
+    /// The runtime.db and snapshot writers; tests pass recorders.
+    pub fn with_writers(mut self, seen: SeenWriter, snapshot: SnapshotWriter) -> Self {
+        self.seen_writer = seen;
+        self.snapshot_writer = snapshot;
+        self
+    }
+
+    /// Queues a seen-mark write. One write per id runs at a time; a newer
+    /// mark for a busy id replaces the queued one. Never awaited.
+    pub fn mark_seen(&mut self, app: &mut App, id: String, at: f64) {
+        if self.any(|kind| matches!(kind, JobKind::MarkSeen { id: running, .. } if *running == id))
+        {
+            let slot = self.pending_seen.entry(id).or_insert(at);
+            *slot = slot.max(at);
+            return;
+        }
+        let writer = Arc::clone(&self.seen_writer);
+        let job_id = id.clone();
+        self.spawn(app, JobKind::MarkSeen { id, at }, move || {
+            JobOutcome::Quiet(writer(&job_id, at))
+        });
+    }
+
+    /// The runtime.db writer that clears answered questions.
+    pub fn with_answered_writer(mut self, writer: SeenWriter) -> Self {
+        self.answered_writer = writer;
+        self
+    }
+
+    /// Queues the runtime.db clear of a question answered through AGK. One
+    /// clear per id runs at a time; a newer answer waits behind it.
+    pub fn clear_answered(&mut self, app: &mut App, id: String, at: f64) {
+        if self.any(
+            |kind| matches!(kind, JobKind::ClearAnswered { id: running, .. } if *running == id),
+        ) {
+            let slot = self.pending_answered.entry(id).or_insert(at);
+            *slot = slot.max(at);
+            return;
+        }
+        let writer = Arc::clone(&self.answered_writer);
+        let job_id = id.clone();
+        self.spawn(app, JobKind::ClearAnswered { id, at }, move || {
+            JobOutcome::Quiet(writer(&job_id, at))
+        });
+    }
+
+    /// Queues a snapshot save; the newest one wins, one at a time.
+    pub fn save_snapshot(&mut self, app: &mut App, snapshot: CachedSnapshot) {
+        self.snapshot_seq += 1;
+        self.last_snapshot_save = Some(Instant::now());
+        let seq = self.snapshot_seq;
+        if self.any(|kind| matches!(kind, JobKind::SaveSnapshot { .. })) {
+            self.pending_snapshot = Some((seq, Box::new(snapshot)));
+            return;
+        }
+        self.spawn_snapshot(app, seq, snapshot);
+    }
+
+    fn spawn_snapshot(&mut self, app: &mut App, seq: u64, snapshot: CachedSnapshot) {
+        let writer = Arc::clone(&self.snapshot_writer);
+        self.spawn(app, JobKind::SaveSnapshot { seq }, move || {
+            JobOutcome::Quiet(writer(&snapshot))
+        });
+    }
+
+    /// The snapshot writer, for the bounded save at quit.
+    pub fn snapshot_writer(&self) -> SnapshotWriter {
+        Arc::clone(&self.snapshot_writer)
     }
 
     /// True while a job for `name` runs.
@@ -272,9 +401,33 @@ impl Jobs {
                 }
                 self.saved_seq = seq;
             }
+            self.follow_up(app, &job.kind);
             done.push((job.kind, outcome));
         }
         done
+    }
+
+    /// Starts what waited behind a finished or abandoned seen or snapshot
+    /// write.
+    fn follow_up(&mut self, app: &mut App, kind: &JobKind) {
+        match kind {
+            JobKind::MarkSeen { id, .. } => {
+                if let Some(at) = self.pending_seen.remove(id) {
+                    self.mark_seen(app, id.clone(), at);
+                }
+            }
+            JobKind::ClearAnswered { id, .. } => {
+                if let Some(at) = self.pending_answered.remove(id) {
+                    self.clear_answered(app, id.clone(), at);
+                }
+            }
+            JobKind::SaveSnapshot { .. } => {
+                if let Some((seq, snapshot)) = self.pending_snapshot.take() {
+                    self.spawn_snapshot(app, seq, *snapshot);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Before quit or reload (exec): awaits the running save, then writes a
@@ -326,6 +479,7 @@ impl Jobs {
             {
                 self.spawn_save(app, next, preferences);
             }
+            self.follow_up(app, &job.kind);
             stale.push(job.kind);
         }
         stale

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -106,6 +107,75 @@ pub struct RuntimeRecord {
     /// When `agk close` archived the row; `None` for every active session.
     #[serde(default)]
     pub archived_at: Option<f64>,
+    /// The needs-you signal a provider hook wrote (STEP3-SPEC §3.1).
+    #[serde(default)]
+    pub signal: Option<Signal>,
+    /// Last time a person looked at the session in AGK, shared through
+    /// runtime.db by every AGK instance on the Mac.
+    #[serde(default)]
+    pub seen_at: Option<f64>,
+    /// `signal_source` and `signal_at` of the last hook write, set or clear;
+    /// Health uses it to say when each provider last reported.
+    #[serde(default)]
+    pub signal_stamp: Option<(String, f64)>,
+}
+
+/// What a provider hook reported: blocked on a person, or turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalState {
+    Waiting,
+    Attention,
+}
+
+/// A needs-you signal from runtime.db.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Signal {
+    pub state: SignalState,
+    /// Already redacted by the hook; cut again to 60 characters on read.
+    pub reason: String,
+    /// Unix seconds.
+    pub at: f64,
+    /// `claude`, `claude/<agent>`, `codex`, `hermes`, `agk`.
+    pub source: String,
+}
+
+/// The longest signal reason AGK draws.
+pub const SIGNAL_REASON_MAX: usize = 60;
+
+/// Builds a signal from the runtime.db columns. Only `waiting` and
+/// `attention` with a time are signals; any other value is ignored.
+pub fn signal_from_columns(
+    state: Option<&str>,
+    reason: Option<&str>,
+    at: Option<f64>,
+    source: Option<&str>,
+) -> Option<Signal> {
+    let state = match state? {
+        "waiting" => SignalState::Waiting,
+        "attention" => SignalState::Attention,
+        _ => return None,
+    };
+    let at = at.filter(|at| at.is_finite() && *at > 0.0)?;
+    let reason = reason
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let reason = if reason.chars().count() > SIGNAL_REASON_MAX {
+        let cut = reason
+            .chars()
+            .take(SIGNAL_REASON_MAX - 1)
+            .collect::<String>();
+        format!("{}…", cut.trim_end())
+    } else {
+        reason
+    };
+    Some(Signal {
+        state,
+        reason,
+        at,
+        source: source.unwrap_or_default().to_owned(),
+    })
 }
 
 impl RuntimeRecord {
@@ -205,7 +275,7 @@ pub struct OsPackage {
 
 /// A deliberately redacted capability identity.  MCP command lines, URLs,
 /// headers, environment variables, and credentials are never represented.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapabilityRecord {
     pub name: String,
     /// Provider registries that currently declare this MCP server. The list
@@ -220,6 +290,28 @@ pub struct CapabilityRecord {
     /// arguments, URLs, headers and environment never leave the config.
     #[serde(default)]
     pub configs: Vec<McpConfig>,
+    /// The last connection outcome Claude Code logged for this server
+    /// (STEP3-SPEC §9). Outcome, time and reporter only: no log text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<McpReport>,
+}
+
+/// What a client logged about one MCP server's last connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpOutcome {
+    Connected,
+    NeedsAuth,
+    Failed,
+}
+
+/// A reported MCP status: the outcome, when, and who reported it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpReport {
+    pub outcome: McpOutcome,
+    /// Unix seconds of the logged line.
+    pub at: f64,
+    /// The client that logged it: `Claude Code`.
+    pub source: String,
 }
 
 /// One declaration of an MCP server: `Claude`, `~/.claude.json`,
@@ -325,6 +417,10 @@ pub struct RegistrySnapshot {
     pub warnings: Vec<String>,
     /// Rows `agk close` archived; read with one COUNT on the refresh.
     pub archived_count: usize,
+    /// True when runtime.db has the step-3 signal columns; Health says
+    /// `not checked` for the provider hooks until it does.
+    #[serde(default)]
+    pub signal_columns: bool,
 }
 
 /// The Library: catalog data read only while a Library screen or the palette
@@ -369,6 +465,9 @@ pub struct RegistryPaths {
     pub composio_auth: PathBuf,
     pub composio_inventory: PathBuf,
     pub topology_status: PathBuf,
+    /// Claude Code's per-project cache, which holds `mcp-logs-{server}`
+    /// folders (STEP3-SPEC §9.1).
+    pub claude_mcp_logs: PathBuf,
     pub executable_paths: Vec<PathBuf>,
     /// Folders whose children are detected as projects.
     pub project_roots: Vec<PathBuf>,
@@ -408,6 +507,7 @@ impl RegistryPaths {
             composio_auth: home.join(".composio/user_data.json"),
             composio_inventory: agentik.join("composio-connections.json"),
             topology_status: home.join(".agentik/topology-status.json"),
+            claude_mcp_logs: claude_cache_root(home, None),
             executable_paths: Vec::new(),
             project_roots: Vec::new(),
         }
@@ -434,6 +534,8 @@ impl RegistryPaths {
                 }
             });
         let mut paths = Self::for_home(&home, catalog, os_registry);
+        paths.claude_mcp_logs =
+            claude_cache_root(&home, env::var_os("XDG_CACHE_HOME").map(PathBuf::from));
         paths.hermes_state_db = hermes_home.join("state.db");
         paths.hermes_config = hermes_home.join("config.yaml");
         paths.hermes_env = hermes_home.join(".env");
@@ -581,6 +683,7 @@ impl RegistryClient {
             live_rmux_names,
             &mut snapshot.warnings,
             &mut snapshot.archived_count,
+            &mut snapshot.signal_columns,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -669,6 +772,15 @@ impl RegistryClient {
             }
         };
         library.mcp_servers = self.load_mcp_servers(&mut library.warnings);
+        let (reports, cut_short) = load_mcp_reports(
+            &self.paths.claude_mcp_logs,
+            library.read_at,
+            MCP_REPORT_BUDGET,
+        );
+        attach_mcp_reports(&mut library.mcp_servers, &reports);
+        if let Some(warning) = cut_short {
+            library.warnings.push(warning);
+        }
         library.skills = match self.load_skills(&mut library.warnings) {
             Ok(records) => records,
             Err(error) => {
@@ -734,6 +846,9 @@ impl RegistryClient {
                     .get::<_, Option<String>>(14)?
                     .filter(|title| !title.trim().is_empty()),
                 archived_at: row.get(15)?,
+                signal: None,
+                seen_at: None,
+                signal_stamp: None,
                 tokens: 0,
                 model_usage: Vec::new(),
                 managed: true,
@@ -755,6 +870,7 @@ impl RegistryClient {
         live_rmux_names: &[String],
         warnings: &mut Vec<String>,
         archived_count: &mut usize,
+        signal_columns: &mut bool,
     ) -> Result<Vec<RuntimeRecord>> {
         let live: BTreeSet<String> = live_rmux_names
             .iter()
@@ -798,6 +914,23 @@ impl RegistryClient {
         } else {
             "NULL AS title"
         };
+        let optional = |name: &str| {
+            if columns.contains(name) {
+                name.to_owned()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        *signal_columns = columns.contains("signal") && columns.contains("signal_at");
+        let signal_select = [
+            "signal",
+            "signal_reason",
+            "signal_at",
+            "signal_source",
+            "seen_at",
+        ]
+        .map(optional)
+        .join(",");
         let archive_clause = if columns.contains("archived_at") {
             *archived_count = connection
                 .query_row(
@@ -814,8 +947,8 @@ impl RegistryClient {
         };
         let sql = format!(
             "SELECT id,name,type,environment,client,project,mission,{native_column},\
-             {profile_column},rmux_session,cwd,status,created_at,last_activity,{title_column} \
-             FROM runtime_sessions WHERE environment=?1{archive_clause} \
+             {profile_column},rmux_session,cwd,status,created_at,last_activity,{title_column},\
+             {signal_select} FROM runtime_sessions WHERE environment=?1{archive_clause} \
              ORDER BY last_activity DESC,name"
         );
         let mut statement = connection.prepare(&sql)?;
@@ -836,6 +969,11 @@ impl RegistryClient {
                 created_at: row.get(12)?,
                 last_activity: row.get(13)?,
                 title: row.get(14)?,
+                signal: row.get(15).ok().flatten(),
+                signal_reason: row.get(16).ok().flatten(),
+                signal_at: row.get(17).ok().flatten(),
+                signal_source: row.get(18).ok().flatten(),
+                seen_at: row.get(19).ok().flatten(),
             })
         })?;
 
@@ -849,6 +987,17 @@ impl RegistryClient {
             let is_live = live.contains(&row.rmux_session);
             managed_rmux.insert(row.rmux_session.clone());
             let status = projected_runtime_status(&row.status, is_live);
+            let signal = signal_from_columns(
+                row.signal.as_deref(),
+                row.signal_reason.as_deref(),
+                row.signal_at,
+                row.signal_source.as_deref(),
+            );
+            let signal_stamp = row
+                .signal_at
+                .filter(|at| at.is_finite() && *at > 0.0)
+                .map(|at| (row.signal_source.clone().unwrap_or_default(), at));
+            let seen_at = row.seen_at.filter(|at| at.is_finite());
             records.push(RuntimeRecord {
                 id: row.id,
                 name: row.name,
@@ -870,6 +1019,9 @@ impl RegistryClient {
                 managed: true,
                 live: is_live,
                 archived_at: None,
+                signal,
+                seen_at,
+                signal_stamp,
             });
         }
 
@@ -1011,6 +1163,9 @@ impl RegistryClient {
                     managed: false,
                     live: false,
                     archived_at: None,
+                    signal: None,
+                    seen_at: None,
+                    signal_stamp: None,
                 });
             }
         }
@@ -1487,6 +1642,7 @@ impl RegistryClient {
                     merge_mcp_record(
                         &mut records,
                         CapabilityRecord {
+                            report: None,
                             name: "Composio".into(),
                             sources: vec!["Composio".into()],
                             transport: "CLI · link/tools list".into(),
@@ -1812,6 +1968,11 @@ struct RawRuntime {
     status: String,
     created_at: f64,
     last_activity: f64,
+    signal: Option<String>,
+    signal_reason: Option<String>,
+    signal_at: Option<f64>,
+    signal_source: Option<String>,
+    seen_at: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -1986,12 +2147,56 @@ fn open_read_only(path: &Path) -> Result<Option<Connection>> {
             return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
         }
     }
-    Connection::open_with_flags(
+    let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map(Some)
-    .with_context(|| format!("cannot open {} read-only", path.display()))
+    .with_context(|| format!("cannot open {} read-only", path.display()))?;
+    // runtime.db uses the rollback journal: a hook's commit briefly blocks
+    // readers. Waiting a little (on the blocking worker, never the input
+    // loop) keeps a refresh from falling back to unmanaged rows.
+    connection.busy_handler(Some(bounded_busy))?;
+    Ok(Some(connection))
+}
+
+/// The longest a TUI read or write waits for one SQLite lock (STEP3-SPEC
+/// §5.3). Kept well under the 300 ms the spec allows for a failed write.
+pub const LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// SQLite busy handler bounded by the clock. SQLite's own handler adds up
+/// its planned sleeps, and each sleep overshoots on a loaded Mac, so
+/// `busy_timeout(250 ms)` measured about 315 ms. This one stops once
+/// `LOCK_WAIT` has really passed since the first try of this lock.
+fn bounded_busy(count: i32) -> bool {
+    thread_local! {
+        static FIRST_TRY: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    let first = FIRST_TRY.with(|cell| {
+        let first = match cell.get() {
+            Some(first) if count > 0 => first,
+            _ => now,
+        };
+        cell.set(Some(first));
+        first
+    });
+    let waited = now.saturating_duration_since(first);
+    if waited >= LOCK_WAIT {
+        return false;
+    }
+    std::thread::sleep((LOCK_WAIT - waited).min(Duration::from_millis(5)));
+    true
+}
+
+/// runtime.db opened read-write, never created, with the bounded wait.
+fn open_runtime_for_write(runtime_db: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        runtime_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", runtime_db.display()))?;
+    connection.busy_handler(Some(bounded_busy))?;
+    Ok(connection)
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -2210,6 +2415,9 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
         managed: false,
         live: true,
         archived_at: None,
+        signal: None,
+        seen_at: None,
+        signal_stamp: None,
     }
 }
 
@@ -2889,6 +3097,7 @@ fn codex_mcp_section_name(section: &str) -> Option<String> {
 
 fn mcp_declaration(name: &str, source: &str, transport: &str, disabled: bool) -> CapabilityRecord {
     CapabilityRecord {
+        report: None,
         name: name.to_owned(),
         sources: vec![source.to_owned()],
         transport: transport.to_owned(),
@@ -3412,4 +3621,241 @@ pub fn attach_projects(snapshot: &mut RegistrySnapshot) {
 
 fn warn(warnings: &mut Vec<String>, source: &str, error: anyhow::Error) {
     warnings.push(format!("{source}: {error:#}"));
+}
+
+// ------------------------------------------------------------ step 3 signals
+
+/// Where Claude Code keeps its per-project cache: `~/Library/Caches` on
+/// macOS, `$XDG_CACHE_HOME` (or `~/.cache`) elsewhere.
+pub fn claude_cache_root(home: &Path, xdg_cache: Option<PathBuf>) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Caches/claude-cli-nodejs")
+    } else {
+        xdg_cache
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("claude-cli-nodejs")
+    }
+}
+
+/// The MCP status read gives up after this long (STEP3-SPEC §9.2).
+pub const MCP_REPORT_BUDGET: Duration = Duration::from_millis(400);
+/// Project folders untouched for longer are skipped; reports older than
+/// this are not shown either.
+pub const MCP_REPORT_MAX_AGE: f64 = 7.0 * 86_400.0;
+/// At most this many project folders are listed.
+pub const MCP_REPORT_MAX_FOLDERS: usize = 300;
+/// Only the end of the newest log of each server is read.
+pub const MCP_REPORT_TAIL: u64 = 32 * 1024;
+/// The warning when the budget ran out.
+pub const MCP_REPORT_CUT_SHORT: &str = "MCP status read was cut short";
+
+/// The folder-name form of a server name: every character outside
+/// `[A-Za-z0-9_-]` becomes `-` (`claude.ai Gmail` → `claude-ai-Gmail`).
+pub fn mcp_log_name(server: &str) -> String {
+    server
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Classifies one MCP log line. Only lifecycle lines count; `Server
+/// stderr:` and everything else is `None`.
+pub fn classify_mcp_log_line(line: &str) -> Option<(McpOutcome, Option<f64>)> {
+    let value: JsonValue = serde_json::from_str(line.trim()).ok()?;
+    let object = value.as_object()?;
+    let debug = object.get("debug").and_then(JsonValue::as_str);
+    let error = object.get("error").and_then(JsonValue::as_str);
+    let outcome = if let Some(debug) = debug {
+        if debug.starts_with("Successfully connected") {
+            McpOutcome::Connected
+        } else if debug.starts_with("Authentication required")
+            || debug.starts_with("Skipping connection (cached needs-auth)")
+        {
+            McpOutcome::NeedsAuth
+        } else if debug.starts_with("Connection failed")
+            || debug.starts_with("Connection timeout")
+            || debug.starts_with("Failed to connect")
+        {
+            McpOutcome::Failed
+        } else {
+            return None;
+        }
+    } else if error.is_some_and(|error| error.starts_with("McpClientRegistrationDeferredError")) {
+        McpOutcome::NeedsAuth
+    } else {
+        return None;
+    };
+    let at = object
+        .get("timestamp")
+        .and_then(JsonValue::as_str)
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|time| time.timestamp_millis() as f64 / 1000.0);
+    Some((outcome, at))
+}
+
+/// Reads the last connection outcome per MCP server from Claude Code's log
+/// cache. Bounded: projects older than 7 days are skipped, at most 300
+/// folders are listed, the newest file per server is chosen by name (the
+/// names are timestamps), only its last 32 KiB is read, and the whole read
+/// stops at `budget` with the reports found so far and a warning.
+pub fn load_mcp_reports(
+    cache_root: &Path,
+    now: f64,
+    budget: Duration,
+) -> (HashMap<String, McpReport>, Option<String>) {
+    let started = Instant::now();
+    let mut reports = HashMap::new();
+    let Ok(projects) = fs::read_dir(cache_root) else {
+        return (reports, None);
+    };
+    // Newest log file per server: (file name, path).
+    let mut newest: HashMap<String, (String, PathBuf)> = HashMap::new();
+    let mut cut_short = false;
+    for (listed, project) in projects.flatten().enumerate() {
+        if listed >= MCP_REPORT_MAX_FOLDERS {
+            break;
+        }
+        if started.elapsed() >= budget {
+            cut_short = true;
+            break;
+        }
+        let Ok(metadata) = project.metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        if now - modified > MCP_REPORT_MAX_AGE {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(server) = name.strip_prefix("mcp-logs-") else {
+                continue;
+            };
+            let Ok(files) = fs::read_dir(entry.path()) else {
+                continue;
+            };
+            let Some(file) = files
+                .flatten()
+                .map(|file| file.file_name().to_string_lossy().into_owned())
+                .filter(|file| file.ends_with(".jsonl") || file.ends_with(".txt"))
+                .max()
+            else {
+                continue;
+            };
+            let path = entry.path().join(&file);
+            match newest.get(server) {
+                Some((known, _)) if *known >= file => {}
+                _ => {
+                    newest.insert(server.to_owned(), (file, path));
+                }
+            }
+        }
+    }
+    for (server, (_, path)) in newest {
+        if started.elapsed() >= budget {
+            cut_short = true;
+            break;
+        }
+        let Some(tail) = read_tail(&path, MCP_REPORT_TAIL) else {
+            continue;
+        };
+        let mut last = None;
+        for line in tail.lines() {
+            if let Some(found) = classify_mcp_log_line(line) {
+                last = Some(found);
+            }
+        }
+        if let Some((outcome, at)) = last {
+            let at = at.unwrap_or_else(|| {
+                fs::metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+            });
+            reports.insert(
+                server,
+                McpReport {
+                    outcome,
+                    at,
+                    source: "Claude Code".to_owned(),
+                },
+            );
+        }
+    }
+    (reports, cut_short.then(|| MCP_REPORT_CUT_SHORT.to_owned()))
+}
+
+/// The last `limit` bytes of a file, as lossy text.
+fn read_tail(path: &Path, limit: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > limit {
+        file.seek(SeekFrom::Start(length - limit)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(limit.min(length) as usize);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Gives each MCP record the report logged under its name, either form.
+pub fn attach_mcp_reports(records: &mut [CapabilityRecord], reports: &HashMap<String, McpReport>) {
+    for record in records {
+        record.report = reports
+            .get(&record.name)
+            .or_else(|| reports.get(&mcp_log_name(&record.name)))
+            .cloned();
+    }
+}
+
+/// Records that a person looked at a session (STEP3-SPEC §5.3). Opens
+/// runtime.db read-write without creating it, waits at most `LOCK_WAIT`
+/// for a lock, and keeps the newer mark. A schema without `seen_at` (the
+/// Python migration has not run yet) is a quiet no-op.
+pub fn write_seen(runtime_db: &Path, id: &str, at: f64) -> Result<()> {
+    let connection = open_runtime_for_write(runtime_db)?;
+    match connection.execute(
+        "UPDATE runtime_sessions SET seen_at=MAX(COALESCE(seen_at,0), ?1) WHERE id=?2",
+        rusqlite::params![at, id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("no such column") => Ok(()),
+        Err(error) => Err(error).context("write seen_at"),
+    }
+}
+
+/// Clears a question the person answered by typing into the session
+/// through AGK (STEP3-SPEC §3.2). Only a `waiting` signal no newer than the
+/// answer is cleared, stamped `agk`, so every instance and the next start
+/// agree; a newer question from the provider is kept. Same bounded wait as
+/// `write_seen`; an old schema is a quiet no-op.
+pub fn clear_answered(runtime_db: &Path, id: &str, at: f64) -> Result<()> {
+    let connection = open_runtime_for_write(runtime_db)?;
+    match connection.execute(
+        "UPDATE runtime_sessions SET signal=NULL, signal_reason=NULL, signal_at=?1, \
+         signal_source='agk' WHERE id=?2 AND signal='waiting' AND COALESCE(signal_at,0) <= ?1",
+        rusqlite::params![at, id],
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("no such column") => Ok(()),
+        Err(error) => Err(error).context("clear answered question"),
+    }
 }

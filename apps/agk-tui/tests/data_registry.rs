@@ -1479,6 +1479,7 @@ fn injected_paths_are_used_instead_of_process_home() {
 #[test]
 fn public_mcp_record_has_no_place_for_secret_configuration() {
     let fields = serde_json::to_value(data::CapabilityRecord {
+        report: None,
         name: "example".into(),
         sources: vec!["Hermes".into()],
         transport: "stdio".into(),
@@ -2129,4 +2130,612 @@ fn session_branches_are_read_from_the_repository_containing_the_cwd() {
     // Enter resumes only a session that is not live and has a provider session.
     assert!(runtimes[0].resumable());
     assert!(!runtimes[1].resumable());
+}
+
+// ------------------------------------------------------------ step 3 signals
+
+fn add_signal_columns(connection: &Connection) {
+    connection
+        .execute_batch(
+            "ALTER TABLE runtime_sessions ADD COLUMN signal TEXT;
+             ALTER TABLE runtime_sessions ADD COLUMN signal_reason TEXT;
+             ALTER TABLE runtime_sessions ADD COLUMN signal_at REAL;
+             ALTER TABLE runtime_sessions ADD COLUMN signal_source TEXT;
+             ALTER TABLE runtime_sessions ADD COLUMN seen_at REAL;",
+        )
+        .unwrap();
+}
+
+fn set_signal(connection: &Connection, id: &str, state: &str, reason: &str, at: f64, source: &str) {
+    connection
+        .execute(
+            "UPDATE runtime_sessions SET signal=?1, signal_reason=?2, signal_at=?3, signal_source=?4 WHERE id=?5",
+            params![state, reason, at, source, id],
+        )
+        .unwrap();
+}
+
+#[test]
+fn signal_columns_are_read_when_present_and_absent_on_a_legacy_schema() {
+    // A legacy schema: no columns, no signals, and it says so.
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    insert_runtime(
+        &connection,
+        "RT-A",
+        "operator-a",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    drop(connection);
+    let snapshot = RegistryClient::new("operator", paths).load(&["operator-a".into()]);
+    assert!(!snapshot.signal_columns);
+    assert_eq!(snapshot.runtimes[0].signal, None);
+    assert_eq!(snapshot.runtimes[0].seen_at, None);
+    assert_eq!(snapshot.runtimes[0].signal_stamp, None);
+
+    // The step-3 schema.
+    let temp = TempDir::new().unwrap();
+    let paths = self::paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    add_signal_columns(&connection);
+    for (id, activity) in [("RT-W", 9.0), ("RT-D", 8.0), ("RT-X", 7.0)] {
+        insert_runtime(
+            &connection,
+            id,
+            &format!("operator-{id}"),
+            "claude",
+            "operator",
+            None,
+            None,
+            None,
+            "running",
+            activity,
+            None,
+            None,
+        );
+    }
+    insert_runtime(
+        &connection,
+        "RT-OLD",
+        "operator-old",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "archived",
+        3.0,
+        Some(10.0),
+        None,
+    );
+    set_signal(
+        &connection,
+        "RT-W",
+        "waiting",
+        "allow Bash(git push)?",
+        100.0,
+        "claude",
+    );
+    set_signal(&connection, "RT-D", "attention", "done", 90.0, "codex");
+    set_signal(&connection, "RT-X", "thinking", "whatever", 80.0, "hermes");
+    set_signal(&connection, "RT-OLD", "waiting", "stale", 70.0, "claude");
+    connection
+        .execute(
+            "UPDATE runtime_sessions SET seen_at=95.0 WHERE id='RT-D'",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let client = RegistryClient::new("operator", paths);
+    let live = ["operator-RT-W", "operator-RT-D", "operator-RT-X"].map(String::from);
+    let snapshot = client.load(&live);
+    assert!(snapshot.signal_columns);
+    let by_id = |id: &str| {
+        snapshot
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == id)
+            .unwrap()
+    };
+    let waiting = by_id("RT-W").signal.clone().expect("waiting signal");
+    assert_eq!(waiting.state, data::SignalState::Waiting);
+    assert_eq!(waiting.reason, "allow Bash(git push)?");
+    assert_eq!(waiting.at, 100.0);
+    assert_eq!(waiting.source, "claude");
+    // RMUX truth is untouched by the signal.
+    assert_eq!(by_id("RT-W").status, "running");
+    let done = by_id("RT-D").signal.clone().expect("attention signal");
+    assert_eq!(done.state, data::SignalState::Attention);
+    assert_eq!(by_id("RT-D").seen_at, Some(95.0));
+    assert_eq!(by_id("RT-D").signal_stamp, Some(("codex".into(), 90.0)));
+    // An unknown value is not a signal, but the hook still ran.
+    assert_eq!(by_id("RT-X").signal, None);
+    assert_eq!(by_id("RT-X").signal_stamp, Some(("hermes".into(), 80.0)));
+    // Archived rows carry none.
+    let archived = client.load_archived().unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].signal, None);
+}
+
+#[test]
+fn seen_marks_are_written_with_a_busy_timeout_and_never_block() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    add_signal_columns(&connection);
+    insert_runtime(
+        &connection,
+        "RT-A",
+        "operator-a",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    drop(connection);
+    let seen = |db: &Path| -> Option<f64> {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT seen_at FROM runtime_sessions WHERE id='RT-A'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    data::write_seen(&paths.runtime_db, "RT-A", 200.0).unwrap();
+    assert_eq!(seen(&paths.runtime_db), Some(200.0));
+    // MAX keeps the newer mark.
+    data::write_seen(&paths.runtime_db, "RT-A", 150.0).unwrap();
+    assert_eq!(seen(&paths.runtime_db), Some(200.0));
+    data::write_seen(&paths.runtime_db, "RT-A", 250.0).unwrap();
+    assert_eq!(seen(&paths.runtime_db), Some(250.0));
+
+    // A locked database: an error within 300 ms, never a wait.
+    let holder = Connection::open(&paths.runtime_db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let started = std::time::Instant::now();
+    let result = data::write_seen(&paths.runtime_db, "RT-A", 300.0);
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+    holder.execute_batch("ROLLBACK;").unwrap();
+    drop(holder);
+    assert_eq!(seen(&paths.runtime_db), Some(250.0));
+
+    // A legacy schema is a quiet no-op, and nothing is added to it.
+    let legacy = TempDir::new().unwrap();
+    let legacy_paths = self::paths(&legacy);
+    let connection = runtime_db(&legacy_paths.runtime_db, true);
+    insert_runtime(
+        &connection,
+        "RT-A",
+        "operator-a",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    drop(connection);
+    data::write_seen(&legacy_paths.runtime_db, "RT-A", 200.0).unwrap();
+    let columns: i64 = Connection::open(&legacy_paths.runtime_db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('runtime_sessions') WHERE name='seen_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0);
+    // A missing database is an error, and is never created.
+    let missing = legacy.path().join("absent/runtime.db");
+    assert!(data::write_seen(&missing, "RT-A", 1.0).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn an_answer_typed_through_agk_clears_only_an_older_waiting_signal() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    add_signal_columns(&connection);
+    insert_runtime(
+        &connection,
+        "RT-A",
+        "operator-a",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    let read = |db: &Path| -> (Option<String>, Option<f64>, Option<String>) {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT signal, signal_at, signal_source FROM runtime_sessions WHERE id='RT-A'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    // An older question is cleared and stamped `agk`.
+    set_signal(
+        &connection,
+        "RT-A",
+        "waiting",
+        "allow Bash(make)?",
+        100.0,
+        "claude",
+    );
+    data::clear_answered(&paths.runtime_db, "RT-A", 150.0).unwrap();
+    assert_eq!(
+        read(&paths.runtime_db),
+        (None, Some(150.0), Some("agk".into()))
+    );
+    // A newer question, or a turn end, is kept.
+    set_signal(
+        &connection,
+        "RT-A",
+        "waiting",
+        "allow Bash(ls)?",
+        200.0,
+        "claude",
+    );
+    data::clear_answered(&paths.runtime_db, "RT-A", 150.0).unwrap();
+    assert_eq!(read(&paths.runtime_db).0.as_deref(), Some("waiting"));
+    set_signal(&connection, "RT-A", "attention", "done", 210.0, "claude");
+    data::clear_answered(&paths.runtime_db, "RT-A", 300.0).unwrap();
+    assert_eq!(read(&paths.runtime_db).0.as_deref(), Some("attention"));
+    drop(connection);
+    // A locked database fails fast, like write_seen.
+    let holder = Connection::open(&paths.runtime_db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let started = std::time::Instant::now();
+    assert!(data::clear_answered(&paths.runtime_db, "RT-A", 400.0).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    holder.execute_batch("ROLLBACK;").unwrap();
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+fn mcp_log(root: &Path, project: &str, server: &str, file: &str, lines: &[&str]) -> PathBuf {
+    let path = root
+        .join(project)
+        .join(format!("mcp-logs-{server}"))
+        .join(file);
+    write(&path, &(lines.join("\n") + "\n"));
+    path
+}
+
+#[test]
+fn mcp_reports_come_from_the_newest_claude_log_per_server() {
+    use data::{McpOutcome, classify_mcp_log_line, load_mcp_reports, mcp_log_name};
+
+    assert_eq!(mcp_log_name("claude.ai Gmail"), "claude-ai-Gmail");
+    assert_eq!(mcp_log_name("chrome-devtools"), "chrome-devtools");
+    let connected = r#"{"debug":"Successfully connected to stdio server in 412ms","timestamp":"2026-12-06T10:00:00.000Z","sessionId":"s","cwd":"/x"}"#;
+    let (outcome, at) = classify_mcp_log_line(connected).unwrap();
+    assert_eq!(outcome, McpOutcome::Connected);
+    assert_eq!(at, Some(1_796_551_200.0));
+    for (line, expected) in [
+        (
+            r#"{"debug":"Authentication required for HTTP server"}"#,
+            McpOutcome::NeedsAuth,
+        ),
+        (
+            r#"{"debug":"Skipping connection (cached needs-auth)"}"#,
+            McpOutcome::NeedsAuth,
+        ),
+        (
+            r#"{"error":"McpClientRegistrationDeferredError: later"}"#,
+            McpOutcome::NeedsAuth,
+        ),
+        (
+            r#"{"debug":"Connection failed: spawn ENOENT"}"#,
+            McpOutcome::Failed,
+        ),
+        (
+            r#"{"debug":"Connection timeout triggered after 30000ms"}"#,
+            McpOutcome::Failed,
+        ),
+    ] {
+        assert_eq!(
+            classify_mcp_log_line(line).map(|(outcome, _)| outcome),
+            Some(expected),
+            "{line}"
+        );
+    }
+    for line in [
+        r#"{"debug":"Server stderr: Successfully connected (not a lifecycle line)"}"#,
+        r#"{"debug":"Calling tool search"}"#,
+        r#"{"error":"Server stderr: boom"}"#,
+        "not json",
+        "",
+    ] {
+        assert_eq!(classify_mcp_log_line(line), None, "{line}");
+    }
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("claude-cli-nodejs");
+    // Two projects log the same server; the newest file name wins.
+    mcp_log(
+        &root,
+        "-Users-a-one",
+        "chrome-devtools",
+        "2026-12-05T09-00-00-000Z.jsonl",
+        &[
+            r#"{"debug":"Successfully connected to stdio server","timestamp":"2026-12-05T09:00:01.000Z"}"#,
+        ],
+    );
+    mcp_log(
+        &root,
+        "-Users-a-two",
+        "chrome-devtools",
+        "2026-12-06T09-00-00-000Z.jsonl",
+        &[
+            r#"{"debug":"Successfully connected to stdio server","timestamp":"2026-12-06T09:00:01.000Z"}"#,
+            r#"{"debug":"Server stderr: Connection failed is only noise"}"#,
+            r#"{"debug":"Connection failed: closed","timestamp":"2026-12-06T09:05:00.000Z"}"#,
+            r#"{"debug":"Calling tool list_pages"}"#,
+        ],
+    );
+    mcp_log(
+        &root,
+        "-Users-a-one",
+        "chrome-devtools",
+        "2026-12-04T09-00-00-000Z.jsonl",
+        &[r#"{"debug":"Authentication required"}"#],
+    );
+    mcp_log(
+        &root,
+        "-Users-a-two",
+        "claude-ai-Gmail",
+        "2026-12-06T08-00-00-000Z.jsonl",
+        &[
+            r#"{"debug":"Authentication required for HTTP server","timestamp":"2026-12-06T08:00:00.000Z"}"#,
+        ],
+    );
+    // A server whose log holds no lifecycle line has no report.
+    mcp_log(
+        &root,
+        "-Users-a-two",
+        "quiet",
+        "2026-12-06T08-00-00-000Z.jsonl",
+        &[r#"{"debug":"Server stderr: hello"}"#],
+    );
+
+    let (reports, warning) = load_mcp_reports(&root, now_secs(), std::time::Duration::from_secs(5));
+    assert_eq!(warning, None);
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    let devtools = &reports["chrome-devtools"];
+    assert_eq!(devtools.outcome, McpOutcome::Failed);
+    assert_eq!(devtools.source, "Claude Code");
+    assert!(!reports.contains_key("quiet"));
+
+    // Both name forms match a record.
+    let mut records = vec![
+        record("claude.ai Gmail"),
+        record("chrome-devtools"),
+        record("filesystem"),
+    ];
+    data::attach_mcp_reports(&mut records, &reports);
+    assert_eq!(
+        records[0].report.as_ref().map(|r| r.outcome),
+        Some(McpOutcome::NeedsAuth)
+    );
+    assert_eq!(
+        records[1].report.as_ref().map(|r| r.outcome),
+        Some(McpOutcome::Failed)
+    );
+    assert_eq!(records[2].report, None);
+
+    // A missing cache is no reports and no warning.
+    let (reports, warning) = load_mcp_reports(
+        &temp.path().join("absent"),
+        now_secs(),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(reports.is_empty() && warning.is_none());
+}
+
+fn record(name: &str) -> data::CapabilityRecord {
+    data::CapabilityRecord {
+        name: name.to_owned(),
+        sources: vec!["Claude".into()],
+        transport: "stdio".into(),
+        status: "configured".into(),
+        toolkits: Vec::new(),
+        configs: Vec::new(),
+        report: None,
+    }
+}
+
+#[test]
+fn mcp_report_reader_is_bounded_and_skips_old_projects() {
+    use data::{
+        MCP_REPORT_CUT_SHORT, MCP_REPORT_MAX_AGE, MCP_REPORT_TAIL, McpOutcome, load_mcp_reports,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("claude-cli-nodejs");
+    mcp_log(
+        &root,
+        "-old-project",
+        "stale",
+        "2026-11-01T00-00-00-000Z.jsonl",
+        &[r#"{"debug":"Successfully connected"}"#],
+    );
+    // Seen from 8 days later, the project folder is past the 7-day skip.
+    let later = now_secs() + MCP_REPORT_MAX_AGE + 86_400.0;
+    let (reports, _) = load_mcp_reports(&root, later, std::time::Duration::from_secs(5));
+    assert!(reports.is_empty(), "{reports:?}");
+    let (reports, _) = load_mcp_reports(&root, now_secs(), std::time::Duration::from_secs(5));
+    assert_eq!(reports.len(), 1);
+
+    // Only the last 32 KiB is read: a lifecycle line before it is not seen.
+    let filler = format!(r#"{{"debug":"Calling tool {}"}}"#, "x".repeat(200));
+    let mut lines = vec![r#"{"debug":"Connection failed: early"}"#.to_owned()];
+    let needed = (MCP_REPORT_TAIL as usize) / filler.len() + 2;
+    lines.extend(std::iter::repeat_n(filler, needed));
+    let borrowed = lines.iter().map(String::as_str).collect::<Vec<_>>();
+    mcp_log(
+        &root,
+        "-tail",
+        "long",
+        "2026-12-06T00-00-00-000Z.jsonl",
+        &borrowed,
+    );
+    let (reports, _) = load_mcp_reports(&root, now_secs(), std::time::Duration::from_secs(5));
+    assert!(!reports.contains_key("long"), "{reports:?}");
+    let mut lines = borrowed.clone();
+    lines.push(r#"{"debug":"Successfully connected late"}"#);
+    mcp_log(
+        &root,
+        "-tail",
+        "long",
+        "2026-12-06T01-00-00-000Z.jsonl",
+        &lines,
+    );
+    let (reports, _) = load_mcp_reports(&root, now_secs(), std::time::Duration::from_secs(5));
+    assert_eq!(reports["long"].outcome, McpOutcome::Connected);
+
+    // At most 300 folders are listed.
+    let crowd = temp.path().join("crowd");
+    for index in 0..320 {
+        fs::create_dir_all(crowd.join(format!("p{index:03}"))).unwrap();
+    }
+    for index in 0..320 {
+        mcp_log(
+            &crowd,
+            &format!("p{index:03}"),
+            &format!("s{index:03}"),
+            "2026-12-06T00-00-00-000Z.jsonl",
+            &[r#"{"debug":"Successfully connected"}"#],
+        );
+    }
+    let (reports, _) = load_mcp_reports(&crowd, now_secs(), std::time::Duration::from_secs(5));
+    assert_eq!(reports.len(), 300);
+
+    // An exhausted budget stops with what it has and a warning.
+    let (reports, warning) = load_mcp_reports(&root, now_secs(), std::time::Duration::ZERO);
+    assert!(reports.is_empty());
+    assert_eq!(warning.as_deref(), Some(MCP_REPORT_CUT_SHORT));
+}
+
+#[test]
+fn mcp_reports_hold_no_log_text() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("claude-cli-nodejs");
+    mcp_log(
+        &root,
+        "-Users-a",
+        "remote",
+        "2026-12-06T00-00-00-000Z.jsonl",
+        &[
+            r#"{"debug":"Connection failed: https://secret.example.invalid/?token=TOP_SECRET","timestamp":"2026-12-06T00:00:00.000Z","cwd":"/Users/a/private"}"#,
+        ],
+    );
+    let (reports, _) = data::load_mcp_reports(&root, now_secs(), std::time::Duration::from_secs(5));
+    let mut records = vec![record("remote")];
+    data::attach_mcp_reports(&mut records, &reports);
+    let json = serde_json::to_value(&records[0]).unwrap();
+    let report = json["report"].as_object().expect("report");
+    let mut keys = report.keys().cloned().collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, ["at", "outcome", "source"]);
+    let text = json.to_string();
+    for secret in [
+        "TOP_SECRET",
+        "secret.example",
+        "private",
+        "Connection failed",
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+}
+
+#[test]
+fn pane_facts_never_overwrite_a_signal() {
+    use data::{apply_pane_facts, parse_pane_facts};
+
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    add_signal_columns(&connection);
+    insert_runtime(
+        &connection,
+        "RT-A",
+        "operator-a",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    set_signal(
+        &connection,
+        "RT-A",
+        "waiting",
+        "allow Bash(git push)?",
+        100.0,
+        "claude",
+    );
+    drop(connection);
+    let mut snapshot = RegistryClient::new("operator", paths).load(&["operator-a".into()]);
+    let before = snapshot.runtimes[0].signal.clone();
+    assert!(before.is_some());
+
+    // The pane is busy: status follows it, the signal stays.
+    let facts =
+        parse_pane_facts("operator-a\t0\t1095\t1000\t/srv\tclaude\t0\t0\t0\t%1\t\"claude\"\n");
+    apply_pane_facts(&mut snapshot, &facts, 1100.0);
+    assert_eq!(snapshot.runtimes[0].status, "working");
+    assert_eq!(snapshot.runtimes[0].signal, before);
+    // Quiet, then dead: still the same signal (the classifier ignores it on
+    // a dead row, the data keeps it).
+    apply_pane_facts(&mut snapshot, &facts, 5000.0);
+    assert_eq!(snapshot.runtimes[0].signal, before);
+    let dead =
+        parse_pane_facts("operator-a\t1\t1095\t1000\t/srv\tclaude\t0\t0\t0\t%1\t\"claude\"\n");
+    apply_pane_facts(&mut snapshot, &dead, 5000.0);
+    assert_eq!(snapshot.runtimes[0].status, "exited");
+    assert_eq!(snapshot.runtimes[0].signal, before);
 }
