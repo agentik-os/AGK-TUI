@@ -117,30 +117,30 @@ Codex 0.174 reads `~/.codex/hooks.json` (hooks are on by default). Codex trusts 
 
 ## Hermes
 
-Hermes 0.23.6 shell hooks go in the `hooks:` block of `~/.hermes/config.yaml`, and the same block in each profile that runs AGK sessions (`~/.hermes/profiles/unlock-agent/config.yaml` for Unlock Agent; the OpenRouter profile when there is one). Hermes runs the command with `shlex.split` and no shell, so the path must be absolute and cannot use `$HOME`. The block below is written for OLED (user `x`); on AGK use `/Users/agentikos/.local/lib/agk-terminal/scripts/agk_signal.py`.
+Hermes 0.23.6 shell hooks go in the `hooks:` block of `~/.hermes/config.yaml`, and the same block in each profile that runs AGK sessions (`~/.hermes/profiles/unlock-agent/config.yaml` for Unlock Agent; the OpenRouter profile when there is one). Hermes runs the command with `shlex.split` and no shell, so the path must be absolute and cannot use `$HOME`. Replace `YOU` with the macOS user name of that Mac (for example `/Users/agentikos/...` on AGK); `~` does not work here.
 
 ```yaml
 hooks:
   on_human_input_request:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_human_input_resolved:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   post_approval_response:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_prompt_settled:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   pre_llm_call:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_end:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_finalize:
-    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "/Users/YOU/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
 ```
 

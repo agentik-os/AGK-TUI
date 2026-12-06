@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                              ● 4 working   ○ 0 idle   DEMO
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● api-backend                                 now  │  api-backend  shell  feat/redesign-2   ~/Projects/AGK-TUI                        ● typing · 104×40
+   shell · AGK-TUI · working                        │
+ ● docs-site                                   now  │  host% echo session de demo api-backend
+   shell · AGK-TUI · working                        │  session de demo api-backend
+ ● ui                                          now  │  host%
+   agk-tui · AGK-TUI · working                      │
+ ● web-front                                   now  │
+   shell · AGK-TUI · working                        │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+  TYPING   keys go to shell   tab list   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy   paste arrives whole

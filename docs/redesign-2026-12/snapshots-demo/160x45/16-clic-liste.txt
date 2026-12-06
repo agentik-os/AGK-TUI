@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                              ● 4 working   ○ 0 idle   DEMO
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● api-backend                                 now  │  api-backend  shell  feat/redesign-2   ~/Projects/AGK-TUI                         preview · 104×40
+   shell · AGK-TUI · working                        │
+ ● docs-site                                   now  │
+   shell · AGK-TUI · working                        │
+ ● ui                                          now  │
+   agk-tui · AGK-TUI · working                      │
+ ● web-front                                   now  │
+   shell · AGK-TUI · working                        │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys

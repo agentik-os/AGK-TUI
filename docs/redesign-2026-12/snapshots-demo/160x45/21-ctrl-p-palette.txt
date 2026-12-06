@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                              ● 4 working   ○ 0 idle   DEMO
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● api-backend                                 now  │  api-backend  shell  feat/redesign-2   ~/Projects/AGK-TUI                         preview · 104×40
+   shell · AGK-TUI · working             ╭────────────────────────────────────────────────────────────────────────────╮
+ ● docs-site                             │                                                                            │
+   shell · AGK-TUI · working             │  › ▌Search sessions, actions, projects, library, settings                  │
+ ● ui                                    │                                                                            │
+   agk-tui · AGK-TUI · working           │  This session · api-backend                                                │
+ ● web-front                             │   Set title…                                                            r  │
+   shell · AGK-TUI · working             │   Auto-title with the local model                                       a  │
+                                         │   Rename session id…                                                    R  │
+                                         │   Close and archive…                                                    x  │
+                                         │   Copy session id                                                          │
+                                         │   Open and type                                                         ⏎  │
+                                         │                                                                            │
+                                         │  Create                                                                    │
+                                         │   New session…                                                          n  │
+                                         │   New OpenCode session in AGK-TUI                                          │
+                                         │                                                                            │
+                                         │  Go to                                                                     │
+                                         │   Sessions                                                              1  │
+                                         │   Projects                                                              2  │
+                                         │   Library                                                               3  │
+                                         │   Settings                                                              ,  │
+                                         │   Health                                                                s  │
+                                         │   Keys                                                                  ?  │
+                                         │                                                                            │
+                                         │  View                                                                      │
+                                         │   Toggle preview                                                        v  │
+                                         │   Hide list while typing                                                z  │
+                                         │   List order: by activity                                                  │
+                                         │                                                                            │
+                                         │  System                                                                    │
+                                         │   Colour depth: Auto-detect                                                │
+                                         │   Rescan                                                               F5  │
+                                         │   Reload AGK                                                       ctrl-r  │
+                                         │   Quit AGK                                                            q q  │
+                                         │                                                                            │
+                                         ╰────────────────────────────────────────────────────────────────────────────╯
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ LIST  ↑↓ move   ⏎ run   esc close                                                           searches 4 sessions · 0 projects · library not read yet · settings
