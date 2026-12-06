@@ -135,10 +135,12 @@ pub fn frame_layout_for(
         compact,
         kind,
     );
-    // The rail: an agent typed into with no list that leaves its floor.
+    // The rail: an agent typed into with no list that leaves its floor, or
+    // a shell whose list hides only for its floor (36 to 39 columns), so
+    // the NAV-PARITY click and wheel exits survive wherever a list did.
     let typing_pane = mode == Mode::Terminal && view == View::Sessions && focus == Focus::Detail;
     let rail = (typing_pane
-        && kind == PaneKind::Agent
+        && (kind == PaneKind::Agent || content.width >= TYPING_LIST_MIN_WIDTH)
         && split_preview
         && !hide_list_typing
         && list.width == 0
@@ -671,10 +673,13 @@ mod tests {
         // list hides while the pane owns the keys (deliberate change) and
         // still comes back under the list focus.
         assert_eq!(typing_list_width(36, true, PaneKind::Shell), None);
-        assert_eq!(
-            at(36, 20, View::Sessions, Mode::Terminal, false).list.width,
-            0
-        );
+        let narrow = at(36, 20, View::Sessions, Mode::Terminal, false);
+        assert_eq!(narrow.list.width, 0);
+        // The rail keeps the click and wheel exits the list gave.
+        assert_eq!(narrow.rail, Some(Rect::new(0, 2, RAIL_WIDTH, 16)));
+        assert_eq!(narrow.pane.x, RAIL_WIDTH);
+        // Under 36 columns a shell never had a list: no rail either.
+        assert_eq!(at(35, 20, View::Sessions, Mode::Terminal, false).rail, None);
         assert!(typing_list_fits(36, true));
         assert_eq!(typing_list_width(40, true, PaneKind::Shell), Some(16));
     }

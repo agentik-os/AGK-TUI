@@ -78,7 +78,7 @@ Agent typing (list rect | pane width):
 | 120x30 | 48 \| 67 | 48 \| 67 |
 | 160x45 | 51 \| 104 | 51 \| 104 |
 
-Shells keep their numbers; from 36 to 39 columns a compact shell's typing list now hides (a 16-column pane is under the 20-column floor) and still comes back under the list focus. (#163)
+Shells keep their numbers; from 36 to 39 columns a compact shell's typing list now hides (a 16-column pane is under the 20-column floor), the same 2-column rail stays on the left so the click and wheel exits survive (verifier fix), and the list still comes back under the list focus. Under 36 columns a shell never had a list and gets no rail. (#163, #164)
 
 ### 3.2 No resize under the list focus
 
