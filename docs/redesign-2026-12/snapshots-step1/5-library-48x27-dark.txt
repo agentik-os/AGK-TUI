@@ -1,27 +1,27 @@
  agk   Library ›                       ● 4  ○ 3
+────────────────────────────────────────────────
+ Agents 1  OS 0  MCP 32  Skills 104  Rules 4
 
- Agents 1   OS 0   MCP 32   Skills 3   Rules 1
-
- ● server-00  Claude · stdio · connected
- ● server-01  Claude · stdio · configured
- ● server-02  Claude · stdio · configured
- ● server-03  Claude · stdio · connected
- ● server-04  Claude · stdio · configured
- ● server-05  Claude · stdio · configured
- ● server-06  Claude · stdio · connected
- ● server-07  Claude · stdio · configured
- ● server-08  Claude · stdio · configured
- ● server-09  Claude · stdio · connected
- ● server-10  Claude · stdio · configured
- ● server-11  Claude · stdio · configured
- ● server-12  Claude · stdio · connected
- ● server-13  Claude · stdio · configured
- ● server-14  Claude · stdio · configured
- ● server-15  Claude · stdio · connected
- ● server-16  Claude · stdio · configured
- ● server-17  Claude · stdio · configured
- ● server-18  Claude · stdio · connected
- ● server-19  Claude · stdio · configured
- ● server-20  Claude · stdio · configured
-
- LIST  tab section   ↑↓ move   ⏎ open
+ ✕ server-06          failed 5m
+ ✕ server-07          needs sign-in
+ ○ Composio           signed in
+ ● server-03          connected 3m
+ ● server-04          connected 3m
+ ● server-05          connected 3m
+ ○ server-08          not checked
+ ○ server-09          not checked
+ ○ server-10          not checked
+ ○ server-11          not checked
+ ○ server-12          not checked
+ ○ server-13          not checked
+ ○ server-14          not checked
+ ○ server-15          not checked
+ ○ server-16          not checked
+ ○ server-17          not checked
+ ○ server-18          not checked
+ ○ server-19          not checked
+ ○ server-20          not checked
+ ○ server-21          not checked
+ 12 more
+────────────────────────────────────────────────
+ LIST  tab section          library read 2m ago

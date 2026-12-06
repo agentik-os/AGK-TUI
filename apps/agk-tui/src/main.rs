@@ -65,6 +65,8 @@ const FOOTER_CONTEXT_REFRESH_TIME: Duration = Duration::from_millis(250);
 const REGISTRY_REFRESH_TIME: Duration = Duration::from_millis(1000);
 const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+/// Two Tabs this close together zoom the typing pane (perf build: 320 ms).
+const DOUBLE_TAB_TIME: Duration = Duration::from_millis(320);
 /// Consecutive failed refreshes before the RMUX connection is rebuilt.
 const RECONNECT_AFTER_FAILURES: u32 = 3;
 /// How often a healthy preview re-reads which pane currently owns the session.
@@ -654,7 +656,9 @@ fn seen_due(app: &mut App, now: Instant, preview_visible: bool) -> Option<String
         return None;
     }
     let id = app.current_session().map(|runtime| runtime.id.clone())?;
-    if app.mode == Mode::Terminal {
+    // The TYPING session is seen at once; a session browsed under the list
+    // focus (Tab while typing) is seen by dwell, like a LIST selection.
+    if app.typing_in_pane() {
         app.dwell = None;
         return Some(id);
     }
@@ -827,6 +831,7 @@ async fn run(
     let mut rendered_layout = None;
     let mut refresh_failures = 0u32;
     let mut last_click: Option<(u16, u16, Instant)> = None;
+    let mut last_tab_at: Option<Instant> = None;
     let mut grid_capture_pending = false;
     let mut shown_title: Option<String> = None;
     // Text a provider copied (OSC 52, copy-mode) lands in an RMUX buffer.
@@ -1070,6 +1075,7 @@ async fn run(
                             pending_session = None;
                             dirty = true;
                             if enter_terminal {
+                                app.typed_session = Some(name.clone());
                                 app.mode = Mode::Terminal;
                                 app.focus = Focus::Detail;
                                 app.expanded = false;
@@ -1166,14 +1172,10 @@ async fn run(
             dirty = true;
         }
         let size = terminal.size()?;
-        let layout = (
-            app.mode,
-            app.view,
-            app.preferences.split_preview,
-            app.preferences.hide_list_while_typing,
-            size.width,
-            size.height,
-        );
+        // The drawn geometry itself: Tab between the typing pane and the
+        // list beside it changes nothing here, so it never forces a clear;
+        // a zoom, `z` or a resize does.
+        let layout = (app.mode, app.view, frame_layout_of(app, size));
         if rendered_layout != Some(layout) {
             // Mode changes and responsive pane transitions rewrite large areas.
             // Force the physical terminal to match Ratatui's model instead of
@@ -1300,7 +1302,7 @@ async fn run(
         }
 
         let mut typed = String::new();
-        for event in queued_events {
+        for mut event in queued_events {
             if !typed.is_empty() && typed_character(&event).is_none() {
                 send_typed(rmux, app, &mut preview_cache, &mut typed, drain_started).await;
             }
@@ -1332,8 +1334,29 @@ async fn run(
                     }
                 }
             }
+            if !matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release)
+                && !matches!(&event, Event::Key(key) if accepts_key(key) && key.code == KeyCode::Tab)
+            {
+                last_tab_at = None;
+            }
+            let mut replay_enter = false;
             if app.mode == Mode::Terminal {
                 match &event {
+                    Event::Key(key) if accepts_key(key) && key.code == KeyCode::Tab => {
+                        // Tab is AGK's while typing, as in the perf build:
+                        // the list beside the pane takes the focus, a quick
+                        // double Tab zooms the pane, Tab again restores.
+                        let double = register_tab(&mut last_tab_at, Instant::now());
+                        let size = terminal.size()?;
+                        let selected_before = app.selected_session_name().map(str::to_owned);
+                        typing_tab(app, double, list_beside_pane(size));
+                        if selected_before.as_deref() != app.selected_session_name() {
+                            preview_cache.clear();
+                        }
+                        preview_cache.invalidate_layout();
+                        preview_refresh_requested = true;
+                        continue;
+                    }
                     Event::Key(key) if accepts_key(key) => match typing_key_route(app, key) {
                         TypingKey::LeaveTyping => {
                             leave_typing(app);
@@ -1345,20 +1368,46 @@ async fn run(
                             preview_refresh_requested = true;
                             continue;
                         }
+                        TypingKey::ListMoved => {
+                            // Another session under the list focus: its
+                            // preview is live at once.
+                            preview_cache.clear();
+                            preview_refresh_requested = true;
+                            continue;
+                        }
+                        TypingKey::ListEntered => {
+                            preview_cache.invalidate_layout();
+                            preview_refresh_requested = true;
+                            continue;
+                        }
+                        TypingKey::Swallow => continue,
+                        TypingKey::Control => {
+                            // Enter on an ended row lands here too: the
+                            // LIST dispatcher resumes it.
+                            // Every other LIST key works from the list focus:
+                            // AGK leaves typing and the normal dispatcher
+                            // below runs it (n, x, r, q, ←/→, space, …).
+                            app.mode = Mode::Control;
+                            app.view = View::Sessions;
+                            app.expanded = false;
+                            preview_cache.invalidate_layout();
+                            preview_refresh_requested = true;
+                        }
                         TypingKey::Forward => {}
                     },
                     Event::Mouse(mouse) => {
                         let size = terminal.size()?;
                         match typing_mouse(app, mouse, size) {
                             TypingMouse::Ignore => continue,
-                            TypingMouse::LeftTyping => {
+                            TypingMouse::LeftTyping
+                            | TypingMouse::Switched
+                            | TypingMouse::ListMoved => {
                                 preview_cache.clear();
                                 preview_cache.invalidate_layout();
                                 preview_refresh_requested = true;
                                 continue;
                             }
-                            TypingMouse::Switched => {
-                                preview_cache.clear();
+                            TypingMouse::Focused => {
                                 preview_cache.invalidate_layout();
                                 preview_refresh_requested = true;
                                 continue;
@@ -1367,18 +1416,50 @@ async fn run(
                                 preview_refresh_requested = true;
                                 continue;
                             }
+                            TypingMouse::FocusedForward => {
+                                // Falls through to the provider below.
+                                preview_cache.invalidate_layout();
+                                preview_refresh_requested = true;
+                            }
+                            TypingMouse::Resume => {
+                                // typing_mouse left typing; the LIST
+                                // dispatcher below runs Enter on the row.
+                                replay_enter = true;
+                                preview_cache.invalidate_layout();
+                                preview_refresh_requested = true;
+                            }
                             TypingMouse::Forward => {}
                         }
                     }
-                    Event::Resize(_, _) => {
+                    Event::Paste(_) if app.focus == Focus::List => {
+                        app.status =
+                            Some("The list has the focus; tab returns to the session".into());
+                        continue;
+                    }
+                    Event::Resize(width, height) => {
+                        // The focus never stays on a list that is not drawn:
+                        // too narrow for it, back to LIST as Tab would go.
+                        if app.typing_list_focus()
+                            && !list_beside_pane(ratatui::layout::Size::new(*width, *height))
+                        {
+                            leave_typing(app);
+                        }
                         preview_cache.invalidate_layout();
                         preview_refresh_requested = true;
                         continue;
                     }
                     _ => {}
                 }
-                // Every other key, Tab and ctrl-r included, goes to the
-                // provider. Ctrl-g is the only key AGK keeps while typing.
+            }
+            if replay_enter {
+                event = Event::Key(enter_key());
+            }
+            if app.mode == Mode::Terminal {
+                // Every other key, Esc, shift-Tab and ctrl-r included, goes
+                // to the provider. Tab and Ctrl-g are the keys AGK keeps.
+                if app.focus != Focus::Detail {
+                    continue;
+                }
                 {
                     // AGK never interleaves its paste with the user's keys.
                     if pending_prompt
@@ -1445,7 +1526,8 @@ async fn run(
                             && app.view == View::Sessions
                             && !app.overlay.is_open() =>
                     {
-                        if session_tab(app, detail_available) {
+                        let double = register_tab(&mut last_tab_at, Instant::now());
+                        if session_tab(app, detail_available, double) {
                             Action::EnterTerminal
                         } else {
                             Action::None
@@ -1753,7 +1835,7 @@ fn frame_layout_of(app: &App, size: ratatui::layout::Size) -> layout::FrameLayou
         app.mode,
         app.focus,
         app.preferences.split_preview,
-        app.preferences.hide_list_while_typing,
+        app.list_hidden_while_typing(),
     )
 }
 
@@ -2114,11 +2196,13 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
 
     let width = app.preview_width;
     let height = app.preview_height;
-    // Only the session being typed into is resized. A preview beside the
-    // list is drawn cropped instead: resizing on mere selection made two AGK
+    // Only the session being typed into is resized, under the list focus
+    // too (a zoom that ends, or the saved `z`, changes the pane width when
+    // Tab brings the list back). A preview beside the list is drawn
+    // cropped instead: resizing on mere selection made two AGK
     // windows of different sizes fight over the same session, and every
     // resize forces the provider (Claude, Codex) to reflow its whole screen.
-    if app.mode == Mode::Terminal
+    if follows_pane_size(app, &session_name)
         && jobs::should_resize(app)
         && width > 1
         && height > 1
@@ -2342,7 +2426,7 @@ fn resize_window(target: &str, width: u16, height: u16) -> bool {
         .args([
             "resize-window",
             "-t",
-            target,
+            &terminal::pane_target(target),
             "-x",
             &width.to_string(),
             "-y",
@@ -2389,7 +2473,8 @@ fn capture_visible(target: &str) -> Result<Vec<String>, String> {
 }
 
 fn capture_pane(target: &str, extra: &[&str]) -> Result<Vec<String>, String> {
-    let mut args = vec!["capture-pane", "-p", "-t", target];
+    let target = terminal::pane_target(target);
+    let mut args = vec!["capture-pane", "-p", "-t", target.as_str()];
     args.extend(extra);
     let output = Command::new("rmux")
         .args(args)
@@ -2423,7 +2508,13 @@ const PRIMARY_PANE_FORMAT: &str =
 
 fn list_primary_pane(session: &str) -> Result<PrimaryPane, String> {
     let output = Command::new("rmux")
-        .args(["list-panes", "-t", session, "-F", PRIMARY_PANE_FORMAT])
+        .args([
+            "list-panes",
+            "-t",
+            &terminal::pane_target(session),
+            "-F",
+            PRIMARY_PANE_FORMAT,
+        ])
         .output()
         .map_err(|error| format!("rmux list-panes: {error}"))?;
     if !output.status.success() {
@@ -2814,7 +2905,7 @@ async fn send_terminal_event(
 
 fn send_cli_keys(target: &str, literal: bool, keys: &[&str]) -> bool {
     let mut command = Command::new("rmux");
-    command.args(["send-keys", "-t", target]);
+    command.args(["send-keys", "-t", &terminal::pane_target(target)]);
     if literal {
         command.arg("-l");
     }
@@ -2999,11 +3090,18 @@ fn rmux_key_token(key: KeyEvent) -> Option<String> {
 }
 
 fn current_rmux_session() -> Option<String> {
+    let own_tty = own_tty();
     resolve_current_rmux_session_with(
         |name| std::env::var(name).ok(),
         |pane| {
             let output = Command::new("rmux")
-                .args(["display-message", "-p", "-t", pane, "#{session_name}"])
+                .args([
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane,
+                    "#{pane_tty}\t#{session_name}",
+                ])
                 .output()
                 .ok()?;
             output
@@ -3011,25 +3109,59 @@ fn current_rmux_session() -> Option<String> {
                 .success()
                 .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
         },
+        own_tty.as_deref(),
     )
 }
 
-fn resolve_current_rmux_session_with<E, D>(mut env_var: E, mut display_session: D) -> Option<String>
+/// The terminal device AGK draws on (`/dev/ttys003`), if it has one.
+fn own_tty() -> Option<String> {
+    // SAFETY: ttyname returns a pointer to a static buffer or null; it is copied at once.
+    unsafe {
+        let ptr = libc::ttyname(0);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
+    }
+}
+
+/// The RMUX session AGK runs inside, so its own row is never mirrored into
+/// itself. `display` answers `{pane_tty}\t{session_name}` for `$RMUX_PANE`.
+///
+/// AGK opened in a `display-popup` (the owner's C-Space) is not inside any
+/// pane: the popup has its own terminal, and an inherited `RMUX_PANE`
+/// names the pane under the popup. That session must stay enterable, so a
+/// pane whose terminal is not AGK's own is not AGK's session.
+fn resolve_current_rmux_session_with<E, D>(
+    mut env_var: E,
+    mut display: D,
+    own_tty: Option<&str>,
+) -> Option<String>
 where
     E: FnMut(&str) -> Option<String>,
     D: FnMut(&str) -> Option<String>,
 {
-    fn nonempty(value: String) -> Option<String> {
+    fn nonempty(value: &str) -> Option<String> {
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     }
 
-    env_var("RMUX_PANE")
-        .and_then(nonempty)
-        .and_then(|pane| display_session(&pane))
-        .and_then(nonempty)
-        .or_else(|| env_var("RMUX_SESSION").and_then(nonempty))
-        .or_else(|| env_var("TMUX_SESSION").and_then(nonempty))
+    if let Some(pane) = env_var("RMUX_PANE").and_then(|pane| nonempty(&pane))
+        && let Some(answer) = display(&pane)
+    {
+        let answer = answer.trim_end_matches(['\n', '\r']);
+        let (tty, session) = answer.split_once('\t').unwrap_or(("", answer));
+        let tty = tty.trim();
+        if own_tty.is_some_and(|own| !tty.is_empty() && own != tty) {
+            return None;
+        }
+        if let Some(session) = nonempty(session) {
+            return Some(session);
+        }
+    }
+    env_var("RMUX_SESSION")
+        .and_then(|value| nonempty(&value))
+        .or_else(|| env_var("TMUX_SESSION").and_then(|value| nonempty(&value)))
 }
 
 fn current_pane_facts(app: &App) -> Option<&data::PaneFacts> {
@@ -3040,8 +3172,7 @@ fn current_pane_facts(app: &App) -> Option<&data::PaneFacts> {
 
 /// True while a full-screen program (not RMUX) owns scrolling in the pane.
 fn program_owns_screen(app: &App) -> bool {
-    !app.selected_is_current_rmux_session()
-        && current_pane_facts(app).is_some_and(|facts| facts.alternate)
+    app.program_owns_screen()
 }
 
 /// How one wheel notch is delivered to a full-screen program.
@@ -3094,7 +3225,7 @@ fn program_wheel(app: &App, mouse: &MouseEvent) -> Option<WheelInput> {
 
 fn send_wheel(target: &str, wheel: &WheelInput) {
     let mut command = Command::new("rmux");
-    command.args(["send-keys", "-t", target]);
+    command.args(["send-keys", "-t", &terminal::pane_target(target)]);
     match wheel {
         WheelInput::Report(report) => command.args(["-l", report.as_str()]),
         WheelInput::Keys(key) => command.args(["-N", WHEEL_LINES, key]),
@@ -3424,8 +3555,18 @@ enum TypingMouse {
     LeftTyping,
     /// A row click switched to another session and stayed in typing.
     Switched,
+    /// The list took the focus, or its selection moved under it.
+    ListMoved,
+    /// The focus moved between the list and the pane, same session.
+    Focused,
     /// The pane history scrolled.
     Scrolled,
+    /// A pane click under the list focus typed into the session: the
+    /// focus moved to the pane and the click goes on to the provider too.
+    FocusedForward,
+    /// A second click on an ended row: AGK leaves typing and the LIST
+    /// dispatcher runs Enter on it (resume), exactly as in LIST.
+    Resume,
     /// The event belongs to the provider.
     Forward,
 }
@@ -3439,7 +3580,29 @@ fn leave_typing(app: &mut App) {
     app.scroll_preview_live();
 }
 
-/// Mouse handling while typing.
+/// Puts the focus on the list beside the pane while typing (Terminal mode
+/// stays): the session keeps its live preview and nothing is sent to it.
+fn focus_list_while_typing(app: &mut App) {
+    app.focus = Focus::List;
+    app.expanded = false;
+    app.scroll_preview_live();
+}
+
+/// Mouse handling while typing, as in the perf build plus the redesign's
+/// row clicks:
+/// - a header click leaves typing (a view name also opens that view);
+/// - with the pane focused, a click on another row switches the typing to
+///   it; a click on the selected row or on empty list space, or the wheel
+///   over the list, moves the focus to the list (the wheel also moves the
+///   selection by 3);
+/// - with the list focused, a row click selects (live preview) and a
+///   second click types into it (an ended row resumes, as in LIST); a
+///   click on the pane types into the selected session and reaches the
+///   provider too, and the wheel over the pane gives it the focus and
+///   scrolls its history (both as in the perf build);
+/// - a refused row click (the row running AGK, an ended row) leaves the
+///   focus on the list with that row selected, and the status says why;
+/// - the pane's wheel scrolls its history.
 fn typing_mouse(
     app: &mut App,
     mouse: &MouseEvent,
@@ -3448,6 +3611,10 @@ fn typing_mouse(
     let frame = frame_layout_of(app, terminal_size);
     let point = ratatui::layout::Position::new(mouse.column, mouse.row);
     let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+    let wheel = matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    );
     if mouse.row == frame.header.y {
         if !click {
             return TypingMouse::Ignore;
@@ -3455,9 +3622,6 @@ fn typing_mouse(
         let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
             .into_iter()
             .find(|(range, _)| range.contains(&mouse.column));
-        if hit.is_none() && !frame.compact {
-            return TypingMouse::Ignore;
-        }
         leave_typing(app);
         if let Some((_, top)) = hit {
             app.set_top_view(top);
@@ -3465,40 +3629,101 @@ fn typing_mouse(
         return TypingMouse::LeftTyping;
     }
     if frame.list.width > 0 && frame.list.contains(point) {
-        match mouse.kind {
-            // A stray wheel over the list must not end typing or move the
-            // session the keys go to; Ctrl-g, a header click or a row click
-            // are the deliberate ways.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => TypingMouse::Ignore,
-            MouseEventKind::Down(MouseButton::Left) => {
-                let rows = ui::list_rows(app, frame.list);
-                let Some(index) = layout::row_at(
-                    rows,
-                    mouse.row,
-                    app.list_offset.get(),
-                    ui::list_row_height(app),
-                )
-                .filter(|index| *index < app.visible_len()) else {
-                    return TypingMouse::Ignore;
-                };
-                let before = app.selected;
-                if index == before {
-                    return TypingMouse::Ignore;
+        if wheel {
+            focus_list_while_typing(app);
+            for _ in 0..3 {
+                if mouse.kind == MouseEventKind::ScrollUp {
+                    app.select_previous();
+                } else {
+                    app.select_next();
                 }
+            }
+            return TypingMouse::ListMoved;
+        }
+        if !click {
+            return TypingMouse::Ignore;
+        }
+        let rows = ui::list_rows(app, frame.list);
+        let index = layout::row_at(
+            rows,
+            mouse.row,
+            app.list_offset.get(),
+            ui::list_row_height(app),
+        )
+        .filter(|index| *index < app.visible_len());
+        let before = app.selected;
+        if app.focus == Focus::List {
+            return match index {
+                Some(index) if index == before => {
+                    if selected_needs_resume(app) {
+                        leave_typing(app);
+                        TypingMouse::Resume
+                    } else if enter_selected_terminal(app) {
+                        TypingMouse::Focused
+                    } else {
+                        TypingMouse::Ignore
+                    }
+                }
+                Some(index) => {
+                    app.select_index(index);
+                    TypingMouse::ListMoved
+                }
+                None => TypingMouse::Ignore,
+            };
+        }
+        return match index {
+            Some(index) if index != before => {
                 app.select_index(index);
                 if enter_selected_terminal(app) {
                     TypingMouse::Switched
                 } else {
-                    // The same refusals as Enter apply; typing stays on the
-                    // session it was on.
-                    app.select_index(before);
-                    TypingMouse::Ignore
+                    // The same refusals as Enter apply: the list takes the
+                    // focus on the clicked row and the status says why, so
+                    // ⏎ there acts on that row (resume), never on the
+                    // program of the session typed into before.
+                    focus_list_while_typing(app);
+                    TypingMouse::ListMoved
                 }
             }
-            _ => TypingMouse::Ignore,
+            // The selected row or empty list space: the list takes the
+            // focus, as a click on the list did in the perf build.
+            _ => {
+                focus_list_while_typing(app);
+                TypingMouse::Focused
+            }
+        };
+    }
+    if frame.pane.contains(point) || frame.pane_header.contains(point) {
+        if app.focus == Focus::List {
+            if wheel {
+                // As in the perf build: the pane takes the focus back and
+                // its history scrolls. A refused entry only scrolls.
+                let entered = enter_selected_terminal(app);
+                if mouse.kind == MouseEventKind::ScrollUp {
+                    app.scroll_preview_up(3);
+                } else {
+                    app.scroll_preview_down(3);
+                }
+                return if entered {
+                    TypingMouse::Focused
+                } else {
+                    TypingMouse::Scrolled
+                };
+            }
+            if !click || !enter_selected_terminal(app) {
+                return TypingMouse::Ignore;
+            }
+            // The click also reaches the program (a cursor move, a TUI
+            // button), as in the perf build; the pane header only focuses.
+            return if frame.pane.contains(point) {
+                TypingMouse::FocusedForward
+            } else {
+                TypingMouse::Focused
+            };
         }
-    } else if frame.pane.contains(point) {
-        app.focus = Focus::Detail;
+        if !frame.pane.contains(point) {
+            return TypingMouse::Ignore;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 app.scroll_preview_up(3);
@@ -3523,19 +3748,102 @@ fn accepts_key(key: &KeyEvent) -> bool {
 enum TypingKey {
     LeaveTyping,
     Scroll,
+    /// List focus: the selection moved; the new session previews live.
+    ListMoved,
+    /// List focus: Enter typed into the selected session.
+    ListEntered,
+    /// List focus: a key with no meaning there (refused Enter included).
+    Swallow,
+    /// List focus: a LIST key; AGK leaves typing and dispatches it.
+    Control,
     Forward,
 }
 
-/// Where a key goes while typing. Ctrl-g is the only key AGK keeps; the
-/// history keys move the local mirror; everything else, Tab and ctrl-r
-/// included, goes to the provider.
+/// Where a key goes while typing (Tab is handled before, by `typing_tab`).
+/// With the pane focused, Ctrl-g leaves, the history keys move the local
+/// mirror (unless a full-screen program owns the screen) and everything
+/// else, Esc, shift-Tab and ctrl-r included, goes to the provider. With the
+/// list focused (after one Tab), ↑↓ and j/k switch sessions with a live
+/// preview, Enter types into the selected one, and every other LIST key (n,
+/// x, r, q, ←/→, space, …) runs as it does in LIST; an ended row resumes on
+/// Enter as in LIST; Esc and keys with no meaning there are swallowed.
 fn typing_key_route(app: &mut App, key: &KeyEvent) -> TypingKey {
     if terminal_returns_to_control(key) {
-        TypingKey::LeaveTyping
-    } else if !program_owns_screen(app) && terminal_scroll_key(app, key) {
+        return TypingKey::LeaveTyping;
+    }
+    if app.focus == Focus::List {
+        return terminal_sidebar_route(app, key);
+    }
+    if !program_owns_screen(app) && terminal_scroll_key(app, key) {
         TypingKey::Scroll
     } else {
         TypingKey::Forward
+    }
+}
+
+/// The list focus while typing (old `terminal_sidebar_key`).
+fn terminal_sidebar_route(app: &mut App, key: &KeyEvent) -> TypingKey {
+    if terminal_sidebar_key(app, key) {
+        return TypingKey::ListMoved;
+    }
+    if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+        // An ended row resumes exactly as in LIST.
+        if selected_needs_resume(app) {
+            return TypingKey::Control;
+        }
+        return if enter_selected_terminal(app) {
+            TypingKey::ListEntered
+        } else {
+            TypingKey::Swallow
+        };
+    }
+    if terminal_sidebar_control_key(key) || terminal_top_nav_key(key) || list_command_key(key) {
+        TypingKey::Control
+    } else {
+        TypingKey::Swallow
+    }
+}
+
+/// ↑↓ and j/k move the selection under the list focus.
+fn terminal_sidebar_key(app: &mut App, key: &KeyEvent) -> bool {
+    if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+        return false;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => app.select_previous(),
+        KeyCode::Down | KeyCode::Char('j') => app.select_next(),
+        _ => return false,
+    }
+    true
+}
+
+/// The session actions the perf build routed out of provider input.
+fn terminal_sidebar_control_key(key: &KeyEvent) -> bool {
+    (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('n' | 'x' | 'r' | 'q')))
+        || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('r'))
+}
+
+/// ←/→ stay the top-menu axis under the list focus.
+fn terminal_top_nav_key(key: &KeyEvent) -> bool {
+    key.modifiers.is_empty() && matches!(key.code, KeyCode::Left | KeyCode::Right)
+}
+
+/// The other LIST keys, usable from the list focus too: the redesign's
+/// commands (space next ◆, a, R, /, ctrl-p, ?, A, v, z, digits, ",", s,
+/// F5). Esc is not one: it is swallowed, as in the perf build, so a habit
+/// Esc never drops the terminal view.
+fn list_command_key(key: &KeyEvent) -> bool {
+    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char(character) if plain => {
+            matches!(
+                character,
+                ' ' | 'a' | 'R' | '/' | '?' | 'A' | 'v' | 'z' | ',' | 's'
+            ) || character.is_ascii_digit()
+        }
+        KeyCode::Char('p') => key.modifiers == KeyModifiers::CONTROL,
+        KeyCode::F(5) => true,
+        _ => false,
     }
 }
 
@@ -3545,14 +3853,7 @@ fn terminal_returns_to_control(key: &KeyEvent) -> bool {
 
 /// `~/.local/state/agk/open-request-<tty>` for the terminal AGK runs in, if it has one.
 fn open_request_path() -> Option<std::path::PathBuf> {
-    // SAFETY: ttyname returns a pointer to a static buffer or null; it is copied at once.
-    let tty = unsafe {
-        let ptr = libc::ttyname(0);
-        if ptr.is_null() {
-            return None;
-        }
-        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
-    };
+    let tty = own_tty()?;
     let tty = tty.rsplit('/').next()?.to_owned();
     let home = std::env::var_os("HOME")?;
     Some(
@@ -3588,27 +3889,43 @@ fn read_open_request(path: &std::path::Path) -> Option<String> {
     }
 }
 
+/// True when the selected session has ended (and is not the one running
+/// AGK): Enter on it belongs to the LIST dispatcher, which resumes it.
+fn selected_needs_resume(app: &App) -> bool {
+    !app.selected_is_current_rmux_session()
+        && app.current_session().is_some_and(|runtime| !runtime.live)
+}
+
+/// Types into the selected session. A refusal says why in the status and
+/// never leaves the focus on a pane that takes no keys: in LIST it goes
+/// back to the list (old regression: the arrows then scrolled an empty
+/// preview), and while typing it stays where it was.
 fn enter_selected_terminal(app: &mut App) -> bool {
-    if app.selected_is_current_rmux_session() {
-        app.status =
-            Some("This session is running AGK; recursive terminal mode is disabled".into());
-        return false;
-    }
-    if let Some(runtime) = app.current_session().filter(|runtime| !runtime.live) {
-        app.status = Some(
+    let refusal = if app.selected_is_current_rmux_session() {
+        Some("This session is running AGK itself; it cannot be typed into from here".to_owned())
+    } else if let Some(runtime) = app.current_session().filter(|runtime| !runtime.live) {
+        Some(
             if runtime.native_session.is_some() {
-                "This session has ended; press Enter to resume it"
+                "This session has ended; ⏎ resumes it"
             } else {
                 "This session has ended; archive it with x"
             }
             .into(),
-        );
+        )
+    } else if app.current_session().is_none() {
+        Some("No session selected".into())
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        app.status = Some(refusal);
+        if app.mode != Mode::Terminal {
+            app.focus = Focus::List;
+            app.expanded = false;
+        }
         return false;
     }
-    if app.current_session().is_none() {
-        app.status = Some("No session selected".into());
-        return false;
-    }
+    app.typed_session = app.selected_session_name().map(str::to_owned);
     app.mode = Mode::Terminal;
     app.view = View::Sessions;
     app.focus = Focus::Detail;
@@ -3617,15 +3934,80 @@ fn enter_selected_terminal(app: &mut App) -> bool {
     true
 }
 
-/// A single Tab on the Sessions list enters the pane. Returns true when
-/// the provider pane owns input after the transition.
-fn session_tab(app: &mut App, detail_available: bool) -> bool {
+/// True for the second of two Tabs within `DOUBLE_TAB_TIME`. A third Tab
+/// starts a new pair.
+fn register_tab(last_tab_at: &mut Option<Instant>, now: Instant) -> bool {
+    let double =
+        last_tab_at.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_TAB_TIME);
+    *last_tab_at = (!double).then_some(now);
+    double
+}
+
+/// Tab in LIST and in the compact pane view. Returns true when the pane
+/// should own input next (the caller enters typing, with its refusals).
+fn session_tab(app: &mut App, detail_available: bool, double: bool) -> bool {
+    if double && detail_available {
+        app.focus = Focus::Detail;
+        return true;
+    }
+    if app.expanded {
+        app.expanded = false;
+        app.focus = Focus::List;
+        return false;
+    }
     app.focus = if app.focus == Focus::List && detail_available {
         Focus::Detail
     } else {
         Focus::List
     };
     app.focus == Focus::Detail
+}
+
+/// True when `session` is the one being typed into: the pane owns the
+/// keys, or the list has the focus beside the session last entered.
+fn follows_pane_size(app: &App, session: &str) -> bool {
+    app.typing_in_pane()
+        || (app.typing_list_focus() && app.typed_session.as_deref() == Some(session))
+}
+
+/// True when the list can stand beside the typing pane under the list
+/// focus: every terminal at least `TYPING_LIST_MIN_WIDTH` wide, compact and
+/// split-off included (the perf build kept it there too). Only narrower,
+/// Tab while typing returns to LIST.
+fn list_beside_pane(size: ratatui::layout::Size) -> bool {
+    layout::typing_list_fits(
+        size.width,
+        density(size.width, size.height) == Density::Compact,
+    )
+}
+
+/// Tab while typing (Terminal mode), as in the perf build:
+/// - pane focused: the list beside it takes the focus; the terminal view,
+///   the session and its live preview stay;
+/// - list focused: the pane takes the focus again, on the session now
+///   selected (the same refusals as Enter);
+/// - a quick double Tab zooms the pane full width and keeps typing; it is
+///   temporary (never saved) and the next Tab brings the list back.
+///
+/// Returns true when the pane owns input afterwards.
+fn typing_tab(app: &mut App, double: bool, list_beside: bool) -> bool {
+    if double {
+        if app.focus == Focus::Detail || enter_selected_terminal(app) {
+            app.focus = Focus::Detail;
+            app.expanded = true;
+            return true;
+        }
+        return false;
+    }
+    if !list_beside {
+        leave_typing(app);
+        return false;
+    }
+    if app.focus == Focus::Detail {
+        focus_list_while_typing(app);
+        return false;
+    }
+    enter_selected_terminal(app)
 }
 
 fn terminal_scroll_key(app: &mut App, key: &KeyEvent) -> bool {
@@ -3766,27 +4148,28 @@ mod tests {
         )));
     }
 
+    /// K3 (perf-build parity): while typing, Tab and Ctrl-g are AGK's;
+    /// every other key, Esc, shift-Tab, ctrl-r and the arrows included,
+    /// goes to the agent.
     #[test]
-    fn tab_in_typing_reaches_the_agent() {
+    fn typing_keeps_tab_and_ctrl_g_and_forwards_every_other_key() {
         let mut app = App::new(Preferences::default());
         app.set_snapshot(RegistrySnapshot {
             runtimes: vec![runtime("live", true)],
             ..RegistrySnapshot::default()
         });
-        // In the list a single Tab enters the pane; there is no double Tab.
         app.focus = Focus::List;
-        assert!(session_tab(&mut app, true));
-        assert_eq!(app.focus, Focus::Detail);
-        assert!(!session_tab(&mut app, true));
-        assert!(!app.expanded);
+        assert!(session_tab(&mut app, true, false));
         assert!(enter_selected_terminal(&mut app));
         for key in [
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
             KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
             KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
         ] {
             assert_eq!(
@@ -3811,6 +4194,9 @@ mod tests {
             TypingKey::Scroll
         );
         assert_eq!(app.mode, Mode::Terminal);
+        // Tab is AGK's: it moves the focus to the list, never to the agent.
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
     }
 
     #[test]
@@ -3822,10 +4208,103 @@ mod tests {
         });
         app.focus = Focus::List;
 
-        assert!(session_tab(&mut app, true));
+        assert!(session_tab(&mut app, true, false));
         assert!(enter_selected_terminal(&mut app));
         assert_eq!(app.focus, Focus::Detail);
         assert_eq!(app.mode, Mode::Terminal);
+    }
+
+    /// Restored from the perf build.
+    #[test]
+    fn only_two_rapid_consecutive_tabs_form_a_double_tab() {
+        let started = Instant::now();
+        let mut previous = None;
+        assert!(!register_tab(&mut previous, started));
+        assert!(register_tab(
+            &mut previous,
+            started + DOUBLE_TAB_TIME.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(previous.is_none());
+        assert!(!register_tab(
+            &mut previous,
+            started + DOUBLE_TAB_TIME + Duration::from_millis(10)
+        ));
+        assert!(!register_tab(
+            &mut previous,
+            started + DOUBLE_TAB_TIME.saturating_mul(3)
+        ));
+    }
+
+    /// Restored from the perf build: while typing, one Tab alternates the
+    /// pane and the list beside it (the terminal view stays), a double Tab
+    /// expands the pane, and a Tab while expanded returns to the list.
+    #[test]
+    fn terminal_single_tab_only_alternates_panels_and_double_tab_expands() {
+        let mut app = typing_app();
+
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        assert!(!app.expanded);
+
+        assert!(typing_tab(&mut app, false, true));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::Detail));
+        assert!(!app.expanded);
+
+        assert!(typing_tab(&mut app, true, true));
+        assert_eq!(app.focus, Focus::Detail);
+        assert!(app.expanded);
+
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        assert!(!app.expanded);
+
+        // From LIST, a single Tab enters the pane (row 25).
+        let mut app = typing_app();
+        leave_typing(&mut app);
+        assert!(session_tab(&mut app, true, false));
+        assert!(enter_selected_terminal(&mut app));
+        assert!(app.typing_in_pane());
+        // Where the list cannot stand beside the pane (compact, or no split
+        // preview), Tab while typing returns to LIST instead.
+        assert!(!typing_tab(&mut app, false, false));
+        assert_eq!((app.mode, app.focus), (Mode::Control, Focus::List));
+    }
+
+    /// The double-Tab zoom hides the list for this visit only: it is never
+    /// written to the preferences, and leaving typing ends it.
+    #[test]
+    fn double_tab_zoom_is_temporary_and_never_saved() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = typing_app();
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(typing_tab(&mut app, true, true));
+        assert!(app.expanded && app.list_hidden_while_typing());
+        assert!(!app.preferences.hide_list_while_typing);
+        let frame = frame_layout_of(&app, size);
+        assert_eq!(
+            (frame.list.width, frame.pane.x, frame.pane.width),
+            (0, 1, 118)
+        );
+        // Keys still go to the agent while zoomed.
+        assert_eq!(
+            typing_key_route(
+                &mut app,
+                &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+            ),
+            TypingKey::Forward
+        );
+        assert_eq!(
+            typing_key_route(&mut app, &ctrl_g()),
+            TypingKey::LeaveTyping
+        );
+        leave_typing(&mut app);
+        assert!(!app.expanded);
+        // With `z` saved, the list focus (Tab) still shows the list.
+        let mut app = typing_app();
+        app.preferences.hide_list_while_typing = true;
+        assert_eq!(frame_layout_of(&app, size).list.width, 0);
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(frame_layout_of(&app, size).list.width, 48);
     }
 
     fn click(column: u16, row: u16) -> MouseEvent {
@@ -3908,9 +4387,118 @@ mod tests {
         app
     }
 
-    /// Rewritten: the sidebar actions are reached with Ctrl-g, then the key.
+    /// With the list focused while typing, ⏎ on an ended row resumes it as
+    /// in LIST (the key goes to the LIST dispatcher), and the refusal text
+    /// never says "press Enter" where Enter would not resume. Esc is
+    /// swallowed there, as in the perf build: the terminal view stays.
+    #[test]
+    fn list_focus_enter_on_an_ended_row_resumes_it_as_in_list() {
+        let mut app = App::new(Preferences::default());
+        let mut ended = runtime("ended", false);
+        ended.native_session = Some("native-1".into());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("one", true), ended],
+            ..RegistrySnapshot::default()
+        });
+        assert!(app.select_session_by_name("one"));
+        assert!(enter_selected_terminal(&mut app));
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(app.select_session_by_name("ended"));
+        // Tab on it is refused and points at ⏎, which works from here.
+        app.status = None;
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(app.typing_list_focus());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This session has ended; ⏎ resumes it")
+        );
+        assert_eq!(typing_key_route(&mut app, &enter_key()), TypingKey::Control);
+        app.mode = Mode::Control;
+        assert!(matches!(
+            input::handle_key_for_layout(&mut app, enter_key(), true, false),
+            Action::ResumeConversation { .. }
+        ));
+        // A second click on the ended row does the same.
+        let size = ratatui::layout::Size::new(120, 30);
+        assert!(app.select_session_by_name("one"));
+        assert!(enter_selected_terminal(&mut app));
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(app.select_session_by_name("ended"));
+        let row = 2 + 2 * u16::try_from(app.selected).unwrap();
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, row), size),
+            TypingMouse::Resume
+        );
+        assert_eq!((app.mode, app.focus), (Mode::Control, Focus::List));
+        // Esc under the list focus is swallowed.
+        let mut app = typing_app();
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(
+            typing_key_route(&mut app, &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            TypingKey::Swallow
+        );
+        assert!(app.typing_list_focus());
+    }
+
+    /// Tab while typing keeps the terminal view on a compact terminal and
+    /// with the split preview off (perf build): the list stands beside the
+    /// pane under the list focus. Only below 36 columns does Tab return to
+    /// LIST.
+    #[test]
+    fn tab_while_typing_keeps_the_terminal_view_at_every_size() {
+        for (width, height) in [(48u16, 27u16), (120, 30), (160, 45)] {
+            assert!(list_beside_pane(ratatui::layout::Size::new(width, height)));
+        }
+        assert!(!list_beside_pane(ratatui::layout::Size::new(30, 27)));
+        for split in [true, false] {
+            let mut app = typing_app();
+            app.preferences.split_preview = split;
+            let size = ratatui::layout::Size::new(48, 27);
+            assert!(!typing_tab(&mut app, false, list_beside_pane(size)));
+            assert!(app.typing_list_focus());
+            let frame = frame_layout_of(&app, size);
+            assert!(frame.list.width > 0 && frame.pane.width > 0, "{frame:?}");
+            assert_eq!(
+                typing_key_route(&mut app, &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                TypingKey::ListMoved
+            );
+            assert_eq!(app.selected_session_name(), Some("two"));
+        }
+    }
+
+    /// Under the list focus only the session typed into keeps following
+    /// the pane size (a zoom that ends, `z` saved); a session merely
+    /// previewed there is never resized.
+    #[test]
+    fn only_the_typed_session_follows_the_pane_size() {
+        let mut app = typing_app();
+        assert!(follows_pane_size(&app, "one"));
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(follows_pane_size(&app, "one"));
+        assert!(!follows_pane_size(&app, "two"));
+        leave_typing(&mut app);
+        assert!(!follows_pane_size(&app, "one"));
+    }
+
+    /// Restored (perf build): with the list focused while typing, n, x, r,
+    /// q and ctrl-r leave provider input and run through the normal
+    /// dispatcher; with the pane focused they go to the agent.
     #[test]
     fn terminal_sidebar_routes_session_actions_out_of_provider_input() {
+        for character in ['n', 'x', 'r', 'q'] {
+            assert!(terminal_sidebar_control_key(&KeyEvent::new(
+                KeyCode::Char(character),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(terminal_sidebar_control_key(&KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!terminal_sidebar_control_key(&KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
         let plain = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
         let mut app = typing_app();
         for character in ['n', 'x', 'r', 'q', 'a', 'R'] {
@@ -3927,11 +4515,14 @@ mod tests {
             ('q', "ConfirmQuit"),
         ] {
             let mut app = typing_app();
+            assert!(!typing_tab(&mut app, false, true));
             assert_eq!(
-                typing_key_route(&mut app, &ctrl_g()),
-                TypingKey::LeaveTyping
+                typing_key_route(&mut app, &plain(character)),
+                TypingKey::Control,
+                "{character}"
             );
-            leave_typing(&mut app);
+            // The loop switches to LIST, then dispatches the same key.
+            app.mode = Mode::Control;
             input::handle_key_for_layout(&mut app, plain(character), true, false);
             assert!(
                 format!("{:?}", app.overlay).starts_with(expected),
@@ -3939,38 +4530,61 @@ mod tests {
             );
         }
         let mut app = typing_app();
-        leave_typing(&mut app);
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(typing_key_route(&mut app, &plain('a')), TypingKey::Control);
+        app.mode = Mode::Control;
         assert!(matches!(
             input::handle_key_for_layout(&mut app, plain('a'), true, false),
             Action::AutoTitle { .. }
         ));
+        let mut app = typing_app();
+        assert!(!typing_tab(&mut app, false, true));
+        let reload = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(typing_key_route(&mut app, &reload), TypingKey::Control);
+        app.mode = Mode::Control;
         assert_eq!(
-            input::handle_key_for_layout(
-                &mut app,
-                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-                true,
-                false
-            ),
+            input::handle_key_for_layout(&mut app, reload, true, false),
             Action::Reload
         );
+        // A key with no meaning on the list is swallowed, never sent.
+        let mut app = typing_app();
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(typing_key_route(&mut app, &plain('w')), TypingKey::Swallow);
     }
 
-    /// Rewritten: Ctrl-g, then the arrows move across the three views.
+    /// Restored (perf build): with the list focused while typing, ←/→ move
+    /// the global top menu at once and leave typing; Ctrl-g then the arrows
+    /// and a view name clicked while typing do the same.
     #[test]
     fn terminal_sidebar_arrows_move_the_global_top_menu_without_a_middle_step() {
+        let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = typing_app();
-        leave_typing(&mut app);
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(
+            typing_key_route(&mut app, &arrow(KeyCode::Right)),
+            TypingKey::Control
+        );
+        app.mode = Mode::Control;
+        app.expanded = false;
+        input::handle_key_for_layout(&mut app, arrow(KeyCode::Right), true, false);
         assert_eq!(
             (app.mode, app.view, app.focus),
-            (Mode::Control, View::Sessions, Focus::List)
+            (Mode::Control, View::Projects, Focus::List)
         );
-        let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        input::handle_key_for_layout(&mut app, arrow(KeyCode::Right), true, false);
-        assert_eq!((app.view, app.focus), (View::Projects, Focus::List));
         input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
         assert_eq!(app.view, View::Sessions);
         input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
         assert_eq!(app.view, View::Agents);
+        // With the pane focused the arrows are the agent's.
+        let mut app = typing_app();
+        assert_eq!(
+            typing_key_route(&mut app, &arrow(KeyCode::Left)),
+            TypingKey::Forward
+        );
+        // Ctrl-g then the arrows.
+        leave_typing(&mut app);
+        input::handle_key_for_layout(&mut app, arrow(KeyCode::Right), true, false);
+        assert_eq!(app.view, View::Projects);
         // A view name clicked while typing leaves typing and switches.
         let mut app = typing_app();
         let size = ratatui::layout::Size::new(120, 30);
@@ -3979,6 +4593,77 @@ mod tests {
             TypingMouse::LeftTyping
         );
         assert_eq!((app.mode, app.view), (Mode::Control, View::Agents));
+    }
+
+    /// Ctrl-g leaves typing from the pane and from the list focus alike.
+    #[test]
+    fn ctrl_g_leaves_typing_from_the_pane_and_from_the_list() {
+        let mut app = typing_app();
+        assert_eq!(
+            typing_key_route(&mut app, &ctrl_g()),
+            TypingKey::LeaveTyping
+        );
+        let mut app = typing_app();
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(
+            typing_key_route(&mut app, &ctrl_g()),
+            TypingKey::LeaveTyping
+        );
+        leave_typing(&mut app);
+        assert_eq!((app.mode, app.focus), (Mode::Control, Focus::List));
+    }
+
+    /// Regression 4: a refused entry (AGK's own row, an ended row) never
+    /// leaves the focus on a pane that takes no keys, and says why.
+    #[test]
+    fn a_refused_entry_puts_the_focus_back_on_the_list_and_says_why() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![
+                runtime("agk", true),
+                runtime("off", false),
+                runtime("one", true),
+            ],
+            ..RegistrySnapshot::default()
+        });
+        app.current_rmux_session = Some("agk".into());
+        // Tab on AGK's own row.
+        assert!(app.select_session_by_name("agk"));
+        assert!(session_tab(&mut app, true, false));
+        assert!(!enter_selected_terminal(&mut app));
+        assert_eq!((app.mode, app.focus), (Mode::Control, Focus::List));
+        assert!(app.status.as_deref().unwrap().contains("running AGK"));
+        // The arrows move the selection again, not an empty preview.
+        input::handle_key_for_layout(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            true,
+            false,
+        );
+        assert_eq!(app.selected_session_name(), Some("off"));
+        // A pane click on an ended row.
+        app.status = None;
+        let outcome = handle_mouse(&mut app, click(80, 10), size);
+        assert!(outcome.activate_session);
+        assert!(!enter_selected_terminal(&mut app));
+        assert_eq!(app.focus, Focus::List);
+        assert!(app.status.as_deref().unwrap().contains("ended"));
+        // Enter under the list focus while typing: refused, the focus stays
+        // on the list and typing goes on.
+        let mut app = typing_app();
+        app.current_rmux_session = Some("two".into());
+        assert!(!typing_tab(&mut app, false, true));
+        app.select_next();
+        assert_eq!(
+            typing_key_route(&mut app, &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            TypingKey::Swallow
+        );
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        assert!(app.status.is_some());
+        // Tab back to the pane is refused the same way.
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(app.focus, Focus::List);
     }
 
     /// Rewritten: Ctrl-g, ↓ selects, Enter returns to direct input.
@@ -4019,14 +4704,20 @@ mod tests {
         );
         assert_eq!(app.mode, Mode::Terminal);
         assert_eq!(app.selected_session_name(), Some("two"));
-        // A session that is not live is refused and the selection stays.
-        let before = app.selected;
+        // A session that is not live is refused and says why; the list
+        // takes the focus on that row (regression 4), so the next ⏎ acts on
+        // it instead of reaching the program typed into before.
+        app.status = None;
         assert_eq!(
             typing_mouse(&mut app, &click(5, 2), size),
-            TypingMouse::Ignore
+            TypingMouse::ListMoved
         );
-        assert_eq!(app.selected, before);
-        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.selected_session_name(), Some("off"));
+        assert!(app.typing_list_focus());
+        assert!(app.status.as_deref().unwrap().contains("ended"));
+        // Back to "two" and typing, for the header checks below.
+        assert!(app.select_session_by_name("two"));
+        assert!(enter_selected_terminal(&mut app));
         // A header click leaves typing and opens that view.
         assert_eq!(
             typing_mouse(&mut app, &click(19, 0), size),
@@ -4034,6 +4725,77 @@ mod tests {
         );
         assert_eq!(app.mode, Mode::Control);
         assert_eq!(app.view, View::Projects);
+        // Any header click leaves typing, a name or not.
+        let mut app = typing_app();
+        assert_eq!(
+            typing_mouse(&mut app, &click(60, 0), size),
+            TypingMouse::LeftTyping
+        );
+        assert_eq!((app.mode, app.view), (Mode::Control, View::Sessions));
+    }
+
+    /// Regression 3 (perf-build parity): a click on the selected row or on
+    /// empty list space while typing moves the focus to the list; then a
+    /// row click selects with a live preview, a second click or a pane
+    /// click types into it.
+    #[test]
+    fn a_click_on_the_list_while_typing_moves_the_focus_to_it() {
+        let size = ratatui::layout::Size::new(120, 30);
+        // The selected row ("one", rows 2-3).
+        let mut app = typing_app();
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 3), size),
+            TypingMouse::Focused
+        );
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        // Empty list space under the two rows.
+        let mut app = typing_app();
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 20), size),
+            TypingMouse::Focused
+        );
+        assert_eq!(app.focus, Focus::List);
+        // List focused: a row click selects without typing into it.
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 4), size),
+            TypingMouse::ListMoved
+        );
+        assert_eq!(app.selected_session_name(), Some("two"));
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        // A second click on it types into it.
+        assert_eq!(
+            typing_mouse(&mut app, &click(5, 4), size),
+            TypingMouse::Focused
+        );
+        assert!(app.typing_in_pane());
+        // List focused again, a pane click types into the selected session
+        // and goes on to the program (perf build); a click on the pane
+        // header only focuses.
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(
+            typing_mouse(&mut app, &click(80, 10), size),
+            TypingMouse::FocusedForward
+        );
+        assert!(app.typing_in_pane());
+        assert_eq!(app.selected_session_name(), Some("two"));
+        assert!(!typing_tab(&mut app, false, true));
+        assert_eq!(
+            typing_mouse(&mut app, &click(80, 2), size),
+            TypingMouse::Focused
+        );
+        assert!(app.typing_in_pane());
+        // The wheel over the pane under the list focus gives the pane the
+        // focus back and scrolls its history.
+        assert!(!typing_tab(&mut app, false, true));
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 80,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(typing_mouse(&mut app, &wheel, size), TypingMouse::Focused);
+        assert!(app.typing_in_pane());
+        assert_eq!(app.preview_scroll, 3);
     }
 
     #[test]
@@ -4089,8 +4851,11 @@ mod tests {
         );
     }
 
+    /// Perf-build parity: the wheel over the list while typing moves the
+    /// focus to the list and the selection by 3; typing resumes with Tab,
+    /// Enter or a click.
     #[test]
-    fn the_wheel_over_the_list_never_ends_typing_or_switches_session() {
+    fn the_wheel_over_the_list_while_typing_moves_the_focus_and_the_selection() {
         let size = ratatui::layout::Size::new(120, 30);
         let mut app = App::new(Preferences::default());
         app.set_snapshot(RegistrySnapshot {
@@ -4101,14 +4866,27 @@ mod tests {
         });
         assert!(app.select_session_by_name("s1"));
         assert!(enter_selected_terminal(&mut app));
-        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
-            assert_eq!(
-                typing_mouse(&mut app, &mouse(kind, 5, 6), size),
-                TypingMouse::Ignore
-            );
-            assert_eq!(app.mode, Mode::Terminal);
-            assert_eq!(app.selected_session_name(), Some("s1"));
-        }
+        assert_eq!(
+            typing_mouse(&mut app, &mouse(MouseEventKind::ScrollDown, 5, 6), size),
+            TypingMouse::ListMoved
+        );
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        assert_eq!(app.selected_session_name(), Some("s4"));
+        assert_eq!(
+            typing_mouse(&mut app, &mouse(MouseEventKind::ScrollUp, 5, 6), size),
+            TypingMouse::ListMoved
+        );
+        assert_eq!(app.selected_session_name(), Some("s1"));
+        assert!(typing_tab(&mut app, false, true));
+        assert!(app.typing_in_pane());
+        // The wheel over the pane still scrolls its history.
+        app.preview_max_scroll = 100;
+        assert_eq!(
+            typing_mouse(&mut app, &mouse(MouseEventKind::ScrollUp, 80, 10), size),
+            TypingMouse::Scrolled
+        );
+        assert_eq!(app.preview_scroll, 3);
+        assert!(app.typing_in_pane());
     }
 
     #[test]
@@ -4147,14 +4925,16 @@ mod tests {
         let host = app.snapshot.runtimes[1].rmux_session.clone();
         app.current_rmux_session = Some(host);
         assert!(enter_selected_terminal(&mut app));
-        // A click on the host row while typing is refused.
+        // A click on the host row while typing is refused; the list takes
+        // the focus on it and the status says why.
         assert_eq!(
             typing_mouse(&mut app, &click(5, 4), size),
-            TypingMouse::Ignore
+            TypingMouse::ListMoved
         );
-        assert_eq!(app.selected, 0);
+        assert_eq!(app.selected, 1);
+        assert!(app.typing_list_focus());
+        assert!(app.status.as_deref().unwrap().contains("running AGK"));
         app.mode = Mode::Control;
-        app.select_next();
         assert!(!enter_selected_terminal(&mut app));
         assert!(!preview_is_visible(&app) || app.selected_is_current_rmux_session());
         let action = input::handle_key_for_layout(
@@ -4326,11 +5106,46 @@ mod tests {
             },
             |pane| {
                 assert_eq!(pane, "%42");
-                Some("operator-control\n".into())
+                Some("/dev/ttys004\toperator-control\n".into())
             },
+            Some("/dev/ttys004"),
         );
         assert_eq!(resolved.as_deref(), Some("operator-control"));
         assert_eq!(queried, vec!["RMUX_PANE"]);
+        // Without a known own terminal the pane is trusted as before.
+        let resolved = resolve_current_rmux_session_with(
+            |name| (name == "RMUX_PANE").then(|| "%42".into()),
+            |_| Some("/dev/ttys004\toperator-control\n".into()),
+            None,
+        );
+        assert_eq!(resolved.as_deref(), Some("operator-control"));
+    }
+
+    /// AGK in an rmux `display-popup` (C-Space, prefix g) has its own
+    /// terminal. A `RMUX_PANE` it inherited names the pane under the popup;
+    /// that session is not AGK's and must stay enterable.
+    #[test]
+    fn agk_in_a_popup_never_takes_the_session_under_it_as_its_own() {
+        let env = |name: &str| (name == "RMUX_PANE").then(|| "%7".to_owned());
+        let resolved = resolve_current_rmux_session_with(
+            env,
+            |_| Some("/dev/ttys001\tunder\n".into()),
+            Some("/dev/ttys009"),
+        );
+        assert_eq!(resolved, None);
+        // rmux 0.10 sets no RMUX_PANE in a popup at all: nothing is AGK's.
+        assert_eq!(
+            resolve_current_rmux_session_with(|_| None, |_| None, Some("/dev/ttys009")),
+            None
+        );
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("under", true)],
+            ..RegistrySnapshot::default()
+        });
+        app.current_rmux_session = resolved;
+        assert!(enter_selected_terminal(&mut app));
+        assert!(app.typing_in_pane());
     }
 
     #[test]
@@ -4857,6 +5672,7 @@ mod tests {
         let (mut jobs, seen) = recording_jobs(Duration::from_millis(80));
         app.select_index(0);
         app.mode = Mode::Terminal;
+        app.focus = Focus::Detail;
         let started = Instant::now();
         let id = seen_due(&mut app, Instant::now(), true).expect("typing marks seen");
         let (id, at) = app.mark_seen(&id).expect("a newer signal");
@@ -4925,11 +5741,29 @@ mod tests {
         assert_eq!(app.dwell, None);
     }
 
+    /// A session browsed under the list focus (Tab while typing) is not
+    /// the TYPING session: it is seen by dwell, like a LIST selection.
+    #[test]
+    fn a_session_browsed_under_the_list_focus_is_seen_by_dwell_not_at_once() {
+        let mut app = signal_app(vec![runtime("stripe", true)]);
+        app.select_index(0);
+        app.mode = Mode::Terminal;
+        app.focus = Focus::List;
+        let now = Instant::now();
+        app.last_user_input = Some(now);
+        assert_eq!(seen_due(&mut app, now, true), None);
+        assert_eq!(
+            seen_due(&mut app, now + SEEN_DWELL, true).as_deref(),
+            Some("runtime-stripe")
+        );
+    }
+
     #[test]
     fn the_typing_session_reads_its_own_turn_end_at_once() {
         let mut app = signal_app(vec![runtime("stripe", true)]);
         app.select_index(0);
         app.mode = Mode::Terminal;
+        app.focus = Focus::Detail;
         assert_eq!(
             seen_due(&mut app, Instant::now(), true).as_deref(),
             Some("runtime-stripe")
@@ -4998,6 +5832,7 @@ mod tests {
             .unwrap();
         app.select_index(index);
         app.mode = Mode::Terminal;
+        app.focus = Focus::Detail;
         assert_eq!(
             refresh(&mut app, vec![asked_again.clone(), fresh_stripe.clone()]),
             None
@@ -5067,6 +5902,7 @@ mod tests {
         ]);
         assert!(app.select_session_by_name("stripe"));
         app.mode = Mode::Terminal;
+        app.focus = Focus::Detail;
         let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(typing_key_route(&mut app, &space), TypingKey::Forward);
         assert_eq!(app.current_session().unwrap().name, "stripe");

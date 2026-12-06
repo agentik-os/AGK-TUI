@@ -2,7 +2,7 @@
 
  ◌ gamma-shell                               now │ gamma-shell  gamma-shell                              preview · 69×25
    terminal · alpha · starting                   │
- ● alpha                                     now │ x@altreality alpha %
+ ● alpha                                     now │ user@host alpha %
    shell · alpha · working                       │
  ● tui                                       now │
    agk-tui · home · working                      │

@@ -1,5 +1,5 @@
  agk   Sessions ›                      ● 4  ○ 3
-
+────────────────────────────────────────────────
  Archive · 14 sessions
  ⊘ Raycast audio routing                     3d
    claude · raycast · ⏎ resumes
@@ -23,5 +23,5 @@
 
 
 
-
+────────────────────────────────────────────────
  LIST  ⏎ resume   / filter   y copy id

@@ -11,6 +11,9 @@ pub enum Cmd {
     /// Space: the next session that needs you (step 3).
     NextNeedsYou,
     LeaveTyping,
+    /// Tab: the list beside the typing pane takes the focus, or gives it
+    /// back; a quick double Tab zooms the pane (perf build).
+    ListFocus,
     ViewSessions,
     ViewProjects,
     ViewLibrary,
@@ -58,30 +61,33 @@ pub enum Cmd {
     FolderPick,
 }
 
-pub const SESSIONS: u16 = 1;
-pub const PROJECTS: u16 = 1 << 1;
-pub const LIBRARY: u16 = 1 << 2;
+pub const SESSIONS: u32 = 1;
+pub const PROJECTS: u32 = 1 << 1;
+pub const LIBRARY: u32 = 1 << 2;
 /// The Settings overlay.
-pub const SETTINGS: u16 = 1 << 3;
+pub const SETTINGS: u32 = 1 << 3;
 /// Shown on the hint line only on a compact terminal.
-pub const COMPACT_ONLY: u16 = 1 << 4;
-pub const TYPING: u16 = 1 << 5;
+pub const COMPACT_ONLY: u32 = 1 << 4;
+pub const TYPING: u32 = 1 << 5;
 /// Dropped from the hint line on a compact terminal.
-pub const COMPACT_HIDE: u16 = 1 << 6;
-pub const MOUSE: u16 = 1 << 7;
-pub const LAUNCHER: u16 = 1 << 8;
-pub const PALETTE: u16 = 1 << 9;
-pub const SEARCH: u16 = 1 << 10;
-pub const CONFIRM: u16 = 1 << 11;
-pub const FIELD: u16 = 1 << 12;
-pub const KEYSHEET: u16 = 1 << 13;
-pub const EDITOR: u16 = 1 << 14;
+pub const COMPACT_HIDE: u32 = 1 << 6;
+pub const MOUSE: u32 = 1 << 7;
+pub const LAUNCHER: u32 = 1 << 8;
+pub const PALETTE: u32 = 1 << 9;
+pub const SEARCH: u32 = 1 << 10;
+pub const CONFIRM: u32 = 1 << 11;
+pub const FIELD: u32 = 1 << 12;
+pub const KEYSHEET: u32 = 1 << 13;
+pub const EDITOR: u32 = 1 << 14;
 /// The archived sessions list.
-pub const ARCHIVE: u16 = 1 << 15;
+pub const ARCHIVE: u32 = 1 << 15;
+/// Typing, with the focus on the list beside the pane (one Tab): the
+/// terminal view stays and the selected session previews live.
+pub const TYPING_LIST: u32 = 1 << 16;
 
-pub const LIST: u16 = SESSIONS | PROJECTS | LIBRARY;
-pub const CONTROL: u16 = LIST | ARCHIVE;
-pub const OVERLAYS: u16 =
+pub const LIST: u32 = SESSIONS | PROJECTS | LIBRARY;
+pub const CONTROL: u32 = LIST | ARCHIVE;
+pub const OVERLAYS: u32 =
     LAUNCHER | PALETTE | SEARCH | CONFIRM | FIELD | KEYSHEET | EDITOR | SETTINGS;
 
 /// When a binding shows on the hint line. The key sheet always lists it.
@@ -102,7 +108,7 @@ pub struct Binding {
     pub hint: &'static str,
     /// Sentence for the key sheet; "" keeps it off the sheet.
     pub sheet: &'static str,
-    pub ctx: u16,
+    pub ctx: u32,
     /// Hint-line order, lower first.
     pub rank: u8,
     pub when: When,
@@ -113,7 +119,7 @@ const fn bind(
     keys: &'static str,
     hint: &'static str,
     sheet: &'static str,
-    ctx: u16,
+    ctx: u32,
     rank: u8,
 ) -> Binding {
     Binding {
@@ -132,7 +138,7 @@ const fn bind_when(
     keys: &'static str,
     hint: &'static str,
     sheet: &'static str,
-    ctx: u16,
+    ctx: u32,
     rank: u8,
     when: When,
 ) -> Binding {
@@ -169,7 +175,8 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::Palette, "ctrl-p", "commands", "Command palette", LIST | COMPACT_HIDE, 8),
     bind(Cmd::Keys, "?", "keys", "This key sheet", SESSIONS | PROJECTS | COMPACT_HIDE, 9),
     bind(Cmd::TogglePreview, "v", "", "Show or hide the preview beside the list", SESSIONS, 90),
-    bind(Cmd::HideList, "z", "", "Hide or keep the list while typing", SESSIONS, 90),
+    bind(Cmd::ListFocus, "tab", "", "Type into the selected session; while typing, tab comes back to this list with the session still on screen", SESSIONS, 90),
+    bind(Cmd::HideList, "z", "", "Hide or keep the list while typing (saved); a double tab while typing zooms for one visit", SESSIONS, 90),
     bind(Cmd::Archive, "A", "", "Show or hide archived sessions; ⏎ resumes one", SESSIONS | ARCHIVE, 90),
     bind(Cmd::ViewSessions, "1", "", "Sessions", CONTROL, 90),
     bind(Cmd::ViewProjects, "2", "", "Projects", CONTROL, 90),
@@ -187,13 +194,25 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::Filter, "/", "filter", "", ARCHIVE, 2),
     bind(Cmd::Copy, "y", "copy id", "", ARCHIVE, 3),
     bind(Cmd::Back, "esc", "back", "", ARCHIVE, 4),
-    // Typing.
-    bind(Cmd::Forward, "keys", "go to", "Every key goes to the agent, Tab and ctrl-r included", TYPING, 1),
-    bind(Cmd::LeaveTyping, "ctrl-g", "back to list", "Back to the list; the only key AGK keeps", TYPING, 2),
-    bind(Cmd::Newline, "shift-⏎", "newline", "A newline without sending; alt-⏎ works too", TYPING, 3),
-    bind(Cmd::History, "pgup", "history", "Scroll back through history; pgdn and end return", TYPING, 4),
-    bind(Cmd::CopyDrag, "drag", "copy", "Drag over the pane to copy; a double click copies a word", TYPING, 5),
-    bind(Cmd::Paste, "paste", "arrives whole", "Pasted text arrives in one piece", TYPING, 6),
+    // Typing. Tab and Ctrl-g are AGK's; every other key goes to the agent.
+    bind(Cmd::Forward, "keys", "go to", "Every key goes to the agent except tab and ctrl-g; esc, shift-tab and ctrl-r included", TYPING | COMPACT_HIDE, 1),
+    bind(Cmd::ListFocus, "tab", "list", "The list beside the pane takes the focus; the session stays on screen. Tab again types into the selected one; a quick double tab zooms the pane until the next tab (not saved)", TYPING, 2),
+    bind(Cmd::LeaveTyping, "ctrl-g", "back to list", "Back to the list", TYPING, 3),
+    bind(Cmd::Newline, "shift-⏎", "newline", "A newline without sending; alt-⏎ works too", TYPING, 4),
+    bind(Cmd::History, "pgup", "history", "Scroll back through history; pgdn and end return. A full-screen program keeps these keys", TYPING, 5),
+    bind(Cmd::CopyDrag, "drag", "copy", "Drag over the pane to copy; a double click copies a word", TYPING, 6),
+    bind(Cmd::Paste, "paste", "arrives whole", "Pasted text arrives in one piece", TYPING, 7),
+    // Typing with the list focused (after one tab).
+    bind(Cmd::Select, "↑↓", "switch", "With the list focused while typing: move the selection, the pane follows live; j and k work too", TYPING_LIST | COMPACT_HIDE, 1),
+    // Shorter on a phone width, so tab and ctrl-g still fit.
+    bind(Cmd::Select, "↑↓", "move", "", TYPING_LIST | COMPACT_ONLY, 1),
+    bind(Cmd::Open, "⏎", "type", "With the list focused while typing: type into the selected session (an ended one resumes); tab, a click on the pane and the wheel over it work too. Esc does nothing there", TYPING_LIST, 2),
+    bind(Cmd::ListFocus, "tab", "back to typing", "", TYPING_LIST | COMPACT_HIDE, 3),
+    bind(Cmd::ListFocus, "tab", "back", "", TYPING_LIST | COMPACT_ONLY, 3),
+    bind(Cmd::LeaveTyping, "ctrl-g", "list", "", TYPING_LIST, 4),
+    bind(Cmd::New, "n", "new", "With the list focused while typing: n, x, r, q, ←→ and the other list keys work as in the list", TYPING_LIST | COMPACT_HIDE, 5),
+    bind(Cmd::Close, "x", "close", "", TYPING_LIST | COMPACT_HIDE, 6),
+    bind(Cmd::PrevNextView, "←→", "views", "", TYPING_LIST | COMPACT_HIDE, 7),
     // Settings (an overlay).
     bind(Cmd::Select, "↑↓", "row", "Move between rows", SETTINGS, 1),
     bind(Cmd::Change, "←→", "change, live preview", "Change the value, with a live preview; h and l work too", SETTINGS | COMPACT_HIDE, 2),
@@ -233,10 +252,10 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::Confirm, "⏎", "save", "Save the custom theme", EDITOR, 2),
     bind(Cmd::Cancel, "esc", "revert", "Revert to the colours before editing", EDITOR, 3),
     // Mouse.
-    bind(Cmd::ClickRow, "click", "", "A row selects it; a second click opens it; while typing it switches session", MOUSE, 90),
+    bind(Cmd::ClickRow, "click", "", "A row selects it; a second click opens it. While typing, another row switches session; the selected row or empty list space moves the focus to the list", MOUSE, 90),
     bind(Cmd::ClickPane, "click pane", "", "Start typing into the session", MOUSE, 90),
-    bind(Cmd::ViewSessions, "click header", "", "A view name opens that view; a Library section name opens it", MOUSE, 90),
-    bind(Cmd::Wheel, "wheel", "", "Scroll the list, the preview, the detail or an overlay under the pointer", MOUSE, 90),
+    bind(Cmd::ViewSessions, "click header", "", "A view name opens that view; a Library section name opens it; while typing, any header click leaves typing", MOUSE, 90),
+    bind(Cmd::Wheel, "wheel", "", "Scroll the list, the preview, the detail or an overlay under the pointer; while typing, the wheel over the list moves the focus to it", MOUSE, 90),
 ];
 
 /// True when a Settings binding acts on `row`. The hint line shows only
@@ -267,14 +286,14 @@ pub fn in_launcher_field(binding: &Binding, field: LauncherField) -> bool {
 /// Hint-line bindings for a context, in rank order, as when nobody needs
 /// you.
 #[cfg(test)]
-pub fn hints(ctx: u16, compact: bool) -> impl Iterator<Item = &'static Binding> {
+pub fn hints(ctx: u32, compact: bool) -> impl Iterator<Item = &'static Binding> {
     hints_for(ctx, compact, false)
 }
 
 /// Hint-line bindings for a context, in rank order. `needs_you` shows the
 /// bindings that only make sense while a session needs you (Space).
 pub fn hints_for(
-    ctx: u16,
+    ctx: u32,
     compact: bool,
     needs_you: bool,
 ) -> impl Iterator<Item = &'static Binding> {
@@ -307,7 +326,7 @@ pub const SHEET_SECTIONS: [&str; 5] = ["List", "Typing", "Overlays", "Settings",
 fn sheet_section(binding: &Binding) -> &'static str {
     if binding.ctx & MOUSE != 0 {
         "Mouse"
-    } else if binding.ctx & TYPING != 0 {
+    } else if binding.ctx & (TYPING | TYPING_LIST) != 0 {
         "Typing"
     } else if binding.ctx & SETTINGS != 0 && binding.ctx & CONTROL == 0 {
         "Settings"

@@ -2,7 +2,7 @@
 
  gamma-shell  gamma-shell                                                                                  live · 120×25
 
-x@altreality alpha %
+user@host alpha %
 
 
 

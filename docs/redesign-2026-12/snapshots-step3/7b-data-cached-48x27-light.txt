@@ -1,5 +1,5 @@
  agk   Sessions ›                 ◆ 1  ● 4  ○ 3
-
+────────────────────────────────────────────────
  ● Fix Stripe webhook retries               now
    claude · mbc-api · working
  ◆ Ship Dusty 1.2 release notes              2m
@@ -23,5 +23,5 @@
 
 
  14 archived                                  A
-
+────────────────────────────────────────────────
  LIST  ⏎ type   space next ◆   n new    data 4m

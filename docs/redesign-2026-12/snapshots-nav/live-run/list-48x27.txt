@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 6  ○ 0
+────────────────────────────────────────────────
+ ● agk-hub                                  now
+   agk-tui · ~ · working
+ ● term-bar-terminal-c3d4                   22m
+   less · ~ · working
+ ● term-foo-terminal-a1b2                   22m
+   shell · ~ · working
+ ● term-top-terminal-e5f6                   22m
+   top · ~ · working
+ ● mgd-two                                  22m
+   shell · demo · working
+ ● mgd-one                                  22m
+   shell · ~ · working
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+ LIST  ⏎ type   n new

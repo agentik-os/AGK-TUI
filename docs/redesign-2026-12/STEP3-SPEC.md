@@ -320,25 +320,25 @@ Notes for HOOKS.md:
 ```yaml
 hooks:
   on_human_input_request:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_human_input_resolved:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   post_approval_response:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_prompt_settled:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   pre_llm_call:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_end:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
   on_session_finalize:
-    - command: "/Users/x/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
+    - command: "~/.local/lib/agk-terminal/scripts/agk_signal.py hermes"
       timeout: 5
 ```
 

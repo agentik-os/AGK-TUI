@@ -1,5 +1,6 @@
  agk   Sessions ›                 ◆ 1  ● 4  ○ 3
-
+────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now
  ╭────────────────────────────────────────────╮
  │                                            │
  │  Settings                                  │
@@ -19,9 +20,8 @@
  │      Fixed  By activity                    │
  │    Preview                                 │
  │      Beside the list  Off                  │
- │    While typing                            │
- │      Keep the list  Hide the list          │
  │                                            │
  ╰────────────────────────────────────────────╯
-
+ 14 archived                                  A
+────────────────────────────────────────────────
  LIST  ↑↓ row   ←→ change   ⏎ save   esc revert

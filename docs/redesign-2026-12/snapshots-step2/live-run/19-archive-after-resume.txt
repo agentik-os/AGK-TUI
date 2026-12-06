@@ -2,7 +2,7 @@
 
  ● gamma-shell                               now │ old-shell  old-shell                                     live · 69×25
    shell · alpha · working                       │
- ● alpha                                     now │ x@altreality alpha %
+ ● alpha                                     now │ user@host alpha %
    shell · alpha · working                       │
  ● tui                                        1m │
    agk-tui · home · working                      │

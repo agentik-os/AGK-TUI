@@ -1,7 +1,7 @@
  agk   Sessions   Projects   Library                                ◆ 1 needs you   ● 2 working   ○ 1 idle   altreality
 
  ● tui                                       now │ gamma  gamma   ~/work/gamma                           preview · 69×25
-   agk-tui · AGK-TUI · working                   │ x@altreality gamma %
+   agk-tui · AGK-TUI · working                   │ user@host gamma %
  ○ gamma                                     now │
    shell · gamma · your turn                     │
  ◆ beta                                      now │

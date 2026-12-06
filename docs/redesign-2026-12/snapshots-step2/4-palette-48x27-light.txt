@@ -1,5 +1,6 @@
  agk   Sessions ›                      ● 4  ○ 3
-
+────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now
  ╭────────────────────────────────────────────╮
  │                                            │
  │  › ▌Search sessions, actions, projects, …  │
@@ -19,9 +20,8 @@
  │  Go to                                     │
  │   Sessions                              1  │
  │   Projects                              2  │
- │   Library                               3  │
- │   Archive · 14 sessions                 A  │
  │                                            │
  ╰────────────────────────────────────────────╯
-
+ 14 archived                                  A
+────────────────────────────────────────────────
  LIST  ↑↓ move   ⏎ run   esc close

@@ -1,0 +1,45 @@
+ agk   Sessions   Projects   Library                                                                                           ● 6 working   ○ 0 idle   SANDBOX
+────────────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● agk-hub                                     now  │  mgd-two  shell  ~/Projects/demo                                                        ● typing · 104×40
+   agk-tui · ~ · working                            │
+ ● term-bar-terminal-c3d4                      15m  │  user@host demo %
+   less · ~ · working                               │  user@host demo %
+ ● term-foo-terminal-a1b2                      15m  │  user@host demo %
+   shell · ~ · working                              │
+ ● term-top-terminal-e5f6                      15m  │
+   top · ~ · working                                │
+ ● mgd-two                                     15m  │
+   shell · demo · working                           │
+ ● mgd-one                                     15m  │
+   shell · ~ · working                              │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+                                                    │
+────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────
+  TYPING   keys go to shell   tab list   ctrl-g back to list   shift-⏎ newline   pgup history   drag copy   paste arrives whole

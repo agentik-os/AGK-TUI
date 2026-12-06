@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 6  ○ 0
+────────────────────────────────────────────────
+ mgd-two  shell                ● typing · 46×22
+
+ user@host demo %
+ user@host demo %
+ user@host demo %
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+  TYPING   tab list   ctrl-g back to list

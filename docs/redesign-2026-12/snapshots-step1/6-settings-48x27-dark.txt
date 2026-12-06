@@ -1,27 +1,27 @@
- agk   Settings ›                      ● 4  ○ 3
-
- Theme
-
-  Auto
-  Dark
-  Light
-  Custom
-
- Warm neutrals on a near-black canvas with one
- blue accent.
- Uses the terminal background with themed
- content and controls.
- Terminal · background #0B0B0C · dark · colour
- depth auto (24-bit)
- Older themes stay in the command palette
- (ctrl-p).
- Saved theme
-
-
-
-
-
-
-
-
- LIST  ↑↓ row   ←→ change   ⏎ save
+ agk   Sessions ›                      ● 4  ○ 3
+────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now
+ ╭────────────────────────────────────────────╮
+ │                                            │
+ │  Settings                                  │
+ │  Appearance                                │
+ │    Theme                                   │
+ │      Auto  Dark  Light  Custom…            │
+ │      Warm neutrals on a near-black canvas  │
+ │      with one blue accent. · 14 older      │
+ │      themes stay in ctrl-p                 │
+ │    Rows                                    │
+ │      Two lines  One line                   │
+ │    Colour depth                            │
+ │      Auto  24-bit  256  16                 │
+ │                                            │
+ │  Sessions                                  │
+ │    List order                              │
+ │      Fixed  By activity                    │
+ │    Preview                                 │
+ │      Beside the list  Off                  │
+ │                                            │
+ ╰────────────────────────────────────────────╯
+ 14 archived                                  A
+────────────────────────────────────────────────
+ LIST  ↑↓ row   ←→ change   ⏎ save   esc revert

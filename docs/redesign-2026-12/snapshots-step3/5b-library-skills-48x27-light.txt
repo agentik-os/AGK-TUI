@@ -1,5 +1,5 @@
  agk   Library ›                  ◆ 1  ● 4  ○ 3
-
+────────────────────────────────────────────────
  Agents 1  OS 0  MCP 32  Skills 104  Rules 4
 
  · composio-cli             C X
@@ -23,5 +23,5 @@
  · skill-015                C
  · skill-016                C
  C Claude · X Codex · H Hermes · S shared
-
+────────────────────────────────────────────────
  LIST  tab section          library read 2m ago

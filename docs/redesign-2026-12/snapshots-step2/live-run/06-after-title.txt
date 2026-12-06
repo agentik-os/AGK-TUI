@@ -1,7 +1,7 @@
  agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
 
  ● tui                                       now │ Beta work  beta-shell                                 preview · 69×25
-   agk-tui · home · working                      │ x@altreality alpha %
+   agk-tui · home · working                      │ user@host alpha %
  ● Beta work                                 now │
    shell · alpha · working                       │
  ● alpha-shell                               now │

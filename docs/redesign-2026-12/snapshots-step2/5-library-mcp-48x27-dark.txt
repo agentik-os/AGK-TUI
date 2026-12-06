@@ -1,13 +1,13 @@
  agk   Library ›                       ● 4  ○ 3
-
+────────────────────────────────────────────────
  Agents 1  OS 0  MCP 32  Skills 104  Rules 4
 
+ ✕ server-06          failed 5m
+ ✕ server-07          needs sign-in
  ○ Composio           signed in
- ○ server-03          not checked
- ○ server-04          not checked
- ○ server-05          not checked
- ○ server-06          not checked
- ○ server-07          not checked
+ ● server-03          connected 3m
+ ● server-04          connected 3m
+ ● server-05          connected 3m
  ○ server-08          not checked
  ○ server-09          not checked
  ○ server-10          not checked
@@ -23,5 +23,5 @@
  ○ server-20          not checked
  ○ server-21          not checked
  12 more
-
+────────────────────────────────────────────────
  LIST  tab section          library read 2m ago

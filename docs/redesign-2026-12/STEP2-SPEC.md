@@ -304,9 +304,9 @@ Prompt   optional · sent once the pane is live
 - `error`, when set, is one warn line in the tail.
 - The agent rows are selectable rows (`OverlayRow.item`), so a click picks an agent (§9). The selection fill marks the chosen agent even while another field has the focus. The fill drops to `muted` text when the Agent field is not focused.
 
-**120x30:** screen 3 of `screens.json`. The overlay width is 66. The height is 18 rows (border 2, padding 2, head 3, agents 7, blank 1, fields 3), centred in the 26-row body.
+**120x30:** screen 3 of `screens.json`. The overlay width is 66. The height is 18 rows (border 2, padding 2, head 3, agents 7, blank 1, fields 3), centred in the 26-row body (24 rows since the navigation parity amendment, STEP1-SPEC §4.1: the box keeps one blank row off both rules).
 
-**48x27:** width 46, inner 40. The readiness words are shortened: `ready · last used` becomes `ready · last`, and `local Qwen · no cloud` becomes `local · no cloud`. The Folder right side is dropped. The height is still 18, centred in the 23-row body.
+**48x27:** width 46, inner 40. The readiness words are shortened: `ready · last used` becomes `ready · last`, and `local Qwen · no cloud` becomes `local · no cloud`. The Folder right side is dropped. The height is still 18, centred in the 23-row body (21 rows since STEP1-SPEC §4.1).
 
 Hint line by focus:
 
@@ -515,7 +515,7 @@ Health
   agk-tui 0.1.0 · sessions keep running when AGK quits
 ```
 
-The content is 27 rows. The body has 24 rows inside the overlay, so the overlay scrolls by the cursor rule in §5.3. With the cursor on Theme, the head through the first Health line is visible.
+The content is 27 rows. The body has 24 rows inside the overlay (22 since STEP1-SPEC §4.1: one blank row off each rule), so the overlay scrolls by the cursor rule in §5.3. With the cursor on Theme, the head through the first Health line is visible.
 
 **48x27:** width 46, inner 40. Each row becomes two lines: the label in its own line, then the choices indented by 2. Choices that do not fit wrap at a 2-space separator, never inside a word. The Agents group shows one agent per line. The overlay scrolls with the cursor. The hint line keeps `↑↓ row   ←→ change   ⏎ save   esc revert`.
 

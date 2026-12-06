@@ -102,14 +102,24 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
         app.mode,
         app.focus,
         app.preferences.split_preview,
-        app.preferences.hide_list_while_typing,
+        app.list_hidden_while_typing(),
     );
     draw_header(frame, app, &frame_layout, colors);
+    draw_frame_rules(frame, &frame_layout, colors);
     if let Some(hairline) = frame_layout.hairline
         && frame_layout.list.width > 0
         && frame_layout.detail.width > 0
     {
-        draw_hairline(frame, hairline, colors);
+        // While the pane owns the keys the vertical line takes the accent:
+        // the one focus cue of the typing view (V3b).
+        let color = if app.typing_in_pane() && app.view == View::Sessions {
+            colors.accent
+        } else {
+            colors.hairline
+        };
+        draw_hairline(frame, hairline, color);
+        // The joints take the line's colour, accent included.
+        draw_joints(frame, &frame_layout, hairline, color);
     }
     let size = if frame_layout.compact {
         Density::Compact
@@ -261,14 +271,14 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
     if rect.width == 0 {
         return;
     }
-    let typing = app.mode == Mode::Terminal;
     let compact = frame_layout.compact;
     let active = app.view.top();
     let mut left = vec![Span::styled(" agk", text(colors))];
     let mut column = 4u16;
     for (range, top) in layout::header_hits(rect.width, app.view, compact) {
         left.push(Span::raw(" ".repeat(usize::from(range.start - column))));
-        let style = if !typing && (Some(top) == active || compact) {
+        // The active view stays lit while typing (V3c).
+        let style = if Some(top) == active || compact {
             Style::default().fg(colors.accent)
         } else {
             muted(colors)
@@ -359,17 +369,50 @@ fn header_right(app: &App, compact: bool, colors: Palette) -> Vec<Vec<Span<'stat
     }
 }
 
-fn draw_hairline(frame: &mut Frame, rect: Rect, colors: Palette) {
+fn draw_hairline(frame: &mut Frame, rect: Rect, color: Color) {
     let lines = (0..rect.height)
-        .map(|_| Line::styled("│", Style::default().fg(colors.hairline)))
+        .map(|_| Line::styled("│", Style::default().fg(color)))
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines), rect);
+}
+
+/// The full-width hairlines under the header and above the hint line (V1).
+fn draw_frame_rules(frame: &mut Frame, frame_layout: &FrameLayout, colors: Palette) {
+    for rule in [frame_layout.top_rule, frame_layout.bottom_rule] {
+        if rule.width == 0 || rule.height == 0 {
+            continue;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "─".repeat(usize::from(rule.width)),
+                Style::default().fg(colors.hairline),
+            )),
+            rule,
+        );
+    }
+}
+
+/// Joins the vertical line to the rules with `┬` and `┴` where it meets
+/// them (it starts lower in the Library, under the section row).
+fn draw_joints(frame: &mut Frame, frame_layout: &FrameLayout, hairline: Rect, color: Color) {
+    let buffer = frame.buffer_mut();
+    let style = Style::default().fg(color);
+    let top = frame_layout.top_rule;
+    if top.height > 0 && hairline.y == top.bottom() {
+        buffer[(hairline.x, top.y)].set_symbol("┬").set_style(style);
+    }
+    let bottom = frame_layout.bottom_rule;
+    if bottom.height > 0 && hairline.bottom() == bottom.y {
+        buffer[(hairline.x, bottom.y)]
+            .set_symbol("┴")
+            .set_style(style);
+    }
 }
 
 // ------------------------------------------------------------- hint line
 
 /// The keymap context of the hint line right now.
-pub fn hint_context(app: &App) -> u16 {
+pub fn hint_context(app: &App) -> u32 {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Search { .. } => return keymap::SEARCH,
@@ -383,8 +426,11 @@ pub fn hint_context(app: &App) -> u16 {
         | Overlay::RenameSession { .. }
         | Overlay::TitleSession { .. } => return keymap::FIELD,
     }
-    if app.mode == Mode::Terminal {
+    if app.typing_in_pane() {
         return keymap::TYPING;
+    }
+    if app.typing_list_focus() && app.view == View::Sessions {
+        return keymap::TYPING_LIST;
     }
     match app.view {
         View::Sessions => keymap::SESSIONS,
@@ -428,7 +474,10 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
         Overlay::Launcher(state) => Some(state.field),
         _ => None,
     };
+    // A full-screen program (less, top) keeps pgup: no history hint (V3e).
+    let program_screen = typing && app.program_owns_screen();
     let bindings = keymap::hints_for(context, compact, app.counts.needs_you > 0)
+        .filter(|binding| !(program_screen && binding.cmd == keymap::Cmd::History))
         .filter(|binding| {
             settings_row.is_none_or(|row| {
                 keymap::in_settings_row(binding.cmd, row)
@@ -492,25 +541,43 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
     // The right side takes the room the hints leave; only when the two do
     // not fit together is it cut to half the line. An empty right side
     // reserves no gap.
+    // A transient status is set off from the hints by `·` and at least
+    // three blank columns, never glued to the last hint (V3f).
+    let lead = if status_faint {
+        0
+    } else {
+        STATUS_LEAD.chars().count() + 2
+    };
     let reserve = |status: &str| {
         let count = status.chars().count();
         if count == 0 {
             badge_width
         } else {
-            count + 2 + if badge_width > 0 { badge_width + 1 } else { 0 }
+            count + 2 + lead + if badge_width > 0 { badge_width + 1 } else { 0 }
         }
     };
     let (mut hints, used) = fill(width.saturating_sub(left_width + badge_width));
     let mut status = note.clone();
     if left_width + used + reserve(&status) > width {
-        let room = (width / 2).saturating_sub(badge_width);
-        status = if status_faint {
-            abbreviate_end(&note, room)
-        } else if let Some(short) =
+        // While typing the Ctrl-g hint stays first and the status takes
+        // everything else, cut at its end; elsewhere it gets half the line.
+        let room = match keep {
+            Some((_, keep_width)) => {
+                // Ctrl-g is then the first hint: no separator before it.
+                let badge_room = if badge_width > 0 { badge_width + 1 } else { 0 };
+                width.saturating_sub(
+                    left_width + keep_width.saturating_sub(3) + lead + 2 + badge_room,
+                )
+            }
+            None => (width / 2).saturating_sub(badge_width),
+        };
+        status = if let Some(short) =
             short_status(&note).filter(|short| short.chars().count() <= room)
         {
             // A status with a short form reads whole instead of elided.
             short.to_owned()
+        } else if status_faint || keep.is_some() {
+            abbreviate_end(&note, room)
         } else {
             abbreviate(&note, room)
         };
@@ -522,7 +589,11 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
     } else if status_faint {
         vec![Span::styled(status, faint(colors)), Span::raw(" ")]
     } else {
-        vec![Span::styled(status, muted(colors)), Span::raw(" ")]
+        vec![
+            Span::styled(STATUS_LEAD, faint(colors)),
+            Span::styled(status, muted(colors)),
+            Span::raw(" "),
+        ]
     };
     if let Some(badge) = badge {
         if !right.is_empty() {
@@ -533,6 +604,9 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
     }
     draw_split_row(frame, rect, spans, right, Style::default());
 }
+
+/// What sets a transient status apart from the hints before it.
+const STATUS_LEAD: &str = "· ";
 
 /// The short form of a status that must stay readable on a compact line.
 fn short_status(status: &str) -> Option<&'static str> {
@@ -908,7 +982,9 @@ fn draw_sessions(
     frame_layout: &FrameLayout,
     colors: Palette,
 ) {
-    let typing = app.mode == Mode::Terminal;
+    // The other rows go quiet only while the pane owns the keys; with the
+    // list focused (Tab while typing) the list reads as it does in LIST.
+    let typing = app.typing_in_pane();
     let list = frame_layout.list;
     if list.width > 0 {
         let records = app.filtered_sessions().collect::<Vec<_>>();
@@ -1077,53 +1153,25 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         draw_split_row(
             frame,
             rect,
-            vec![Span::styled(
-                if rect.x == 0 {
-                    " No session selected"
-                } else {
-                    "No session selected"
-                },
-                muted(colors),
-            )],
+            vec![Span::styled("No session selected", muted(colors))],
             Vec::new(),
             Style::default(),
         );
         return;
     };
-    // A full-width pane header starts at the screen edge; the gutter keeps
-    // it in line with the header and the list rows.
-    let gutter = if rect.x == 0 { " " } else { "" };
-    let mut left = vec![
-        Span::raw(gutter),
-        Span::styled(runtime.display_name().to_owned(), text(colors)),
-        Span::raw("  "),
-    ];
-    let place = match session_branch(app, runtime) {
-        Some(branch) => format!("{} · {branch}", runtime.name),
-        None => runtime.name.clone(),
-    };
-    left.push(Span::styled(place, muted(colors)));
-    if let Some(usage) = runtime
-        .model_usage
-        .first()
-        .filter(|usage| usage.io_tokens() > 0)
-    {
-        left.push(Span::styled(
-            format!(
-                "   {} · {} tokens",
-                usage.model,
-                format_token_total(usage.io_tokens())
-            ),
-            faint(colors),
-        ));
-    }
     let size = format!("{}×{}", app.preview_width, app.preview_height);
     let mut right = if app.preview_scroll > 0 {
         vec![Span::styled(
             format!("history -{}", app.preview_scroll),
             muted(colors),
         )]
+    } else if app.typing_in_pane() {
+        vec![
+            Span::styled("● typing", Style::default().fg(colors.accent)),
+            Span::styled(format!(" · {size}"), faint(colors)),
+        ]
     } else if app.mode == Mode::Terminal {
+        // Tab while typing: the list has the focus, the pane stays live.
         vec![
             Span::styled("live", Style::default().fg(colors.success)),
             Span::styled(format!(" · {size}"), faint(colors)),
@@ -1131,8 +1179,96 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
     } else {
         vec![Span::styled(format!("preview · {size}"), faint(colors))]
     };
+    // The name once (the title when there is one), then, by priority while
+    // they fit whole: the RMUX name of a titled session, the kind as a
+    // small label, the branch, the model and its tokens, the folder (V3a).
+    // A part that does not fit is left out, never cut. The room is the same
+    // in preview and in typing, so entering a session never reflows it.
+    let name = vec![Span::styled(
+        runtime.display_name().to_owned(),
+        text(colors),
+    )];
+    let branch = session_branch(app, runtime);
+    let folder = home_relative(&runtime.cwd);
+    let has_folder = !runtime.cwd.trim().is_empty();
+    let gap = || Span::raw("  ");
+    // (display order, priority, spans)
+    let mut parts: Vec<(u8, u8, Vec<Span<'static>>)> = Vec::new();
+    if runtime.display_name() != runtime.name {
+        parts.push((
+            1,
+            1,
+            vec![gap(), Span::styled(runtime.name.clone(), muted(colors))],
+        ));
+    }
+    parts.push((
+        2,
+        2,
+        vec![gap(), Span::styled(kind_word(runtime), faint(colors))],
+    ));
+    match branch {
+        Some(branch) => {
+            parts.push((
+                3,
+                3,
+                vec![gap(), Span::styled(branch.to_owned(), muted(colors))],
+            ));
+            if has_folder {
+                parts.push((
+                    5,
+                    6,
+                    vec![Span::styled(format!("   {folder}"), faint(colors))],
+                ));
+            }
+        }
+        None if has_folder => {
+            parts.push((
+                3,
+                5,
+                vec![gap(), Span::styled(folder.clone(), muted(colors))],
+            ));
+        }
+        None => {}
+    }
+    if let Some(usage) = runtime
+        .model_usage
+        .first()
+        .filter(|usage| usage.io_tokens() > 0)
+    {
+        parts.push((
+            4,
+            4,
+            vec![Span::styled(
+                format!(
+                    "   {} · {} tokens",
+                    usage.model,
+                    format_token_total(usage.io_tokens())
+                ),
+                faint(colors),
+            )],
+        ));
+    }
+    let widest_right = spans_width(&right).max(format!("● typing · {size}").chars().count());
+    let room = usize::from(rect.width).saturating_sub(widest_right + 3);
+    let mut used = spans_width(&name);
+    let mut by_priority = parts.iter().collect::<Vec<_>>();
+    by_priority.sort_by_key(|(_, priority, _)| *priority);
+    let mut kept = Vec::new();
+    for (order, _, spans) in by_priority {
+        let width = spans_width(spans);
+        if used + width <= room {
+            used += width;
+            kept.push(*order);
+        }
+    }
+    let mut left = name;
+    for (order, _, spans) in parts {
+        if kept.contains(&order) {
+            left.extend(spans);
+        }
+    }
     // A session that needs you says so in warn before the size (§4.4),
-    // when it fits beside the name and place without cutting them.
+    // when it fits beside the name and the parts kept, without cutting them.
     if app.row_state_of(runtime).kind == StateKind::NeedsYou
         && let Some(signal) = runtime.signal.as_ref()
     {
@@ -1149,15 +1285,6 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
             right.insert(0, Span::raw("   "));
             right.insert(0, Span::styled(word, Style::default().fg(colors.warning)));
         }
-    }
-    // The working directory left the list rows. It is shown here only when
-    // it fits whole, so it never pushes out the parts before it.
-    let cwd = format!("   {}", home_relative(&runtime.cwd));
-    let room = usize::from(rect.width).saturating_sub(spans_width(&right) + 1);
-    if !runtime.cwd.trim().is_empty()
-        && spans_width(&left) + Span::raw(cwd.as_str()).width() <= room
-    {
-        left.push(Span::styled(cwd, faint(colors)));
     }
     draw_split_row(frame, rect, left, right, Style::default());
 }
@@ -1756,10 +1883,16 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                 String::new()
             };
             // The legend explains the letters column, so it goes with it.
-            let legend = if letters_shown {
-                "C Claude · X Codex · H Hermes · O OpenCode"
-            } else {
+            // It gives way to the count, never the other way round: the
+            // short form first, then nothing.
+            let room = usize::from(footer.width).saturating_sub(left.chars().count() + 2);
+            let legend = if !letters_shown {
                 ""
+            } else {
+                ["C Claude · X Codex · H Hermes · O OpenCode", "C·X·H·O"]
+                    .into_iter()
+                    .find(|legend| more == 0 || legend.chars().count() <= room)
+                    .unwrap_or("")
             };
             if more > 0 || legend.is_empty() {
                 draw_footer_row(frame, footer, left, format!("{legend} "), colors);
@@ -2572,16 +2705,20 @@ fn settings_lines(
             let suffix = format!(" · {older} older themes stay in ctrl-p");
             let indent = if compact { 4 } else { SETTINGS_LABEL };
             let room = inner.saturating_sub(indent).max(1);
-            // One faint line at full width (spec 5.2): the description gives
-            // way so a scrolled view never starts on a wrapped fragment.
+            // One faint line at full width when it fits (spec 5.2).
+            // Otherwise the sentence and the note take a line each, both
+            // whole, so a scrolled view never starts on a cut fragment and
+            // the sentence is never cut while the note stays.
+            let description = app.theme.description();
             let parts = if compact {
-                wrap_words(&format!("{}{suffix}", app.theme.description()), room)
-            } else {
-                let description = abbreviate_end(
-                    app.theme.description(),
-                    room.saturating_sub(suffix.chars().count()),
-                );
+                wrap_words(&format!("{description}{suffix}"), room)
+            } else if description.chars().count() + suffix.chars().count() <= room {
                 vec![format!("{description}{suffix}")]
+            } else {
+                vec![
+                    abbreviate_end(description, room),
+                    abbreviate_end(suffix.trim_start_matches(" · "), room),
+                ]
             };
             for part in parts {
                 lines.push(SettingsLine {
@@ -2887,7 +3024,7 @@ fn settings_content(
         inner,
     );
     // Scroll: the requested line, moved so the cursor row stays visible.
-    let visible = usize::from(area.height.saturating_sub(4))
+    let visible = usize::from(overlay_body(area).height)
         .saturating_sub(5)
         .max(1);
     let max = lines.len().saturating_sub(visible);
@@ -3358,13 +3495,21 @@ fn wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
 /// Overlays are confined to the body, so rows 1 and h-2 stay blank. The
 /// head and the tail are measured as wrapped lines, so a narrow overlay
 /// grows instead of cutting its own text.
-fn overlay_geometry(area: Rect, content: &OverlayContent) -> OverlayGeometry {
-    let body = Rect::new(
+/// The rows an overlay box may use: one blank row of clearance under the
+/// rule on row 1 and above the one on row h-2, so a box border never runs
+/// right against them. A screen too short for that keeps rows 2..h-2.
+fn overlay_body(area: Rect) -> Rect {
+    let clearance = if area.height >= 12 { 3 } else { 2 };
+    Rect::new(
         area.x,
-        area.y + 2.min(area.height),
+        area.y + clearance.min(area.height),
         area.width,
-        area.height.saturating_sub(4),
-    );
+        area.height.saturating_sub(2 * clearance),
+    )
+}
+
+fn overlay_geometry(area: Rect, content: &OverlayContent) -> OverlayGeometry {
+    let body = overlay_body(area);
     let width = overlay_outer_width(area, content.width);
     let inner_width = width.saturating_sub(6);
     let head_height = wrapped_height(&content.head, inner_width);
@@ -3649,7 +3794,7 @@ fn panes(app: &App, area: Rect, size: Density) -> (Rect, Rect) {
         app.mode,
         app.focus,
         app.preferences.split_preview,
-        app.preferences.hide_list_while_typing,
+        app.list_hidden_while_typing(),
         size == Density::Compact,
     );
     (list, detail)
@@ -4893,16 +5038,13 @@ mod tests {
             chip.starts_with("LIST ") || chip.starts_with("TYPING "),
             "{label}: {hint}"
         );
-        // A3
-        assert!(row(buffer, 1).is_empty(), "{label}: row 1");
-        assert!(row(buffer, height - 2).is_empty(), "{label}: row h-2");
         let frame_layout = layout::frame_layout(
             Size::new(width, height),
             app.view,
             app.mode,
             app.focus,
             app.preferences.split_preview,
-            app.preferences.hide_list_while_typing,
+            app.list_hidden_while_typing(),
         );
         let pane = (app.view == View::Sessions && frame_layout.detail.width > 0)
             .then_some(frame_layout.pane);
@@ -4912,6 +5054,28 @@ mod tests {
                 || overlay.is_some_and(|rect| rect.contains((x, y).into()))
         };
         let hairline_x = frame_layout.hairline.map(|rect| rect.x);
+        // An overlay box keeps one blank row off both rules.
+        if let Some(rect) = overlay {
+            assert!(
+                rect.y >= 3 && rect.bottom() <= height - 3,
+                "{label}: overlay {rect:?} touches a rule"
+            );
+        }
+        // A3 (V1): full-width hairlines on rows 1 and h-2, joined to the
+        // vertical line with ┬ and ┴ where it meets them.
+        for (y, joint) in [(1, "┬"), (height - 2, "┴")] {
+            for x in 0..width {
+                if overlay.is_some_and(|rect| rect.contains((x, y).into())) {
+                    continue;
+                }
+                let symbol = buffer[(x, y)].symbol();
+                if symbol == joint {
+                    assert_eq!(Some(x), hairline_x, "{label}: joint at {x},{y}");
+                } else {
+                    assert_eq!(symbol, "─", "{label}: row {y} at {x}");
+                }
+            }
+        }
         for y in 0..height {
             for x in 0..width {
                 let symbol = buffer[(x, y)].symbol();
@@ -4921,7 +5085,10 @@ mod tests {
                     "{label}: box glyph at {x},{y}"
                 );
                 if symbol == "─" {
-                    assert!(inside(x, y), "{label}: rule at {x},{y}");
+                    assert!(
+                        inside(x, y) || y == 1 || y == height - 2,
+                        "{label}: rule at {x},{y}"
+                    );
                 }
                 if symbol == "│" {
                     assert!(
@@ -5008,8 +5175,8 @@ mod tests {
                 }
                 previous = current || (previous && buffer[(x, 0)].symbol() == " " && false);
             }
-            let expected = usize::from(app.mode == Mode::Control);
-            assert_eq!(runs, expected, "{label}: accent runs in the header");
+            // The active view stays lit while typing too (V3c).
+            assert_eq!(runs, 1, "{label}: accent runs in the header");
         }
     }
 
@@ -5059,22 +5226,21 @@ mod tests {
         }
     }
 
-    /// Text renders of every step-3 screen, for review:
-    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step3_snapshots`.
-    #[test]
-    #[ignore = "writes files; run on demand"]
-    fn write_step3_snapshots() {
-        let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
-            return;
-        };
-        std::fs::create_dir_all(&directory).unwrap();
+    /// Writes `{stem}-{w}x{h}-{dark|light}.txt` for each screen at 120x30
+    /// and 48x27. `quiet` clears every signal first (the step-1 and step-2
+    /// screens, from before needs-you existed).
+    fn write_snapshots(directory: &str, screens: &[(Screen, &str)], quiet_signals: bool) {
+        std::fs::create_dir_all(directory).unwrap();
         let text = pane_text();
         for theme in [Theme::AgentikDark, Theme::AgentikLight] {
-            for which in SCREENS {
+            for (which, stem) in screens {
                 for (width, height) in [(120u16, 30u16), (48, 27)] {
-                    let mut app = screen_app(which, theme);
+                    let mut app = screen_app(*which, theme);
+                    if quiet_signals {
+                        app = quiet(app);
+                    }
                     // The real first frame has no pane to mirror.
-                    let preview = if which == Screen::NoCache {
+                    let preview = if *which == Screen::NoCache {
                         SessionPreview::Unavailable(None)
                     } else {
                         SessionPreview::Captured(&text)
@@ -5085,14 +5251,75 @@ mod tests {
                     } else {
                         "dark"
                     };
-                    let name = format!(
-                        "{directory}/{}-{width}x{height}-{shade}.txt",
-                        screen_name(which)
-                    );
+                    let name = format!("{directory}/{stem}-{width}x{height}-{shade}.txt");
                     std::fs::write(name, screen(&buffer) + "\n").unwrap();
                 }
             }
         }
+    }
+
+    /// Text renders of every step-3 screen, for review:
+    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step3_snapshots`.
+    #[test]
+    #[ignore = "writes files; run on demand"]
+    fn write_step3_snapshots() {
+        let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
+            return;
+        };
+        let screens = SCREENS.map(|which| (which, screen_name(which)));
+        write_snapshots(&directory, &screens, false);
+    }
+
+    /// The step-2 screens in today's frame, nobody waiting:
+    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step2_snapshots`.
+    #[test]
+    #[ignore = "writes files; run on demand"]
+    fn write_step2_snapshots() {
+        let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
+            return;
+        };
+        let screens = [
+            Screen::HomeQuiet,
+            Screen::Typing,
+            Screen::Launcher,
+            Screen::LauncherName,
+            Screen::Palette,
+            Screen::PaletteQuery,
+            Screen::Library,
+            Screen::Skills,
+            Screen::Settings,
+            Screen::SettingsMidnight,
+            Screen::Archive,
+        ]
+        .map(|which| {
+            let stem = if which == Screen::HomeQuiet {
+                "1-home"
+            } else {
+                screen_name(which)
+            };
+            (which, stem)
+        });
+        write_snapshots(&directory, &screens, true);
+    }
+
+    /// The step-1 screens in today's frame, nobody waiting:
+    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step1_snapshots`.
+    #[test]
+    #[ignore = "writes files; run on demand"]
+    fn write_step1_snapshots() {
+        let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
+            return;
+        };
+        let screens = [
+            (Screen::HomeQuiet, "1-home"),
+            (Screen::Typing, "2-typing"),
+            (Screen::Launcher, "3-picker"),
+            (Screen::Palette, "4-palette"),
+            (Screen::Library, "5-library"),
+            (Screen::Settings, "6-settings"),
+            (Screen::HomeQuiet, "7-compact-home"),
+        ];
+        write_snapshots(&directory, &screens, true);
     }
 
     fn compact_screen_checks(which: Screen, app: &App, buffer: &Buffer) {
@@ -5133,7 +5360,8 @@ mod tests {
             Screen::Launcher | Screen::LauncherName => {
                 let rect = overlay_rect(buffer).expect("launcher");
                 assert_eq!(rect.width, 46);
-                assert!(rect.y >= 2 && rect.bottom() <= height - 2, "{rect:?}");
+                // One blank row off each rule (rows 1 and h-2).
+                assert!(rect.y >= 3 && rect.bottom() <= height - 3, "{rect:?}");
                 for kind in SessionKind::ALL {
                     assert!(all.contains(kind.label()), "{}\n{all}", kind.label());
                 }
@@ -5219,12 +5447,18 @@ mod tests {
                     assert_eq!(buffer[(49, y)].fg, colors.hairline);
                 }
                 for y in [4, 5] {
-                    for x in 0..=48 {
+                    // V2: the fill stops two columns before the line.
+                    for x in 0..=47 {
                         assert_eq!(buffer[(x, y)].bg, colors.selection_bg, "{x},{y}");
+                    }
+                    assert_ne!(buffer[(48, y)].bg, colors.selection_bg, "48,{y}");
+                    assert_eq!(buffer[(48, y)].symbol(), " ");
+                    for x in 50..=51 {
+                        assert_eq!(buffer[(x, y)].symbol(), " ", "{x},{y}");
                     }
                 }
                 assert!(
-                    row(buffer, 2).contains("preview · 69×25"),
+                    row(buffer, 2).contains("preview · 67×25"),
                     "{}",
                     row(buffer, 2)
                 );
@@ -5252,9 +5486,20 @@ mod tests {
                 assert!(hint.contains("ctrl-g"), "{hint}");
                 assert!(hint.contains("keys go to claude"), "{hint}");
                 let pane_header = row(buffer, 2);
-                assert!(pane_header.contains("69×25"), "{pane_header}");
-                let live = column_of(buffer, 2, "live").expect("live");
-                assert_eq!(buffer[(live, 2)].fg, colors.success);
+                assert!(pane_header.contains("● typing · 67×25"), "{pane_header}");
+                // V3a: the name once, never repeated.
+                assert_eq!(pane_header.matches("Fix Stripe webhook retries").count(), 2);
+                let typing = column_of(buffer, 2, "● typing").expect("typing");
+                assert_eq!(buffer[(typing, 2)].fg, colors.accent);
+                // V3b: the vertical line takes the accent while typing.
+                for y in 2..=27 {
+                    assert_eq!(buffer[(49, y)].fg, colors.accent, "line {y}");
+                }
+                assert_eq!(buffer[(49, 1)].symbol(), "┬");
+                assert_eq!(buffer[(49, 28)].symbol(), "┴");
+                // V3c: Sessions stays lit in the header.
+                let sessions = column_of(buffer, 0, "Sessions").unwrap();
+                assert_eq!(buffer[(sessions, 0)].fg, colors.accent);
                 // Screen 2: typing into Fix Stripe, whose turn end is read.
                 assert_eq!(buffer[(1, 2)].symbol(), "○");
                 assert!(
@@ -5367,9 +5612,13 @@ mod tests {
                 );
                 let title = row(buffer, row_of(buffer, "Set title…").unwrap());
                 assert!(title.trim_end_matches(['│', ' ']).ends_with('r'), "{title}");
+                // The last group needs two more rows than 30: the box keeps
+                // a blank row off both rules.
+                let mut taller = screen_app(Screen::Palette, app.theme);
+                let taller = render_buffer(&mut taller, 120, 32, SessionPreview::Unavailable(None));
                 let archive = row(
-                    buffer,
-                    row_of(buffer, "Archive · 14 sessions").expect("archive"),
+                    &taller,
+                    row_of(&taller, "Archive · 14 sessions").expect("archive"),
                 );
                 assert!(
                     archive.trim_end_matches(['│', ' ']).ends_with('A'),
@@ -5494,8 +5743,11 @@ mod tests {
                     row(buffer, alert + 1).contains("rings when a session starts needing you"),
                     "{all}"
                 );
+                // Every agent is listed; the box keeps a blank row off both
+                // rules, so the last one needs a slightly taller screen.
+                let taller = render(screen_app(Screen::Settings, app.theme), 120, 34);
                 for kind in SessionKind::ALL {
-                    assert!(all.contains(kind.label()), "{}\n{all}", kind.label());
+                    assert!(taller.contains(kind.label()), "{}\n{taller}", kind.label());
                 }
                 // The header still shows the view underneath, dimmed.
                 let sessions = column_of(buffer, 0, "Sessions").unwrap();
@@ -5608,17 +5860,23 @@ mod tests {
         assert!(hint.chars().count() <= 48);
         let mut typing = screen_app(Screen::Typing, theme);
         let buffer = render_buffer(&mut typing, 48, 27, SessionPreview::Captured(text));
+        // The perf build's narrow list stays beside the typing pane.
         assert_eq!(
             typing.preview_rect.map(|rect| (rect.x, rect.width)),
-            Some((0, 48))
+            Some((19, 28))
         );
         let hint = row(&buffer, 26);
         assert!(hint.contains("TYPING"), "{hint}");
-        // Ctrl-g is the only way out of typing and always has its hint.
+        // Ctrl-g always keeps its hint on a phone width.
         assert!(hint.contains("ctrl-g back to list"), "{hint}");
-        // The full-width pane header keeps the 1-column gutter.
+        // The full-width pane header and the mirror share the 1-column
+        // margin on each side (V3d).
         assert_eq!(buffer[(0, 2)].symbol(), " ");
         assert_ne!(buffer[(1, 2)].symbol(), " ");
+        for y in 3..25 {
+            assert_eq!(buffer[(0, y)].symbol(), " ", "left margin {y}");
+            assert_eq!(buffer[(47, y)].symbol(), " ", "right margin {y}");
+        }
     }
 
     #[test]
@@ -5819,8 +6077,10 @@ mod tests {
         assert!(session_branch(&app, &runtime).is_none());
         app.cwd_branches.insert(runtime.cwd.clone(), "dev".into());
         let output = render(app, 120, 30);
+        // The name once, then the RMUX name of the titled session and the
+        // branch (V3a); at 120 columns the kind label gives way.
         assert!(
-            output.contains(&format!("{} · dev", runtime.name)),
+            output.contains("Ship Dusty 1.2 release notes  dusty-release  dev"),
             "{output}"
         );
     }
@@ -5912,10 +6172,12 @@ mod tests {
                     "╰",
                     "{overlay:?}"
                 );
+                // Every box keeps a blank row off both rules.
                 assert!(
-                    rect.y >= 2 && rect.bottom() <= height - 2,
+                    rect.y >= 3 && rect.bottom() <= height - 3,
                     "{overlay:?} {rect:?}"
                 );
+
                 assert!(!all.contains('▶'), "{overlay:?}");
                 let area = Rect::new(0, 0, width, height);
                 let rows = overlay_rows(area, &app);
@@ -6344,7 +6606,10 @@ mod tests {
         for shouting in ["SESSIONS", "PROJECTS", "LIBRARY", "1 ", "2 "] {
             assert!(!header.contains(shouting), "{header}");
         }
-        assert!(row(&buffer, 1).is_empty());
+        // Row 1 is the hairline under the header, joined to the list line.
+        assert_eq!(row(&buffer, 1).replace('┬', "─"), "─".repeat(120));
+        assert_eq!(buffer[(49, 1)].symbol(), "┬");
+        assert_eq!(buffer[(0, 1)].fg, app.palette().hairline);
         assert!(!header.contains('─'));
         assert_eq!(buffer[(1, 0)].fg, app.palette().text);
         assert!(!buffer[(7, 0)].modifier.contains(Modifier::BOLD));
@@ -6383,7 +6648,7 @@ mod tests {
             };
             assert!(header.contains(&format!("{label} ›")), "{view:?}: {header}");
             assert!(header.chars().count() <= 45, "{header}");
-            assert!(row(&buffer, 1).is_empty(), "{view:?}");
+            assert_eq!(row(&buffer, 1), "─".repeat(45), "{view:?}");
         }
     }
 
@@ -6403,7 +6668,9 @@ mod tests {
         for removed in ["RAM", "CPU", "DISK", "TKN", "LIVE", "AGK ·"] {
             assert!(!hint.contains(removed), "{hint}");
         }
-        assert!(row(&buffer, 28).is_empty());
+        // Row h-2 is the hairline above the hint line.
+        assert_eq!(row(&buffer, 28).replace('┴', "─"), "─".repeat(120));
+        assert_eq!(buffer[(49, 28)].symbol(), "┴");
         assert!(row(&buffer, 0).contains("● 4 working"));
         assert!(!screen(&buffer).contains("42"));
     }
@@ -6447,7 +6714,7 @@ mod tests {
             "{pane_header}"
         );
         assert!(!left.contains("· ·") && !left.contains("·  ") && !left.trim_end().ends_with('·'));
-        // With a known branch it reads `id · branch`.
+        // With a known branch it reads `id  KIND  branch`.
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
         app.snapshot.objects.clear();
         app.snapshot.objects.push(ControlObject {
@@ -6465,7 +6732,7 @@ mod tests {
         });
         let buffer = render_buffer(&mut app, 160, 30, SessionPreview::Unavailable(None));
         assert!(
-            row(&buffer, 2).contains("dusty-release · release/1.2"),
+            row(&buffer, 2).contains("dusty-release  claude  release/1.2"),
             "{}",
             row(&buffer, 2)
         );
@@ -6478,7 +6745,7 @@ mod tests {
         let pane_header = row(&buffer, 2);
         assert!(!pane_header.contains("tokens"), "{pane_header}");
         assert!(
-            pane_header.contains("dusty-release   /work/dusty-release"),
+            pane_header.contains("dusty-release  claude  /work/dusty-release"),
             "{pane_header}"
         );
         // When it does not fit whole, the cwd is left out, never cut.
@@ -6525,7 +6792,7 @@ mod tests {
             "{}",
             row(&buffer, 27)
         );
-        assert!(row(&buffer, 26).is_empty());
+        assert_eq!(row(&buffer, 26).replace('┴', "─"), "─".repeat(100));
         let pane = app.preview_rect.unwrap();
         assert_eq!(pane.bottom(), 26);
         assert_eq!(pane.y, 3);
@@ -6545,14 +6812,14 @@ mod tests {
         );
         for buffer in [&preview_buffer, &typing_buffer] {
             assert!(
-                row(buffer, 2).contains("│ Ship Dusty 1.2 release notes  dusty-release"),
+                row(buffer, 2).contains("│  Ship Dusty 1.2 release notes  dusty-release"),
                 "{}",
                 row(buffer, 2)
             );
         }
         for y in 3..28 {
             let pane = |buffer: &Buffer| {
-                (51..120)
+                (52..119)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             };
@@ -6657,9 +6924,15 @@ mod tests {
             let mut app = screen_app(Screen::Library, theme);
             let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
             let all = screen(&buffer);
+            // The `N more` count is never cut: beside it the legend takes
+            // its short form when the full one does not fit (47 columns).
+            let footer = row(&buffer, 27);
+            assert!(footer.starts_with(" 9 more "), "{all}");
+            assert!(footer.contains("C·X·H·O"), "{all}");
+            let tall = render(screen_app(Screen::Library, theme), 160, 45);
             assert!(
-                all.contains("C Claude · X Codex · H Hermes · O OpenCode"),
-                "{all}"
+                tall.contains("C Claude · X Codex · H Hermes · O OpenCode"),
+                "{tall}"
             );
             let letters = (0..30).any(|y| {
                 let line = row(&buffer, y);
@@ -6799,5 +7072,248 @@ mod tests {
         let all = screen(&buffer);
         assert!(all.contains("Warnings"), "{all}");
         assert!(all.contains("AGK quits"), "{all}");
+    }
+
+    // ------------------------------------------- navigation parity frame
+
+    /// V1: full-width hairlines under the header and above the hint line,
+    /// joined to the vertical line; in the Library the line starts under
+    /// the section row, so only the bottom joint is drawn.
+    #[test]
+    fn frame_draws_hairlines_under_the_header_and_above_the_hint_line() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let buffer = render_buffer(&mut app, 160, 45, SessionPreview::Unavailable(None));
+        let colors = app.palette();
+        for (y, joint) in [(1u16, "┬"), (43, "┴")] {
+            for x in 0..160u16 {
+                let expected = if x == 52 { joint } else { "─" };
+                assert_eq!(buffer[(x, y)].symbol(), expected, "{x},{y}");
+                assert_eq!(buffer[(x, y)].fg, colors.hairline, "{x},{y}");
+            }
+        }
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.set_view(View::Mcp);
+        let buffer = render_buffer(&mut app, 160, 45, SessionPreview::Unavailable(None));
+        assert_eq!(row(&buffer, 1), "─".repeat(160));
+        assert_eq!(buffer[(52, 43)].symbol(), "┴");
+        // Compact: plain rules, no vertical line.
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+        assert_eq!(row(&buffer, 1), "─".repeat(48));
+        assert_eq!(row(&buffer, 25), "─".repeat(48));
+    }
+
+    /// V2: two blank columns on each side of the vertical line; the selected
+    /// row's fill stops before them; the pane keeps a right margin.
+    #[test]
+    fn the_vertical_line_has_two_blank_columns_on_each_side() {
+        let text = pane_text();
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let buffer = render_buffer(&mut app, 160, 45, SessionPreview::Captured(&text));
+        let colors = app.palette();
+        let selected_y = 4;
+        for y in 2..43 {
+            assert_eq!(buffer[(52, y)].symbol(), "│", "line {y}");
+            for x in [51u16, 53, 54] {
+                assert_eq!(buffer[(x, y)].symbol(), " ", "{x},{y}");
+            }
+            assert_eq!(buffer[(159, y)].symbol(), " ", "right margin {y}");
+        }
+        // The fill covers the row text and its trailing space, not col 51.
+        assert_eq!(buffer[(50, selected_y)].bg, colors.selection_bg);
+        assert_eq!(buffer[(50, selected_y)].symbol(), " ");
+        assert_ne!(buffer[(51, selected_y)].bg, colors.selection_bg);
+        // The pane header and the mirror share the left edge.
+        assert_eq!(
+            app.preview_rect.map(|rect| (rect.x, rect.width)),
+            Some((55, 104))
+        );
+        assert_eq!(column_of(&buffer, 2, "Ship Dusty"), Some(55));
+        assert_eq!((app.preview_width, app.preview_height), (104, 40));
+    }
+
+    /// V3a: an untitled session is named once in the pane header, then its
+    /// kind and its folder; no `name  name`.
+    #[test]
+    fn the_pane_header_names_an_untitled_session_once() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+        let name = app.current_session().unwrap().name.clone();
+        let mut snapshot = app.snapshot.clone();
+        for runtime in &mut snapshot.runtimes {
+            if runtime.name == name {
+                runtime.title = None;
+            }
+        }
+        app.set_snapshot(snapshot);
+        assert!(app.select_session_by_name(&name));
+        app.mode = Mode::Terminal;
+        app.focus = Focus::Detail;
+        let buffer = render_buffer(&mut app, 160, 45, SessionPreview::Unavailable(None));
+        let header: String = (55..159).map(|x| buffer[(x, 2)].symbol()).collect();
+        // Once as the name; the folder after the kind may contain it.
+        assert!(!header.contains(&format!("{name}  {name}")), "{header}");
+        assert!(header.starts_with(&format!("{name}  claude  ")), "{header}");
+        assert!(header.trim_end().ends_with("● typing · 104×40"), "{header}");
+    }
+
+    /// V3b, V3c and the list focus: while the pane owns the keys the line
+    /// is in the accent and the other rows go quiet; one Tab gives the list
+    /// the focus (LIST chip, live pane, rows at full strength) and the
+    /// active view stays lit in both.
+    #[test]
+    fn typing_and_its_list_focus_show_where_the_keys_go() {
+        let text = pane_text();
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+        let colors = app.palette();
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Captured(&text));
+        assert_eq!(buffer[(49, 10)].fg, colors.accent);
+        // The ┬ and ┴ joints take the line's colour, accent included.
+        assert_eq!(buffer[(49, 1)].symbol(), "┬");
+        assert_eq!(buffer[(49, 1)].fg, colors.accent);
+        assert_eq!(buffer[(49, 28)].symbol(), "┴");
+        assert_eq!(buffer[(49, 28)].fg, colors.accent);
+        let sessions = column_of(&buffer, 0, "Sessions").unwrap();
+        assert_eq!(buffer[(sessions, 0)].fg, colors.accent);
+        assert!(row(&buffer, 29).contains("TYPING"));
+        assert!(
+            row(&buffer, 29).contains("tab list"),
+            "{}",
+            row(&buffer, 29)
+        );
+        let quiet_row = row_of(&buffer, "AGK-TUI input thread rewrite").unwrap();
+        assert_eq!(buffer[(3, quiet_row)].fg, colors.text_muted);
+
+        app.focus = Focus::List;
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Captured(&text));
+        assert_eq!(buffer[(49, 10)].fg, colors.hairline);
+        assert_eq!(buffer[(49, 1)].fg, colors.hairline);
+        assert_eq!(buffer[(sessions, 0)].fg, colors.accent);
+        let hint = row(&buffer, 29);
+        assert!(hint.trim_start().starts_with("LIST"), "{hint}");
+        assert!(
+            hint.contains("↑↓ switch   ⏎ type   tab back to typing   ctrl-g list"),
+            "{hint}"
+        );
+        assert!(
+            row(&buffer, 2).contains("live · 67×25"),
+            "{}",
+            row(&buffer, 2)
+        );
+        assert_eq!(buffer[(3, quiet_row)].fg, colors.text);
+        // Same pane geometry as typing: no reflow on Tab.
+        assert_eq!(
+            app.preview_rect.map(|rect| (rect.x, rect.width)),
+            Some((52, 67))
+        );
+    }
+
+    /// V3d: typing with the list hidden keeps one blank column on each side
+    /// of the mirror, and the session is sized to width - 2.
+    #[test]
+    fn hidden_list_typing_keeps_a_margin_on_each_side() {
+        let text = pane_text();
+        for (hide, zoom) in [(true, false), (false, true)] {
+            let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+            app.preferences.hide_list_while_typing = hide;
+            app.expanded = zoom;
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Captured(&text));
+            assert_eq!(
+                app.preview_rect.map(|rect| (rect.x, rect.width)),
+                Some((1, 118))
+            );
+            assert_eq!(app.preview_width, 118);
+            for y in 3..28 {
+                assert_eq!(buffer[(0, y)].symbol(), " ", "left {y}");
+                assert_eq!(buffer[(119, y)].symbol(), " ", "right {y}");
+            }
+            assert_eq!(buffer[(0, 2)].symbol(), " ");
+            assert_eq!(column_of(&buffer, 2, "Ship Dusty"), Some(1));
+        }
+    }
+
+    /// V3e: no `pgup history` hint while a full-screen program owns the
+    /// screen; it comes back with the shell.
+    #[test]
+    fn no_history_hint_while_a_full_screen_program_owns_the_screen() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+        let session = app.current_session().unwrap().rmux_session.clone();
+        let buffer = render_buffer(&mut app, 160, 30, SessionPreview::Unavailable(None));
+        assert!(
+            row(&buffer, 29).contains("pgup history"),
+            "{}",
+            row(&buffer, 29)
+        );
+        app.pane_facts.insert(
+            session,
+            crate::data::PaneFacts {
+                alternate: true,
+                ..crate::data::PaneFacts::default()
+            },
+        );
+        let buffer = render_buffer(&mut app, 160, 30, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 29);
+        assert!(!hint.contains("history"), "{hint}");
+        assert!(hint.contains("ctrl-g back to list"), "{hint}");
+    }
+
+    /// V3f (restored name): a transient status reads on the hint line, set
+    /// off from the last hint by `·` and blank columns, never glued to it.
+    #[test]
+    fn transient_status_is_visible_in_the_one_line_footer() {
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        app.status = Some("This session is running AGK itself".into());
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 29);
+        assert!(
+            hint.ends_with("· This session is running AGK itself"),
+            "{hint}"
+        );
+        let dot = column_of(&buffer, 29, "· This").unwrap();
+        for x in dot - 3..dot {
+            assert_eq!(buffer[(x, 29)].symbol(), " ", "{hint}");
+        }
+        assert!(!hint.contains("keys This"), "{hint}");
+    }
+
+    /// Tab while typing on a phone width: the list stands beside the pane
+    /// under the list focus (perf build), with hints that fit, tab and
+    /// ctrl-g included. Typing there names tab too.
+    #[test]
+    fn compact_typing_keeps_the_list_beside_the_pane_under_its_focus() {
+        let text = pane_text();
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Captured(&text));
+        let hint = row(&buffer, 26);
+        assert!(hint.contains("tab list   ctrl-g back to list"), "{hint}");
+        app.focus = Focus::List;
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Captured(&text));
+        let all = screen(&buffer);
+        assert_eq!(buffer[(16, 1)].symbol(), "┬", "{all}");
+        assert!(row(&buffer, 2).starts_with(" ● Fix St"), "{all}");
+        assert!(row(&buffer, 2).contains("live · 28×22"), "{all}");
+        let hint = row(&buffer, 26);
+        assert_eq!(
+            hint.trim_end(),
+            " LIST  ↑↓ move   ⏎ type   tab back   ctrl-g list"
+        );
+    }
+
+    /// A status while typing on a phone width keeps the ctrl-g hint first
+    /// and takes the rest of the line, cut at its end; no hole between.
+    #[test]
+    fn compact_typing_status_keeps_the_way_out() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Terminal);
+        app.status = Some("Copied 3 lines to the clipboard".into());
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 26);
+        assert!(hint.contains("ctrl-g back to list"), "{hint}");
+        assert!(hint.contains("· Copied 3 li"), "{hint}");
+        assert!(!hint.contains("li…he"), "{hint}");
+        assert!(!hint.contains("list      "), "{hint}");
+        app.status = Some("Theme saved".into());
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 26);
+        assert!(hint.contains("ctrl-g back to list"), "{hint}");
+        assert!(hint.ends_with("· Theme saved"), "{hint}");
     }
 }

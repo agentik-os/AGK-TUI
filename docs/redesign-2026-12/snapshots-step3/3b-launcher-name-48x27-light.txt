@@ -1,5 +1,5 @@
  agk   Sessions ›                 ◆ 1  ● 4  ○ 3
-
+────────────────────────────────────────────────
  ● Fix Stripe webhook retries               now
    claude · mbc-api · working
  ╭────────────────────────────────────────────╮
@@ -23,5 +23,5 @@
 
 
  14 archived                                  A
-
+────────────────────────────────────────────────
  LIST  ⏎ create and open   tab field

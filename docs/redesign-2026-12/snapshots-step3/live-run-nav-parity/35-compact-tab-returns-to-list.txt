@@ -1,0 +1,27 @@
+ agk   Sessions ›                      ● 4  ○ 0
+────────────────────────────────────────────────
+ ● term-bar-terminal-c3d4                    2m
+   less · AGK-TUI · working
+ ● term-baz-terminal-e5f6                    2m
+   shell · AGK-TUI · working
+ ● term-foo-terminal-a1b2                    2m
+   shell · AGK-TUI · working
+ ● zz-agk                                    2m
+   agk-tui · AGK-TUI · working
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+ LIST  ⏎ type   n new

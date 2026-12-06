@@ -1,8 +1,8 @@
  agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
-
- ● Fix Stripe webhook retries                now │ Ship Dusty 1.2 release notes  dusty-release  ◆ asks   preview · 69×25
-   claude · mbc-api · working                    │ ⏺ Update(docs/releases/1.2.md)
- ◆ Ship Dusty 1.2 release notes               2m │   ⎿  Updated with 18 additions and 2 removals
+─────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now  │  Ship Dusty 1.2 release notes  dusty-release         preview · 67×25
+   claude · mbc-api · working                    │  ⏺ Update(docs/releases/1.2.md)
+ ◆ Ship Dusty 1.2 release notes              2m  │    ⎿  Updated with 18 additions and 2 removals
    claude · dusty · asks: allow Bash(git push)?  │
  ● AGK-TUI input thread rew╭────────────────────────────────────────────────────────────────╮
    codex · AGK-TUI · workin│                                                                │
@@ -25,6 +25,6 @@
                                                  │
                                                  │
                                                  │
- 14 archived                                   A │
-
+ 14 archived                                  A  │
+─────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────
  LIST  ⏎ create and open   tab field   esc cancel

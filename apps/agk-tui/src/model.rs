@@ -979,6 +979,10 @@ pub struct App {
     pub query: String,
     pub overlay: Overlay,
     pub expanded: bool,
+    /// The session the last successful entry typed into. Under the list
+    /// focus it alone keeps following the pane size; a session merely
+    /// previewed there is drawn cropped, never resized.
+    pub typed_session: Option<String>,
     pub preferences: Preferences,
     pub theme: Theme,
     pub committed_theme: Theme,
@@ -1091,6 +1095,7 @@ impl App {
             query: String::new(),
             overlay: Overlay::None,
             expanded: false,
+            typed_session: None,
             preferences,
             theme,
             committed_theme: theme,
@@ -1259,7 +1264,8 @@ impl App {
     /// before it, only seeds; the TYPING session never alerts; the mode
     /// only decides whether the result is used.
     pub fn collect_alerts(&mut self) -> Option<Alert> {
-        let typing = (self.mode == Mode::Terminal)
+        let typing = self
+            .typing_in_pane()
             .then(|| self.current_session().map(|runtime| runtime.id.clone()))
             .flatten();
         let mut names = Vec::new();
@@ -1575,6 +1581,35 @@ impl App {
         self.current_session().is_some_and(|runtime| {
             self.current_rmux_session.as_deref() == Some(runtime.rmux_session.as_str())
         })
+    }
+
+    /// Keys go to the provider: Terminal mode with the focus on the pane.
+    /// Terminal mode with the focus on the list (one Tab while typing) keeps
+    /// the terminal view and a live preview, but sends nothing.
+    pub fn typing_in_pane(&self) -> bool {
+        self.mode == Mode::Terminal && self.focus == Focus::Detail
+    }
+
+    /// Terminal mode with the focus on the list beside the pane.
+    pub fn typing_list_focus(&self) -> bool {
+        self.mode == Mode::Terminal && self.focus == Focus::List
+    }
+
+    /// The list is hidden while typing: the saved `z` preference, or a
+    /// double Tab zoom that lasts until the next Tab or the end of typing.
+    pub fn list_hidden_while_typing(&self) -> bool {
+        self.preferences.hide_list_while_typing || self.expanded
+    }
+
+    /// True while a full-screen program (not RMUX) owns scrolling in the
+    /// selected pane: less, top, vim. History keys and the wheel are its own.
+    pub fn program_owns_screen(&self) -> bool {
+        !self.selected_is_current_rmux_session()
+            && self
+                .current_session()
+                .filter(|runtime| runtime.live)
+                .and_then(|runtime| self.pane_facts.get(&runtime.rmux_session))
+                .is_some_and(|facts| facts.alternate)
     }
 
     pub fn scroll_preview_up(&mut self, lines: u16) {

@@ -3058,7 +3058,7 @@ mod tests {
             true,
             app.preferences.hide_list_while_typing,
         );
-        assert_eq!((typing.pane.x, typing.pane.width), (0, 120));
+        assert_eq!((typing.pane.x, typing.pane.width), (1, 118));
         let listing = crate::layout::frame_layout(
             size,
             View::Sessions,
@@ -3067,7 +3067,7 @@ mod tests {
             true,
             app.preferences.hide_list_while_typing,
         );
-        assert_eq!(listing.list.width, 49, "the list stays in LIST mode");
+        assert_eq!(listing.list.width, 48, "the list stays in LIST mode");
         // Settings toggles it back live; ⏎ saves.
         open_settings(&mut app, SettingsRow::WhileTyping, false);
         handle_key(&mut app, key(KeyCode::Char('z')), true);
@@ -3299,7 +3299,7 @@ mod tests {
 
     /// The fixture app for a keymap context, or `None` for contexts handled
     /// outside input.rs (typing, mouse).
-    fn context_app(ctx: u16) -> Option<App> {
+    fn context_app(ctx: u32) -> Option<App> {
         let mut app = app();
         app.home = "/home/test".into();
         add_two_sessions(&mut app);

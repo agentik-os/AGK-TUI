@@ -1,0 +1,582 @@
+{
+ "NEW-160x45": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "? -> help in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   true,
+   "'MWBBBL' in mgd-one: user@host ~ % MWBBBL"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBM' in term-foo-terminal-a1b2: user@host ~ % MWBBBM"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   true,
+   "? -> help in term-top-terminal-e5f6"
+  ],
+  "enter:row-double-click:mgd-two": [
+   true,
+   "'MWBBBN' in mgd-two: user@host demo % MWBBBN"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBCB' in term-foo-terminal-a1b2: user@host ~ % MWBBCB"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-selected-row": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:wheel-list": [
+   true,
+   "selection mgd-one->term-foo-terminal-a1b2 (moved=True); keys stay in AGK=True; Down: term-foo-terminal-a1b2 -> term-top-terminal-e5f6"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBDD' in mgd-two: user@host demo % MWBBDD"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=True, zoomed=True, typing in zoom: 'MWBBDH' in mgd-one: user@host ~ % MWBBDH; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row:Enter": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: ' ctrl-p commands   · This session is running AGK itself; it cannot be typed into from here'"
+  ],
+  "refused own row:Tab": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: ' ctrl-p commands   · This session is running AGK itself; it cannot be typed into from here'"
+  ],
+  "refused own row:pane-click": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: ' ctrl-p commands   · This session is running AGK itself; it cannot be typed into from here'"
+  ]
+ },
+ "OLD-160x45": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "? -> help in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   true,
+   "'MWBBBL' in mgd-one: user@host ~ % MWBBBL"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBM' in term-foo-terminal-a1b2: user@host ~ % MWBBBM"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   true,
+   "? -> help in term-top-terminal-e5f6"
+  ],
+  "enter:row-double-click:mgd-two": [
+   false,
+   "'MWBBBN' NOT in mgd-two"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   false,
+   "'MWBBCB' NOT in term-foo-terminal-a1b2"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-selected-row": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:wheel-list": [
+   true,
+   "selection mgd-one->term-foo-terminal-a1b2 (moved=True); keys stay in AGK=True; Down: term-foo-terminal-a1b2 -> term-top-terminal-e5f6"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBDD' in mgd-two: user@host demo % MWBBDD"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=True, zoomed=True, typing in zoom: 'MWBBDH' in mgd-one: user@host ~ % MWBBDH; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row:Enter": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: 'ed                                         TKN — · RAM 61% · CPU 37% · DISK 29% · ● 7 LIVE'"
+  ],
+  "refused own row:Tab": [
+   false,
+   "list focus after refusal: selection stuck at agk-hub; message: 'ed                                         TKN — · RAM 61% · CPU 33% · DISK 29% · ● 7 LIVE'"
+  ],
+  "refused own row:pane-click": [
+   false,
+   "list focus after refusal: selection stuck at agk-hub; message: 'ed                                         TKN — · RAM 61% · CPU 36% · DISK 29% · ● 7 LIVE'"
+  ]
+ },
+ "NEW-48x27": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:row-double-click:mgd-two": [
+   true,
+   "'MWBBBL' in mgd-two: user@host demo % MWBBBL"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBM' in term-foo-terminal-a1b2: user@host ~ % MWBBBM"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   null,
+   "list not on screen while typing at this size (Tab / Ctrl-g cover it)"
+  ],
+  "exit:click-selected-row": [
+   null,
+   "list not on screen while typing at this size (Tab / Ctrl-g cover it)"
+  ],
+  "exit:wheel-list": [
+   null,
+   "list not on screen while typing at this size (Tab / Ctrl-g cover it)"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBCL' in mgd-two: user@host demo % MWBBCL"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=False, zoomed=True, typing in zoom: 'MWBBCN' in mgd-one: user@host ~ % MWBBCN; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row:Enter": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: '─────────────────────────────────────────── LIST  ⏎ type        · This sessio…to from here'"
+  ],
+  "refused own row:Tab": [
+   true,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: '─────────────────────────────────────────── LIST  ⏎ type        · This sessio…to from here'"
+  ],
+  "refused own row:pane-click": [
+   null,
+   "no pane on screen in LIST at this size"
+  ]
+ },
+ "OLD-48x27": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBDBMWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   null,
+   "no pane on screen in LIST at this size"
+  ],
+  "enter:row-double-click:mgd-two": [
+   false,
+   "'MWBBBL' NOT in mgd-two"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   false,
+   "'MWBBBM' NOT in term-foo-terminal-a1b2"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-selected-row": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:wheel-list": [
+   true,
+   "selection mgd-one->term-foo-terminal-a1b2 (moved=True); keys stay in AGK=True; Down: term-foo-terminal-a1b2 -> term-top-terminal-e5f6"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBDB' in mgd-two: user@host demo % MWBBDB"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=True, zoomed=True, typing in zoom: 'MWBBDD' in mgd-one: user@host ~ % MWBBDD; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row:Enter": [
+   false,
+   "list focus after refusal: Down: agk-hub -> term-bar-terminal-c3d4; message: '─────────────────────────────────────────── AGK…led TKN —  RAM 63%  CP… DISK 29%  ● 7 LIVE'"
+  ],
+  "refused own row:Tab": [
+   false,
+   "list focus after refusal: selection stuck at agk-hub; message: '─────────────────────────────────────────── AGK…led TKN —  RAM 63%  CP… DISK 29%  ● 7 LIVE'"
+  ],
+  "refused own row:pane-click": [
+   null,
+   "no pane on screen in LIST at this size"
+  ]
+ },
+ "NEW-popup-160x45": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   true,
+   "'MWBBBL' in mgd-one: user@host ~ % MWBBBL"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBM' in term-foo-terminal-a1b2: user@host ~ % MWBBBM"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:row-double-click:mgd-two": [
+   true,
+   "'MWBBBN' in mgd-two: user@host demo % MWBBBN"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBCB' in term-foo-terminal-a1b2: user@host ~ % MWBBCB"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-selected-row": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:wheel-list": [
+   true,
+   "selection mgd-one->term-foo-terminal-a1b2 (moved=True); keys stay in AGK=True; Down: term-foo-terminal-a1b2 -> term-top-terminal-e5f6"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBDD' in mgd-two: user@host demo % MWBBDD"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=False, zoomed=True, typing in zoom: 'MWBBDH' in mgd-one: user@host ~ % MWBBDH; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row": [
+   null,
+   "AGK in a popup has no row of its own (by design)"
+  ],
+  "popup: enter the session under the popup": [
+   true,
+   "'MWBBDJ' in term-foo-terminal-a1b2: user@host ~ % MWBBDJ | ───────────────────────────────────────────────────────────────────────────────┘"
+  ]
+ },
+ "OLD-popup-160x45": {
+  "enter:Enter:mgd-one": [
+   true,
+   "'MWBBBC' in mgd-one: user@host ~ % MWBBBC"
+  ],
+  "enter:Enter:mgd-two": [
+   true,
+   "'MWBBBD' in mgd-two: user@host demo % MWBBBD"
+  ],
+  "enter:Enter:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBF' in term-foo-terminal-a1b2: user@host ~ % MWBBBF"
+  ],
+  "enter:Enter:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:Enter:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:Enter:term-late-terminal-9z9z": [
+   true,
+   "'MWBBBH' in term-late-terminal-9z9z: user@host ~ % MWBBBH"
+  ],
+  "enter:Tab:mgd-two": [
+   true,
+   "'MWBBBJ' in mgd-two: user@host demo % MWBBBJ"
+  ],
+  "enter:Tab:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBK' in term-foo-terminal-a1b2: user@host ~ % MWBBBK"
+  ],
+  "enter:Tab:term-bar-terminal-c3d4": [
+   true,
+   "G -> (END) in term-bar-terminal-c3d4"
+  ],
+  "enter:pane-click:mgd-one": [
+   true,
+   "'MWBBBL' in mgd-one: user@host ~ % MWBBBL"
+  ],
+  "enter:pane-click:term-foo-terminal-a1b2": [
+   true,
+   "'MWBBBM' in term-foo-terminal-a1b2: user@host ~ % MWBBBM"
+  ],
+  "enter:pane-click:term-top-terminal-e5f6": [
+   true,
+   "o -> 'primary key' prompt in term-top-terminal-e5f6"
+  ],
+  "enter:row-double-click:mgd-two": [
+   false,
+   "'MWBBBN' NOT in mgd-two"
+  ],
+  "enter:row-double-click:term-foo-terminal-a1b2": [
+   false,
+   "'MWBBCB' NOT in term-foo-terminal-a1b2"
+  ],
+  "exit:Tab": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:Ctrl-g": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-list": [
+   true,
+   "keys stay in AGK=True; list focus: Up: mgd-one -> mgd-two"
+  ],
+  "exit:click-selected-row": [
+   false,
+   "keys stay in AGK=False; list focus: selection stuck at mgd-one"
+  ],
+  "exit:wheel-list": [
+   true,
+   "selection mgd-one->term-foo-terminal-a1b2 (moved=True); keys stay in AGK=True; Down: term-foo-terminal-a1b2 -> term-top-terminal-e5f6"
+  ],
+  "listfocus-typing:switch+Enter": [
+   true,
+   "Tab kept terminal view=True; Up previewed mgd-two; Enter: 'MWBBDD' in mgd-two: user@host demo % MWBBDD"
+  ],
+  "double-Tab zoom + Tab back": [
+   true,
+   "list before=True, zoomed=True, typing in zoom: 'MWBBDH' in mgd-one: user@host ~ % MWBBDH; Tab restores list=True; tui.conf changed=False"
+  ],
+  "refused own row": [
+   null,
+   "AGK in a popup has no row of its own (by design)"
+  ],
+  "popup: enter the session under the popup": [
+   true,
+   "'MWBBDJ' in term-foo-terminal-a1b2: user@host ~ % MWBBDJ | ───────────────────────────────────────────────────────────────────────────────┘"
+  ]
+ }
+}

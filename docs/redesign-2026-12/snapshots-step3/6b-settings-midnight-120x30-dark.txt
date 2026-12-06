@@ -1,30 +1,30 @@
  agk   Sessions   Projects   Library                                      ◆ 1 needs you   ● 4 working   ○ 3 idle   OLED
-
- ● Fix Stripe╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
-   claude · m│                                                                                            │
- ◆ Ship Dusty│  Settings                                                 saved to ~/.config/agk/tui.conf  │
-   claude · d│  Appearance                                                                                │
- ● AGK-TUI in│    Theme            Auto  Dark  Light  Custom…  Midnight                                   │
-   codex · AG│                     Deep blue control room with cool el… · 14 older themes stay in ctrl-p  │
- ● Nova episo│    Rows             Two lines  One line                                                    │
-   hermes · a│    Colour depth     Auto  24-bit  256  16                                                  │
- ○ Sort Agent│                                                                                            │
-   claude · e│  Sessions                                                                                  │
- ● video-ops │    List order       Fixed  By activity                                                     │
-   codex · vi│    Preview          Beside the list  Off                                                   │
- ○ Wave 3 che│    While typing     Keep the list  Hide the list                                           │
-   hermes · A│    Resize session   Only while I type  Never                                               │
- ○ unlock-not│    Alert on ◆       Off  Bell  Notification                                                │
-   unlock · ~│                     rings when a session starts needing you; never for the one you are     │
- ⊘ Raycast au│                     typing into                                                            │
-   claude · r│                                                                                            │
+─────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────
+ ● Fix Stripe webhook retries               now  │  Ship Dusty 1.2 release notes  dusty-release         preview · 67×25
+   claude · m╭────────────────────────────────────────────────────────────────────────────────────────────╮
+ ◆ Ship Dusty│                                                                                            │
+   claude · d│  Settings                                                 saved to ~/.config/agk/tui.conf  │
+ ● AGK-TUI in│  Appearance                                                                                │
+   codex · AG│    Theme            Auto  Dark  Light  Custom…  Midnight                                   │
+ ● Nova episo│                     Deep blue control room with cool electric highlights.                  │
+   hermes · a│                     14 older themes stay in ctrl-p                                         │
+ ○ Sort Agent│    Rows             Two lines  One line                                                    │
+   claude · e│    Colour depth     Auto  24-bit  256  16                                                  │
+ ● video-ops │                                                                                            │
+   codex · vi│  Sessions                                                                                  │
+ ○ Wave 3 che│    List order       Fixed  By activity                                                     │
+   hermes · A│    Preview          Beside the list  Off                                                   │
+ ○ unlock-not│    While typing     Keep the list  Hide the list                                           │
+   unlock · ~│    Resize session   Only while I type  Never                                               │
+ ⊘ Raycast au│    Alert on ◆       Off  Bell  Notification                                                │
+   claude · r│                     rings when a session starts needing you; never for the one you are     │
+             │                     typing into                                                            │
+             │                                                                                            │
              │  Agents                                                                                    │
              │    Agents           Hermes ready  Codex ready  Claude ready  OpenCode not installed        │
              │                     OpenRouter setup required  Terminal login shell                        │
-             │                     Unlock Agent local Qwen · no cloud                          ⏎ sets up  │
              │                                                                                            │
-             │  Health                                                                                    │
-             │                                                                                            │
- 14 archived ╰────────────────────────────────────────────────────────────────────────────────────────────╯
-
+             ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+ 14 archived                                  A  │
+─────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────
  LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

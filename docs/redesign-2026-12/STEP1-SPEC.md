@@ -42,7 +42,7 @@ Add a new module, `src/layout.rs`, holding a pure function. It replaces `panes`,
 ```rust
 pub struct FrameLayout {
     pub header: Rect,          // row 0
-    pub body: Rect,            // rows 2 ..= h-3 (row 1 and row h-2 stay blank)
+    pub body: Rect,            // rows 2 ..= h-3 (rows 1 and h-2 carry the hairlines, see §4.1)
     pub list: Rect,            // width 0 when hidden
     pub hairline: Option<Rect>,// 1 column, only when list and pane are both shown
     pub pane_header: Rect,     // first row of the pane column
@@ -384,10 +384,10 @@ Changes in input.rs `handle_key_for_layout` (l.158) and the main.rs Terminal bra
 | 8 | Settings | kept as a hidden alias for Settings (`,` is the documented key) |
 | r outside Sessions | Refresh | status `r sets a session title · F5 rescans` |
 | F5 | Refresh | Refresh (the only rescan key) |
-| Tab in Sessions LIST | single Tab enters the pane (Terminal); double Tab expands | single Tab enters the pane (unchanged); **double Tab removed** |
-| Tab in TYPING | toggles the sidebar focus, or expands on a double Tab; never forwarded | **forwarded to the agent** (principle 3). Ctrl-g is the only key AGK takes. |
+| Tab in Sessions LIST | single Tab enters the pane (Terminal); double Tab expands | single Tab enters the pane (unchanged); double Tab enters and zooms (restored, §4.1) |
+| Tab in TYPING | toggles the sidebar focus, or expands on a double Tab; never forwarded | **unchanged (restored, §4.1)**: Tab and Ctrl-g are the keys AGK takes; shift-Tab, Esc and ctrl-r go to the agent. |
 | z | none | toggles `preferences.hide_list_typing`, persisted. Works in LIST (it applies on the next typing) and from Settings › Sessions. |
-| Terminal-mode sidebar focus (n x r q Ctrl-r, ←→, ↑↓ Enter while `mode == Terminal && focus == List`) | routed actions | **removed as a state.** After Ctrl-g the same keys work in LIST. A click on a row while typing switches session and stays in typing. |
+| Terminal-mode sidebar focus (n x r q Ctrl-r, ←→, ↑↓ Enter while `mode == Terminal && focus == List`) | routed actions | **kept (restored, §4.1)**, and every other LIST key works there too. A click on another row while typing switches session and stays in typing. |
 | C / D / E in Appearance | only lowercase works | both cases work (fixes the mismatch with the hint) |
 | ←/→ in Settings detail | change view | settings_left / settings_right (change the value). In the Settings list, ←/→ leave Settings for the previous or next top view. |
 | Esc in Settings with list focus | focus list (no-op) | close Settings, return to `App.view_before_settings` (and revert the theme preview) |
@@ -396,17 +396,43 @@ Changes in input.rs `handle_key_for_layout` (l.158) and the main.rs Terminal bra
 | h / l with Nav focus | previous / next view | Nav focus no longer exists (no clickable nav state); ←/→ remain |
 
 Code removed:
-- `DOUBLE_TAB_TIME`, `register_tab` and `last_tab_at` in main.rs (l.59, 2644, 722, 766, 920).
-- The `double` parameter of `session_tab`.
-- `terminal_sidebar_control_key`, `terminal_sidebar_key` and `terminal_top_nav_key` (l.2576, 2671, 2693), together with the Terminal-mode branches that called them.
 - `Focus::Nav` and the related checks in input.rs (l.194, l.205 guard).
 
-The Terminal-mode branch keeps three things, unchanged:
+Code first removed in step 1 and restored by the navigation parity amendment (§4.1): `DOUBLE_TAB_TIME`, `register_tab`, `last_tab_at`, the `double` parameter of `session_tab`, `terminal_sidebar_control_key`, `terminal_sidebar_key`, `terminal_top_nav_key` and the Terminal-mode list focus.
+
+The Terminal-mode branch keeps, unchanged from the perf build:
 - Ctrl-g handling;
-- the scroll keys (`terminal_scroll_key`);
+- Tab, double Tab and the list focus (§4.1);
+- the scroll keys (`terminal_scroll_key`), unless a full-screen program owns the screen;
 - the mouse routing.
 
 Everything else goes to the provider through the existing batched paths (`typed`, `send_typed`, `send_terminal_event`, `burst::coalesce`).
+
+### 4.1 Navigation parity amendment (6 Dec 2026)
+
+The owner's rule after trying steps 1-3: performance and design were to be redone, not the navigation. Every navigation gesture of the perf build (commit dcf5184) works the same way again; where this spec contradicted it, the perf build wins. Diagnosis: `NAV-PARITY-DIAGNOSIS.md`.
+
+| Gesture | Behaviour |
+|---|---|
+| Tab while typing | The list beside the pane takes the focus (`mode == Terminal && focus == List`). The terminal view, the session and its live preview stay; nothing is sent. |
+| With the list focused | ↑↓ and j/k switch sessions, the pane follows live. Enter or Tab types into the selected one; Enter on an ended row resumes it exactly as in LIST. n, x, r, q, ctrl-r, ←/→ and the redesign's other LIST keys (space, a, R, /, ctrl-p, ?, A, v, z, digits, `,`, s, F5) leave typing and run as in LIST. Esc and every key with no meaning there are swallowed, as in the perf build: a habit Esc never drops the terminal view. A paste is not sent. |
+| Double Tab (320 ms) | Zooms the pane full width and keeps typing. Temporary (`App::expanded`, never saved; `z` stays the saved preference). The next Tab brings the list back with the focus on it. |
+| Ctrl-g | Leaves typing from the pane and from the list focus. |
+| Esc, shift-Tab, ctrl-r, arrows while the pane has the keys | Go to the program. |
+| Click on another row while typing | Switches the typing to it (redesign, kept). |
+| Click on the selected row or empty list space while typing | The list takes the focus. |
+| Wheel over the list while typing | The list takes the focus and the selection moves by 3. |
+| With the list focused: row click / second click / pane click / pane wheel | Selects with a live preview / types into it (an ended row resumes, as in LIST) / types into the selected session, and the click also reaches the program (perf build) / gives the pane the focus back and scrolls its history (perf build). |
+| Any header click while typing | Leaves typing; a view name also opens that view. |
+| Compact, or no split preview | While the pane has the keys it fills the width (redesign). Tab still gives the list the focus beside the pane, as in the perf build: on a compact terminal a narrow list (35 percent, 16-22 columns), otherwise the usual one. Only below 36 columns does Tab while typing return to LIST, and a resize below 36 columns with the list focused leaves typing, so the focus is never on a list that is not drawn. |
+| Refused entry (AGK's own row, an ended row) | The status says why (`This session has ended; ⏎ resumes it`, `… running AGK itself …`) and the focus is on the list, on that row: in LIST, under the list focus, and after a row click while the pane had the keys. ⏎ there then acts on that row, never on the program typed into before. |
+| Pane size under the list focus | The session typed into keeps following the pane size (a zoom that ends, `z` saved, a compact list), so it is never drawn cropped; a session merely previewed there is never resized. |
+
+AGK's own row is the session of the pane AGK runs in: `$RMUX_PANE`, kept only when that pane's `#{pane_tty}` is AGK's own terminal. AGK opened in an rmux `display-popup` (C-Space, prefix g) has its own terminal, so the session under the popup is never taken as AGK's and stays enterable.
+
+Pane commands (capture-pane, list-panes, resize-window, send-keys, paste-buffer) target `=name:` for a session name; a bare name is a unique-prefix match in RMUX, and `=name` alone is refused by pane commands.
+
+Frame (V1-V3): full-width hairlines on rows 1 and h-2, joined to the vertical line with `┬`/`┴` drawn in the line's own colour (the accent while the pane has the keys); an overlay box keeps one blank row off both rules (rows 3 ..= h-4, or rows 2 ..= h-3 on a screen under 12 rows); two blank columns on each side of the vertical line, the selected row's fill stopping before them; one blank column on the pane's right edge, and on its left when it starts at the screen edge (the session is sized to the pane, so width - 2 when the list is hidden); the vertical line in the accent while the pane has the keys; the active view stays lit while typing; the pane header names the session once, then the RMUX name of a titled session, the kind, the branch or folder, with `● typing · W×H` on the right; no `pgup history` hint while a full-screen program owns the screen; a transient status is set off from the hints by `·`; while typing, the ctrl-g hint is kept first and a long status takes the rest of the line, cut at its end; on a compact terminal the typing hint names `tab list` before `ctrl-g back to list`.
 
 Two existing rules stay unchanged:
 - Ctrl-r while typing goes to the provider.
@@ -647,8 +673,8 @@ It runs 28 renders. Screen 7 is the 48x27 render of screen 1. At 48x27, screen 1
 |---|---|
 | A1 | Row 0 starts with ` agk`. It contains `Sessions` and `Projects`; it contains `Library` when not compact. |
 | A2 | The hint row (`h-1`) starts with ` LIST ` or ` TYPING `. |
-| A3 | Rows 1 and `h-2` are blank. |
-| A4 | No cell contains `┌ ┐ └ ┘ ├ ┤ ═`. `─` appears only inside an overlay rect or inside the mirrored pane. `│` outside an overlay appears only in the hairline column, or inside the mirrored pane. |
+| A3 | Rows 1 and `h-2` are full-width `─` hairlines; where the vertical line meets them it is joined with `┬` (row 1) and `┴` (row h-2) (§4.1). |
+| A4 | No cell contains `┌ ┐ └ ┘ ├ ┤ ═`. `─` appears only on rows 1 and h-2, inside an overlay rect or inside the mirrored pane. `│` outside an overlay appears only in the hairline column, or inside the mirrored pane. |
 | A5 | No row matches the regex `\b[A-Z]{4,}\b` except the whitelist: LIST, TYPING, AGK, RMUX, and text inside the pane rect. |
 | A6 | No row contains `▶`. |
 | A7 | Exactly one header cell run uses fg `accent` in LIST, and none in TYPING. |
@@ -677,7 +703,7 @@ Other screens at 48x27 check only the shared assertions and the one-column layou
 | S1 | `selection_follows_session_id_when_a_session_is_created` | a new runtime inserted at index 0 keeps the highlight on the same id; also after a rename of an unmanaged row |
 | K1 | `keymap_matches_dispatch` | every keymap binding produces its command (§3.2) |
 | K2 | `digits_switch_views_and_never_create_sessions` | 1-8 in Sessions, in every density: no NewName overlay, the expected view. Replaces `direct_session_shortcuts_open_the_correct_name_dialog` and `new_session_provider_numbers_match_the_session_shortcuts`. |
-| K3 | `tab_in_typing_reaches_the_agent` | in Terminal mode, Tab and Shift-Tab go to `send_terminal_event`. Ctrl-g returns. Ctrl-r is forwarded (keeps `terminal_escape_keys_do_not_capture_provider_control_r`). |
+| K3 | `typing_keeps_tab_and_ctrl_g_and_forwards_every_other_key` | in Terminal mode Tab moves the focus to the list and Ctrl-g returns; Shift-Tab, Esc, ctrl-r and the arrows are forwarded (keeps `terminal_escape_keys_do_not_capture_provider_control_r`) (§4.1). |
 | K4 | `z_hides_the_list_while_typing_and_persists` | toggles the preference, returns PersistPreferences, and the layout reflects it |
 | K5 | `r_is_title_everywhere_and_f5_is_the_only_rescan` | r outside Sessions does not return Refresh; F5 returns Refresh in every view |
 | K6 | `appearance_letters_work_in_both_cases` | c/C, e/E, d/D |
@@ -708,7 +734,7 @@ Each test whose assertions encode the old chrome is rewritten, not deleted. The 
   - `interactive_terminal_keeps_a_padded_sidebar_until_expanded`
   - `entering_a_session_keeps_the_exact_operator_grid_width_and_metadata`
   - `standard_density_uses_the_operator_grid_split`
-- **Double-Tab and sidebar tests**, rewritten as K3 and K4, plus a test that Tab is not swallowed:
+- **Double-Tab and sidebar tests**, restored with their perf-build names by the navigation parity amendment (§4.1):
   - `terminal_single_tab_only_alternates_panels_and_double_tab_expands`
   - `only_two_rapid_consecutive_tabs_form_a_double_tab`
   - `terminal_sidebar_*`
@@ -730,16 +756,16 @@ Run only in throwaway sessions named `zz-*`. Never kill the server and never tou
 
 1. `rmux new-session -d -s zz-redesign-a -x 120 -y 30 'cargo run -p agk-tui'`, then `capture-pane -p -e`. Compare against screen 1.
 2. Resize to 48x27 and compare against screen 7.
-3. Create a `zz-probe` shell session from the picker with `n t ⏎ zz-probe ⏎`, check it opens in typing, then press Tab inside it and check the shell completes. Close it with `x y`.
+3. Create a `zz-probe` shell session from the picker with `n t ⏎ zz-probe ⏎`, check it opens in typing, then press Tab and check the list takes the focus with the session still on screen; Tab again returns to typing. Close it with `x y`.
 4. Check that the archived session leaves the list.
 5. Kill only the `zz-*` sessions at the end.
 
 ## 13. Riskiest parts
 
-1. **Tab forwarded while typing.** Today Tab never reaches the agent. Forwarding it fixes shell completion and Claude Code's own Tab use. It also removes the only keyboard path from typing to the sidebar, so the sidebar actions now need Ctrl-g first. K3 covers this. The burst test `keys_after_a_session_switching_tab_reach_the_new_focus_unchanged` must be re-read, because it assumes Tab switches focus.
+1. **Tab forwarded while typing (reverted by §4.1).** Today Tab never reaches the agent. Forwarding it fixes shell completion and Claude Code's own Tab use. It also removes the only keyboard path from typing to the sidebar, so the sidebar actions now need Ctrl-g first. K3 covers this. The burst test `keys_after_a_session_switching_tab_reach_the_new_focus_unchanged` must be re-read, because it assumes Tab switches focus.
 2. **Unified geometry.** `frame_layout` replaces six geometry functions. They are used by the renderer, by the PTY resize (`terminal_preview_area`) and by mouse hit-testing. A one-column mismatch makes the rmux window size disagree with the drawn pane, which crops the agent or makes it reflow. G1 and the 69x25 assertions in screens 1 and 2 are the guard. The resize stays gated on Terminal mode.
 3. **Auto theme change.** Auto stops using the terminal's own reported colours (`from_terminal`) and uses the Agentik roles. Users of Auto on unusual terminal backgrounds see a different accent. The no-report path keeps ANSI-native colours so nothing becomes unreadable. `every_theme_is_readable_on_every_terminal_background` must cover the two new themes.
 4. **FooterWorker pause.** Changing the channel type affects the thread loop. A missed resume message would leave Settings › System empty. P2 tests the request logic; the thread itself is checked manually.
-5. **Removing the Terminal-mode sidebar focus and double-Tab.** Several main.rs tests and behaviours depend on them. `CONTROLS.md` lists a home for each.
+5. **Removing the Terminal-mode sidebar focus and double-Tab (reverted by §4.1).** Several main.rs tests and behaviours depend on them. `CONTROLS.md` lists a home for each.
 6. **Library through Tab on existing renderers.** `set_view` clears the conversation context, so Tab while inside a conversation list leaves it. This is intended, but it changes behaviour for anyone who used Tab to reach the detail there.
 7. **Palette Quit now confirms.** This is a behaviour change: one extra keypress, in exchange for an honest hint.
