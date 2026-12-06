@@ -21,7 +21,7 @@ def _tables(text: str) -> dict[str, tuple[list[str], list[list[str]]]]:
     tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     section = None
     for line in text.splitlines():
-        heading = re.match(r"^## ([A-N])\. ", line)
+        heading = re.match(r"^## ([A-O])\. ", line)
         if heading:
             section = heading.group(1)
             continue
@@ -144,4 +144,19 @@ def test_every_step_four_b_control_has_a_row_and_a_test():
         assert all(row), row
     spec = (DOCS / "STEP4-SPEC.md").read_text(encoding="utf-8")
     for number in range(175, 187):
+        assert f"#{number}" in spec, number
+
+
+def test_every_step_four_c_control_has_a_row_and_a_test():
+    tables = _tables(CONTROLS.read_text(encoding="utf-8"))
+    header, rows = tables["O"]
+    assert header == ["#", "Control", "After step 4c", "Test", "Clicked (step 4c)"], header
+    assert [int(row[0]) for row in rows] == list(range(187, 208))
+    for row in rows:
+        assert len(row) == len(header), row
+        assert all(row), row
+        assert "**`" in row[3], row[0]
+    spec = (DOCS / "STEP4-SPEC.md").read_text(encoding="utf-8")
+    assert "## 7. Providers" in spec
+    for number in range(187, 208):
         assert f"#{number}" in spec, number

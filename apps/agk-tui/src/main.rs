@@ -8,6 +8,7 @@ mod layout;
 mod lease;
 mod model;
 mod paste;
+mod providers;
 mod selection;
 mod snapshot_cache;
 mod system_info;
@@ -148,6 +149,13 @@ fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
     let mut effects = JobEffects::default();
     match (kind, outcome) {
         (JobKind::LoadLibrary, JobOutcome::Library(library)) => app.set_library(*library),
+        (JobKind::LoadProviders, JobOutcome::Providers(snapshot)) => app.set_providers(*snapshot),
+        (JobKind::ProviderCommand { .. }, JobOutcome::Done(result)) => {
+            app.status = Some(match result {
+                Ok(message) => message,
+                Err(error) => providers::mask_text(&error),
+            });
+        }
         (JobKind::LoadArchive { .. }, JobOutcome::Archive(result)) => {
             match result {
                 Ok(rows) => app.set_archived(rows),
@@ -360,6 +368,11 @@ fn run_job(kind: &JobKind, registry: &RegistryClient) -> JobOutcome {
             &system_open,
         )),
         JobKind::LoadLibrary => JobOutcome::Library(Box::new(registry.load_library())),
+        // Queued with its inputs by `queue_providers`, never through here.
+        JobKind::LoadProviders => JobOutcome::Quiet(Ok(())),
+        JobKind::ProviderCommand { command } => {
+            JobOutcome::Done(run_provider_command(command, &home_dir(), under_ssh()))
+        }
         JobKind::LoadArchive { .. } => JobOutcome::Archive(
             registry
                 .load_archived()
@@ -409,6 +422,9 @@ async fn main() -> Result<()> {
     let mut rmux = connect_rmux().await?;
 
     let mut app = App::new(preferences);
+    // The first Providers read waits until the first frames and the
+    // registry are on screen (STEP4-SPEC §7.2).
+    app.providers_first_due = unix_now() + 10.0;
     app.current_rmux_session = current_rmux_session();
     app.status = preference_warning;
     if let Some(cached) = cached {
@@ -913,6 +929,10 @@ async fn run(
             }
         }
         // Background reads, only for the screen that shows them.
+        if jobs::providers_request(app, unix_now()) {
+            queue_providers(app, &mut jobs, unix_now());
+            dirty = true;
+        }
         if jobs::library_request(app, previous_view, library_forced) {
             queue_action_job(app, &mut jobs, registry, JobKind::LoadLibrary);
             dirty = true;
@@ -1653,7 +1673,13 @@ async fn run(
                     }
                 }
                 Action::Copy { text } => {
-                    copy_to_clipboard(app, &text, &format!("Copied {text}"));
+                    // A status that already explains the copy is kept.
+                    let verb = app
+                        .status
+                        .clone()
+                        .filter(|status| status.starts_with(&format!("Copied {text} ·")))
+                        .unwrap_or_else(|| format!("Copied {text}"));
+                    copy_to_clipboard(app, &text, &verb);
                 }
                 Action::AutoTitle { target } => match spawn_auto_title(&target) {
                     Ok(()) => {
@@ -1753,6 +1779,127 @@ fn preview_is_external(runtime: &data::RuntimeRecord) -> bool {
     !runtime.live && runtime.source.store_only()
 }
 
+fn home_dir() -> PathBuf {
+    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// A delegated, non-interactive provider command (STEP4-SPEC §7.4). Only
+/// whitelisted argv run; over SSH nothing is opened on the remote Mac.
+fn run_provider_command(
+    command: &providers::ProviderCommand,
+    home: &std::path::Path,
+    ssh: bool,
+) -> std::result::Result<String, String> {
+    use providers::ProviderCommand;
+    match command {
+        ProviderCommand::OpenLlmUsage => {
+            if ssh {
+                return Ok(
+                    "LLM Usage opens on the Mac that runs it; nothing opened over SSH".into(),
+                );
+            }
+            let argv = command.argv(home)?;
+            match providers::run_capture(&argv, None, Duration::from_secs(5))? {
+                (0, _) => Ok("Opened LLM Usage · pick the account, then Use in Claude Code".into()),
+                (code, _) => Err(format!("open -a \"LLM Usage\" failed (exit {code})")),
+            }
+        }
+        ProviderCommand::SwitchClaude { account_id } => {
+            if !providers::switch_cli_available(&providers::llm_usage_binary(home)) {
+                return Err("LLM Usage has no --switch-claude yet · nothing was switched".into());
+            }
+            providers::switch_then_sync(account_id, home, &|argv: &[String]| {
+                providers::run_capture(argv, None, Duration::from_secs(30)).map(|(code, _)| code)
+            })
+        }
+        _ => Err("this command runs in a visible session".into()),
+    }
+}
+
+/// The session of a delegated provider command: a shell in `$HOME` that
+/// types the whitelisted argv, so the person sees and answers it
+/// (claude-add-account's sign-in code, codex login). Never the launcher's
+/// remembered agent.
+fn provider_session_job(app: &mut App, command: &providers::ProviderCommand) -> Option<JobKind> {
+    let argv = match command.argv(std::path::Path::new(&app.home)) {
+        Ok(argv) => argv,
+        Err(error) => {
+            app.status = Some(error);
+            return None;
+        }
+    };
+    let base = command.session_name();
+    let taken = |name: &str| {
+        app.snapshot
+            .runtimes
+            .iter()
+            .chain(app.launching.iter())
+            .any(|runtime| runtime.name == name)
+            || app.refused_names.contains(name)
+    };
+    let name = std::iter::once(base.clone())
+        .chain((2..100).map(|index| format!("{base}-{index}")))
+        .find(|name| !taken(name))?;
+    let folder = app.home.clone();
+    app.add_launch_placeholder(SessionKind::Shell, &name, &folder, None);
+    Some(JobKind::Create {
+        kind: SessionKind::Shell,
+        name,
+        folder,
+        project: None,
+        prompt: Some(providers::shell_line(&argv)),
+    })
+}
+
+/// Queues one Providers read with the session list and the last read
+/// (a failed source keeps its rows). The input loop never waits on it.
+fn queue_providers(app: &mut App, jobs: &mut Jobs, now: f64) {
+    let sessions = app
+        .snapshot
+        .runtimes
+        .iter()
+        .map(|runtime| providers::SessionProbe {
+            name: runtime.name.clone(),
+            rmux_session: runtime.rmux_session.clone(),
+            family: identity::ProviderFamily::of_runtime(runtime),
+            profile: runtime.hermes_profile.clone(),
+            system: match runtime.source {
+                data::Source::T3 => "T3",
+                data::Source::HermesChat(_) | data::Source::HermesCli => "Hermes",
+                _ => "rmux",
+            },
+            live: runtime.live,
+        })
+        .collect::<Vec<_>>();
+    queue_providers_with(app, jobs, now, sessions, |sessions, previous, now| {
+        let env = providers::ProviderEnv::discover();
+        providers::load(&env, &sessions, previous.as_ref(), now)
+    });
+}
+
+/// `queue_providers` with the loader given; tests pass a slow fake.
+fn queue_providers_with(
+    app: &mut App,
+    jobs: &mut Jobs,
+    now: f64,
+    sessions: Vec<providers::SessionProbe>,
+    loader: impl FnOnce(
+        Vec<providers::SessionProbe>,
+        Option<providers::ProvidersSnapshot>,
+        f64,
+    ) -> providers::ProvidersSnapshot
+    + Send
+    + 'static,
+) {
+    let previous = app.providers.clone();
+    app.providers_loading = true;
+    app.providers_requested_at = Some(now);
+    app.providers_forced = false;
+    jobs.spawn(app, JobKind::LoadProviders, move || {
+        JobOutcome::Providers(Box::new(loader(sessions, previous, now)))
+    });
+}
+
 /// True when AGK runs over SSH: nothing is opened on the remote Mac.
 fn under_ssh() -> bool {
     ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
@@ -1836,6 +1983,14 @@ fn action_job(app: &mut App, jobs: &mut Jobs, action: Action) -> Option<JobKind>
         Action::OpenExternal { name, thread_id } => {
             app.status = Some(format!("Opening {name} in T3…"));
             JobKind::OpenExternal { name, thread_id }
+        }
+        Action::ProviderSession { command } => provider_session_job(app, &command)?,
+        Action::ProviderRun { command } => {
+            if jobs.any(|kind| matches!(kind, JobKind::ProviderCommand { .. })) {
+                app.status = Some("A provider command is still running".into());
+                return None;
+            }
+            JobKind::ProviderCommand { command }
         }
         Action::ResumeConversation { target } => {
             app.mark_pending(&target.name, "starting");
@@ -3486,6 +3641,40 @@ fn enter_key() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
 }
 
+/// Providers: a click on a group label switches group, on a row selects
+/// it, a second click on the selected row opens its action sheet (Enter);
+/// the wheel moves the selection by 3.
+fn providers_mouse(app: &mut App, mouse: MouseEvent, outcome: &mut MouseOutcome) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => (0..3).for_each(|_| app.select_previous()),
+        MouseEventKind::ScrollDown => (0..3).for_each(|_| app.select_next()),
+        _ => {
+            let hit = app
+                .provider_hits
+                .borrow()
+                .iter()
+                .find(|hit| match hit {
+                    model::ProviderHit::Group { row, columns, .. } => {
+                        *row == mouse.row && columns.contains(&mouse.column)
+                    }
+                    model::ProviderHit::Account { row, .. } => *row == mouse.row,
+                })
+                .cloned();
+            match hit {
+                Some(model::ProviderHit::Group { group, .. }) => {
+                    app.providers_group = group;
+                    app.select_index(0);
+                }
+                Some(model::ProviderHit::Account { index, .. }) if index == app.selected => {
+                    outcome.key = Some(enter_key());
+                }
+                Some(model::ProviderHit::Account { index, .. }) => app.select_index(index),
+                None => {}
+            }
+        }
+    }
+}
+
 /// Mouse handling in LIST mode. Every target comes from `frame_layout`,
 /// `header_hits` and the list offset the renderer wrote back.
 fn handle_mouse(
@@ -3541,6 +3730,10 @@ fn handle_mouse(
                 app.focus = Focus::List;
             }
         }
+        return outcome;
+    }
+    if app.view == View::Providers {
+        providers_mouse(app, mouse, &mut outcome);
         return outcome;
     }
     if frame.list.width > 0 && frame.list.contains(point) {
@@ -4238,6 +4431,7 @@ fn detail_available(app: &App) -> bool {
         View::Skills => app.current_skill().is_some(),
         View::Rules => app.current_rule().is_some(),
         View::Archive => app.current_archived().is_some(),
+        View::Providers => app.current_provider_row().is_some(),
     }
 }
 
@@ -4547,7 +4741,7 @@ mod tests {
             hits.iter()
                 .map(|(range, _)| range.clone())
                 .collect::<Vec<_>>(),
-            [7..15, 18..26, 29..36]
+            [7..15, 18..26, 29..36, 39..48]
         );
         let mut app = App::new(Preferences::default());
         app.set_snapshot(RegistrySnapshot {
@@ -4786,7 +4980,7 @@ mod tests {
         input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
         assert_eq!(app.view, View::Sessions);
         input::handle_key_for_layout(&mut app, arrow(KeyCode::Left), true, false);
-        assert_eq!(app.view, View::Agents);
+        assert_eq!(app.view, View::Providers);
         // With the pane focused the arrows are the agent's.
         let mut app = typing_app();
         assert_eq!(
@@ -7101,5 +7295,243 @@ mod tests {
         jobs.flush_saves().await;
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("theme=agentik-dark"), "{written}");
+    }
+
+    // ------------------------------------------------------- step 4c
+
+    #[test]
+    fn providers_request_never_queues_two_loads_and_refreshes_30s_shown_120s_hidden() {
+        let mut app = App::new(Preferences::default());
+        app.providers_first_due = 1_010.0;
+        // Hidden, before the first due time: nothing; after it: a read.
+        assert!(!jobs::providers_request(&app, 1_000.0));
+        assert!(jobs::providers_request(&app, 1_010.0));
+        // Shown: at once.
+        app.set_view(View::Providers);
+        assert!(jobs::providers_request(&app, 1_000.0));
+        app.providers_requested_at = Some(1_000.0);
+        app.providers_loading = true;
+        assert!(!jobs::providers_request(&app, 5_000.0), "one at a time");
+        app.providers_forced = true;
+        assert!(!jobs::providers_request(&app, 1_001.0), "not even F5");
+        app.providers_loading = false;
+        assert!(jobs::providers_request(&app, 1_001.0), "F5 while shown");
+        app.providers_forced = false;
+        assert!(!jobs::providers_request(&app, 1_029.0));
+        assert!(jobs::providers_request(&app, 1_030.0));
+        app.set_view(View::Sessions);
+        assert!(!jobs::providers_request(&app, 1_100.0));
+        assert!(jobs::providers_request(&app, 1_120.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn load_providers_runs_as_a_job_and_input_is_handled_while_it_runs() {
+        let mut app = App::new(Preferences::default());
+        let mut jobs = test_jobs();
+        app.set_view(View::Providers);
+        let started = Instant::now();
+        queue_providers_with(
+            &mut app,
+            &mut jobs,
+            1_000.0,
+            Vec::new(),
+            |_, previous, now| {
+                assert!(previous.is_none());
+                std::thread::sleep(Duration::from_millis(150));
+                let mut snapshot = providers::fixtures::snapshot();
+                snapshot.read_at = now;
+                snapshot
+            },
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the loop waited"
+        );
+        assert!(app.providers_loading);
+        assert!(!jobs::providers_request(&app, 2_000.0));
+        // Keys apply while the read runs.
+        input::handle_key_for_layout(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            true,
+            false,
+        );
+        assert_eq!(app.view, View::Sessions);
+        assert!(app.providers.is_none());
+        for (kind, outcome) in finish(&mut app, &mut jobs).await {
+            apply_job(&mut app, kind, outcome);
+        }
+        assert!(!app.providers_loading);
+        assert_eq!(
+            app.providers.as_ref().map(|snapshot| snapshot.read_at),
+            Some(1_000.0)
+        );
+        assert!(app.busy.is_empty(), "a read marks no session busy");
+    }
+
+    #[test]
+    fn provider_sessions_type_the_whitelisted_line_in_a_new_shell() {
+        let mut app = App::new(Preferences::default());
+        app.home = "/home/test".into();
+        let mut jobs = test_jobs();
+        let kind = action_job(
+            &mut app,
+            &mut jobs,
+            input::Action::ProviderSession {
+                command: providers::ProviderCommand::ClaudeAdd {
+                    email: "cc13@agentik-os.com".into(),
+                },
+            },
+        )
+        .expect("queued");
+        assert_eq!(
+            kind,
+            JobKind::Create {
+                kind: SessionKind::Shell,
+                name: "add-cc13".into(),
+                folder: "/home/test".into(),
+                project: None,
+                prompt: Some(
+                    "ssh -t agk-shell 'BROWSER=/usr/bin/true ~/.local/bin/claude-add-account cc13@agentik-os.com cc13'"
+                        .into()
+                ),
+            }
+        );
+        // The launcher's remembered agent is untouched.
+        assert_eq!(app.preferences.last_agent, None);
+        assert!(
+            app.launching
+                .iter()
+                .any(|runtime| runtime.name == "add-cc13")
+        );
+        // A second one gets its own name; a refused address queues nothing.
+        let again = action_job(
+            &mut app,
+            &mut jobs,
+            input::Action::ProviderSession {
+                command: providers::ProviderCommand::ClaudeAdd {
+                    email: "cc13@agentik-os.com".into(),
+                },
+            },
+        );
+        assert!(matches!(again, Some(JobKind::Create { name, .. }) if name == "add-cc13-2"));
+        assert!(
+            action_job(
+                &mut app,
+                &mut jobs,
+                input::Action::ProviderSession {
+                    command: providers::ProviderCommand::ClaudeAdd {
+                        email: "x@gmail.com".into(),
+                    },
+                },
+            )
+            .is_none()
+        );
+        assert!(app.status.as_deref().unwrap().contains("agentik-os.com"));
+    }
+
+    #[test]
+    fn provider_commands_open_nothing_over_ssh_and_never_switch_without_the_cli() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            run_provider_command(&providers::ProviderCommand::OpenLlmUsage, home.path(), true),
+            Ok("LLM Usage opens on the Mac that runs it; nothing opened over SSH".into())
+        );
+        assert_eq!(
+            run_provider_command(
+                &providers::ProviderCommand::SwitchClaude {
+                    account_id: "B-2".into()
+                },
+                home.path(),
+                false
+            ),
+            Err("LLM Usage has no --switch-claude yet · nothing was switched".into())
+        );
+        assert!(
+            run_provider_command(&providers::ProviderCommand::CodexLogin, home.path(), false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn horizontal_arrows_cycle_four_tabs_and_header_click_opens_providers() {
+        let mut app = App::new(Preferences::default());
+        let size = ratatui::layout::Size::new(120, 30);
+        handle_mouse(&mut app, click(40, 0), size);
+        assert_eq!(app.view, View::Providers);
+        app.set_view(View::Sessions);
+        // 48 columns: the short label `Prov` at 26..30.
+        handle_mouse(&mut app, click(27, 0), ratatui::layout::Size::new(48, 27));
+        assert_eq!(app.view, View::Providers);
+        for expected in [
+            View::Sessions,
+            View::Projects,
+            View::Agents,
+            View::Providers,
+        ] {
+            input::handle_key_for_layout(
+                &mut app,
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                true,
+                false,
+            );
+            assert_eq!(app.view, expected);
+        }
+    }
+
+    #[test]
+    fn providers_rows_and_groups_answer_clicks_and_the_wheel() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(Preferences::default());
+        app.set_providers(providers::fixtures::snapshot());
+        app.set_view(View::Providers);
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal
+                .draw(|frame| ui::draw(frame, app, ui::SessionPreview::Unavailable(None)))
+                .unwrap();
+        };
+        draw(&mut app);
+        let (row, index) = app
+            .provider_hits
+            .borrow()
+            .iter()
+            .find_map(|hit| match hit {
+                model::ProviderHit::Account { row, index } if *index == 2 => Some((*row, *index)),
+                _ => None,
+            })
+            .expect("row 2 drawn");
+        let first = handle_mouse(&mut app, click(10, row), size);
+        assert_eq!(app.selected, index);
+        assert_eq!(first.key, None);
+        draw(&mut app);
+        let second = handle_mouse(&mut app, click(10, row), size);
+        assert_eq!(second.key, Some(enter_key()), "a second click is ⏎");
+        let codex = app
+            .provider_hits
+            .borrow()
+            .iter()
+            .find_map(|hit| match hit {
+                model::ProviderHit::Group {
+                    row,
+                    columns,
+                    group: providers::ProviderGroup::Codex,
+                } => Some((*row, columns.start)),
+                _ => None,
+            })
+            .expect("group row");
+        handle_mouse(&mut app, click(codex.1, codex.0), size);
+        assert_eq!(app.providers_group, providers::ProviderGroup::Codex);
+        app.providers_group = providers::ProviderGroup::All;
+        app.select_index(0);
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, wheel, size);
+        assert_eq!(app.selected, 3);
     }
 }

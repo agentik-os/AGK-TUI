@@ -30,11 +30,13 @@ pub enum View {
     Rules,
     /// Sessions `agk close` archived; hosted by the Sessions tab.
     Archive,
+    /// Accounts, quotas and routes of every provider (STEP4-SPEC §7).
+    Providers,
 }
 
 impl View {
     #[cfg(test)]
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Sessions,
         Self::Projects,
         Self::Agents,
@@ -43,6 +45,7 @@ impl View {
         Self::Skills,
         Self::Rules,
         Self::Archive,
+        Self::Providers,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -55,12 +58,18 @@ impl View {
             Self::Skills => "Skills",
             Self::Rules => "Rules",
             Self::Archive => "Archive",
+            Self::Providers => "Providers",
         }
     }
 
-    /// The three views named in the header. Library stands for its five
+    /// The four views named in the header. Library stands for its five
     /// sections; `App::library_view` remembers the last one used.
-    pub const TABS: [TopView; 3] = [TopView::Sessions, TopView::Projects, TopView::Library];
+    pub const TABS: [TopView; 4] = [
+        TopView::Sessions,
+        TopView::Projects,
+        TopView::Library,
+        TopView::Providers,
+    ];
 
     /// The sections hosted by Library, in the order of its section row.
     pub const LIBRARY: [Self; 5] = [Self::Agents, Self::Os, Self::Mcp, Self::Skills, Self::Rules];
@@ -77,17 +86,19 @@ impl View {
         match self {
             Self::Sessions | Self::Archive => Some(TopView::Sessions),
             Self::Projects => Some(TopView::Projects),
+            Self::Providers => Some(TopView::Providers),
             _ => Some(TopView::Library),
         }
     }
 }
 
-/// The three views of the header.
+/// The four views of the header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopView {
     Sessions,
     Projects,
     Library,
+    Providers,
 }
 
 impl TopView {
@@ -96,6 +107,17 @@ impl TopView {
             Self::Sessions => "Sessions",
             Self::Projects => "Projects",
             Self::Library => "Library",
+            Self::Providers => "Providers",
+        }
+    }
+
+    /// The header label when the full ones do not fit (48 columns).
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Ses",
+            Self::Projects => "Proj",
+            Self::Library => "Lib",
+            Self::Providers => "Prov",
         }
     }
 }
@@ -701,6 +723,20 @@ pub enum Overlay {
         note: String,
     },
     ConfirmQuit,
+    /// The Providers action sheet for one account row (STEP4-SPEC §7.5).
+    ProviderSheet {
+        id: String,
+        selected: usize,
+    },
+    /// The address claude-add-account signs in on AGK (pool domain only).
+    AddClaudeAccount {
+        value: String,
+    },
+    /// Disconnect asks for the short key typed back (§7.5).
+    ConfirmDisconnect {
+        short: String,
+        value: String,
+    },
     /// The key sheet generated from the keymap table.
     KeySheet {
         scroll: u16,
@@ -1094,7 +1130,34 @@ pub struct App {
     pub last_user_input: Option<Instant>,
     /// The selected session and since when, for the seen dwell (§5.2).
     pub dwell: Option<(String, Instant)>,
+    /// The Providers view's last read (STEP4-SPEC §7), its job state and
+    /// cadence, and the group row.
+    pub providers: Option<crate::providers::ProvidersSnapshot>,
+    pub providers_loading: bool,
+    pub providers_requested_at: Option<f64>,
+    /// Unix seconds before which no background read starts (the first
+    /// read waits for the first frame and the registry).
+    pub providers_first_due: f64,
+    pub providers_forced: bool,
+    pub providers_group: crate::providers::ProviderGroup,
+    /// Clickable places of the Providers view, written by the renderer.
+    pub provider_hits: std::cell::RefCell<Vec<ProviderHit>>,
     last_session: Option<String>,
+}
+
+/// A clickable place in the Providers view: a group label or an account
+/// row (its index in `filtered_provider_rows`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProviderHit {
+    Group {
+        row: u16,
+        columns: std::ops::Range<u16>,
+        group: crate::providers::ProviderGroup,
+    },
+    Account {
+        row: u16,
+        index: usize,
+    },
 }
 
 impl App {
@@ -1164,6 +1227,13 @@ impl App {
             health: HealthCounters::default(),
             last_user_input: None,
             dwell: None,
+            providers: None,
+            providers_loading: false,
+            providers_requested_at: None,
+            providers_first_due: 0.0,
+            providers_forced: false,
+            providers_group: crate::providers::ProviderGroup::All,
+            provider_hits: std::cell::RefCell::new(Vec::new()),
             last_session: None,
         }
     }
@@ -1421,6 +1491,7 @@ impl App {
             TopView::Sessions => self.set_view(View::Sessions),
             TopView::Projects => self.set_view(View::Projects),
             TopView::Library => self.open_library(),
+            TopView::Providers => self.set_view(View::Providers),
         }
     }
 
@@ -1557,6 +1628,7 @@ impl App {
             View::Skills => self.filtered_skills().count(),
             View::Rules => self.filtered_rules().count(),
             View::Archive => self.filtered_archived().count(),
+            View::Providers => self.filtered_provider_rows().count(),
         }
     }
 
@@ -2412,6 +2484,9 @@ impl App {
             View::Archive => self
                 .current_archived()
                 .map(|item| format!("archived:{}", item.id)),
+            View::Providers => self
+                .current_provider_row()
+                .map(|row| format!("provider:{}", row.id)),
         }
     }
 
@@ -2457,7 +2532,66 @@ impl App {
                 .filtered_archived()
                 .map(|item| format!("archived:{}", item.id))
                 .collect(),
+            View::Providers => self
+                .filtered_provider_rows()
+                .map(|row| format!("provider:{}", row.id))
+                .collect(),
         }
+    }
+
+    /// The Providers rows of the current group that match the filter, in
+    /// display order (Claude, Codex, Local).
+    pub fn filtered_provider_rows(&self) -> impl Iterator<Item = &crate::providers::AccountRow> {
+        use crate::providers::ProviderGroup;
+        let group = self.providers_group;
+        self.providers
+            .iter()
+            .flat_map(|snapshot| snapshot.accounts.iter())
+            .filter(move |row| group == ProviderGroup::All || row.kind.group() == group)
+            .filter(|row| {
+                matches_query(
+                    &self.query,
+                    &[
+                        &row.short,
+                        &row.masked,
+                        row.state.short_word(),
+                        &row.owner.word(),
+                        &row.used_by.join(" "),
+                    ],
+                )
+            })
+    }
+
+    pub fn current_provider_row(&self) -> Option<&crate::providers::AccountRow> {
+        self.filtered_provider_rows().nth(self.selected)
+    }
+
+    /// Applies a Providers read; the selection follows the row id.
+    pub fn set_providers(&mut self, snapshot: crate::providers::ProvidersSnapshot) {
+        let selected = (self.view == View::Providers)
+            .then(|| self.current_provider_row().map(|row| row.id.clone()))
+            .flatten();
+        self.providers = Some(snapshot);
+        self.providers_loading = false;
+        self.generation = self.generation.wrapping_add(1);
+        if self.view == View::Providers {
+            self.selected = selected
+                .and_then(|id| self.filtered_provider_rows().position(|row| row.id == id))
+                .unwrap_or_else(|| self.selected.min(self.visible_len().saturating_sub(1)));
+        }
+    }
+
+    /// Tab and Shift-Tab in Providers: the next group, selection reset.
+    pub fn cycle_provider_group(&mut self, forward: bool) {
+        self.providers_group = self.providers_group.cycle(forward);
+        self.selected = 0;
+        self.list_offset.set(0);
+        self.detail_scroll = 0;
+    }
+
+    /// The route cell of a session (`rmux · Claude · cc9*`), once read.
+    pub fn session_route(&self, name: &str) -> Option<&crate::providers::SessionRoute> {
+        self.providers.as_ref()?.routes.get(name)
     }
 
     pub fn tab(&mut self, detail_available: bool) {
@@ -3293,5 +3427,29 @@ mod session_order_tests {
         assert_eq!(counts.working, 2);
         assert!(!app.set_snapshot(first));
         assert_eq!(app.counts, counts);
+    }
+
+    #[test]
+    fn tabs_include_providers_right_of_library() {
+        assert_eq!(
+            View::TABS,
+            [
+                TopView::Sessions,
+                TopView::Projects,
+                TopView::Library,
+                TopView::Providers
+            ]
+        );
+        assert_eq!(View::Providers.top(), Some(TopView::Providers));
+        assert_eq!(TopView::Providers.short_label(), "Prov");
+        let mut app = App::new(Preferences::default());
+        app.set_top_view(TopView::Providers);
+        assert_eq!(app.view, View::Providers);
+        assert_eq!(app.visible_len(), 0, "nothing before the first read");
+        app.set_providers(crate::providers::fixtures::snapshot());
+        assert!(app.visible_len() > 5);
+        assert_eq!(app.current_key().as_deref(), Some("provider:claude:cc9"));
+        app.query = "cc12".into();
+        assert_eq!(app.visible_keys(), ["provider:claude:cc12"]);
     }
 }

@@ -1,8 +1,8 @@
 # Step 4 spec: identity, responsive provider panes, sources
 
-Step 4 makes every session say what runs in it and where it lives, keeps provider TUIs usable at every terminal width, and stops one AGK window from leaving a session tiny for every other viewer. Step 4a covers the merged research plan P0, P1, P2, P3, P7 and the docs for them (P8). Step 4b (§6) covers P4 (Hermes CLI sessions), P5 (T3 threads, read-only), P6 (Pi) and Health's per-source counters; the Providers view is still to come (§5).
+Step 4 makes every session say what runs in it and where it lives, keeps provider TUIs usable at every terminal width, and stops one AGK window from leaving a session tiny for every other viewer. Step 4a covers the merged research plan P0, P1, P2, P3, P7 and the docs for them (P8). Step 4b (§6) covers P4 (Hermes CLI sessions), P5 (T3 threads, read-only), P6 (Pi) and Health's per-source counters. Step 4c (§7) adds the Providers view, rollout steps 1 and 2 of the research design (`w6fxa5qbb`): the read-only view and the delegated add, reconnect and Codex login sessions.
 
-Line numbers are not given: the code moves. Names are: `apps/agk-tui/src/identity.rs` (new), `lease.rs` (new), `data_sources.rs` (new in 4b, the `data::sources` module), `layout.rs`, `data.rs`, `model.rs`, `ui.rs`, `main.rs`, `input.rs`, `snapshot_cache.rs`; `scripts/agk_control.py`; `rmux/rmux.conf`.
+Line numbers are not given: the code moves. Names are: `apps/agk-tui/src/identity.rs` (new), `lease.rs` (new), `data_sources.rs` (new in 4b, the `data::sources` module), `layout.rs`, `data.rs`, `model.rs`, `ui.rs`, `main.rs`, `input.rs`, `snapshot_cache.rs`, `providers.rs` (new in 4c); `scripts/agk_control.py`, `scripts/agk_provider_probe.py` (new in 4c); `rmux/rmux.conf`.
 
 ## 0. Rules for this step
 
@@ -107,7 +107,7 @@ Shells keep their numbers; from 36 to 39 columns a compact shell's typing list n
 
 ## 5. Not in step 4
 
-The Providers view (research `w6fxa5qbb`: rollover, LLM usage, provider sync) and the regenerated step-3 snapshots at 48x27 and 120x30. The rules in §0 and §2.4 bind them.
+The regenerated step-3 snapshots at 48x27 and 120x30, and Providers rollout steps 3 to 5 (§7.9). The rules in §0 and §2.4 bind them.
 
 ## 6. Sessions other apps own (step 4b: P4, P5, P6)
 
@@ -158,6 +158,91 @@ Three read-only readers run next to the Hermes gateway reader in `RegistryClient
 - Stat-only change detection per source; a changed T3 store costs one open and one query of about 1 ms (research measurement on the 935 MB OLED store), at most every 2 s. Nothing runs on the key path.
 - The snapshot cache test serialises a snapshot with T3 rows and asserts that no request payload, no `http` and no environment id is in it; the Pi test asserts that no message line is.
 
+## 7. Providers (step 4c)
+
+AGK is a viewer and a launcher here, never a second account manager. It never writes `~/.claude.json`, the Keychain, the relay's config, `seats.json`, LLM Usage's files or the sync's targets; every change runs in the program that owns it, through a closed whitelist (§7.4). The OLED auto-switch policy runs in LLM Usage and the Studio cap in claude-rollover on AGK; the view only shows them (§7.7). Code: `apps/agk-tui/src/providers.rs` (sources, parsing, merge, routes, the whitelist), `scripts/agk_provider_probe.py`.
+
+### 7.1 Tab, key and layout
+
+- `View::Providers`, `TopView::Providers`: the 4th header tab, right of Library (`TABS` has four entries). `p` opens it from the list (#187); a header click and ←/→ reach it; Ctrl-p is unchanged.
+- Under 72 columns the header shows the four short labels `Ses   Proj   Lib   Prov` (the current one in the accent, the others muted); under 31 columns only the current short label and ` ›` (#188). `layout::header_hits` and `header_label` feed drawing and clicks.
+- The view uses the whole body (no list | pane split): the group row with the policy on its right (on its own line when compact), the warnings, the column header (≥ 100 columns), the account rows by provider (`Claude Code · relay cap 95% per role (AGK) · tunnel ok · relay 40s`, `Codex`, `Local · Ollama 127.0.0.1:11434 up`), the providers without accounts (`Hermes … · no quota feed`, `Pi not installed`, `OpenCode not installed`, `OpenRouter key set`), then, in All without a filter, the consumers and the session routes; the last four lines are the detail of the selected row (masked address, owner, used by, 5h and week with reset times and source, a second source when it differs by ≥ 5 points, token state, OLED LLM Usage membership).
+- Wide rows: `› cc9    c***@agentik-os.com   signed in   41%   62%   role hermes   OLED · T3 auto · Hermes 36   relay 40s`; from 64 columns the address and users drop; compact rows `› cc9    signed in   5h  41% wk  62%`. A local model shows its name, `ready` and its size, no quota.
+
+### 7.2 Sources, all read-only, in one background job (#189, #190, #191)
+
+`JobKind::LoadProviders` runs `providers::load` on the blocking pool; `jobs::providers_request` allows one at a time: every 30 s while the view is shown and on F5 there, every 120 s in the background so the session routes and warnings stay current, the first one 10 s after start. The ssh probe runs in its own thread beside the other reads. A failed source keeps the last relay or quota rows marked `stale` (#194).
+
+| Source | How | Kept |
+|---|---|---|
+| AGK relay | `ssh -o BatchMode=yes -o ConnectTimeout=5 -T agk-shell 'python3 -I -'` with `agk_provider_probe.py` (embedded at build time) on stdin, 8 s deadline. The probe reads `~/.config/claude-rollover/{config,state,seats}.json` and `~/.local/state/claude-rollover/active.json` and the ClaudeSessions folder names, and prints a whitelist | short key, masked address, 5h = max(five_hour, session), week = max(weekly_all, seven_day, seven_day_opus), resets, token_ok, usage_error (a boolean), cooldown, roles, reserved, released, spares, the folder per seat |
+| Quota feed | `GET 127.0.0.1:3781/quota.json` and `/health`, HTTP/1.0, 2 s, no redirect | windows `five_hour` and `seven_day`, labels masked; `ok` and `mode` |
+| Live sign-in | `~/.claude.json` `oauthAccount.emailAddress` only | short key and masked address |
+| LLM Usage | `accounts.json` (Claude rows: id, masked address, `inRollover`, last session/weekly %, `lastUpdated`), `claude-code.json` email, `settings.json` (absent = rollover off), `pgrep -x "LLM Usage"` | no token or digest is read |
+| agk-provider-sync | `python3 ~/.local/bin/agk-provider-sync status` (5 s) | in sync or the drift count, T3 route, rotor chain, Hermes routes by count, last applied (masked) |
+| T3 | `~/.t3/userdata/settings.json` `providerInstances` | enabled instances with an `ANTHROPIC_BASE_URL` (sensitive entries skipped), as a route word |
+| Hermes | the first `base_url:` line of `~/.hermes/config.yaml` and each profile's | the route word |
+| Ollama | `GET 127.0.0.1:11434/api/tags`, 1 s | model names and sizes |
+| Codex | `codex login status` (5 s) when `codex` is on PATH, exit code and `logged in` only; never `~/.codex/auth.json` | signed in or out |
+| Tunnel | TCP connect to 127.0.0.1:8790, then close; no byte is sent (an HTTP request there would reach api.anthropic.com) | up or down |
+| Processes | `rmux list-panes -a -F '#{session_name}\t#{pane_pid}'`, `ps -A -o pid=,ppid=,comm=` for the provider descendant, `ps -E -ww -o pid=,command=` | only `ANTHROPIC_BASE_URL`, as a route word; the rest of the line is dropped where it is read |
+
+`AGK_PROVIDERS_OFFLINE=1` keeps every network and command read off (sandbox click-throughs); `AGK_PROVIDER_SSH=off` (or another host) changes the probe target. A route word is `seat cc9`, `role hermes`, `relay`, `ollama local`, `nous` or a masked host: a URL is never kept.
+
+### 7.3 Masking and merging (#192, #193)
+
+- `mask_email` and `mask_text` run on every string at parse time (`c***@agentik-os.com`); the probe masks on AGK and the parser masks again. A seat key is the local part of a pool address (`cc9`, `x`); any other address is masked whole. The render test scans every theme at 120x30 and 48x27, the sheet included, for an unmasked `local@`.
+- Claude rows merge by short key: the relay's order, then the quota feed, then LLM Usage, then the sign-in; the live sign-in first. Readings keep their source (relay, quota feed, LLM Usage) and age; the first is the primary. `used by`: `OLED` (the sign-in), `T3 auto`, `Hermes N` (profiles on that seat), `rotor #N`, `Studio` (a role seat), `N sessions`.
+- Owners: `role <name>`, `reserved owner`, `released <role>`, `spare`, `not in pool`, `pool ?` (no relay read), `OLED login` (Codex), `local`.
+
+### 7.4 Actions: the closed whitelist
+
+`providers::ProviderCommand` is the only way to build a command; each argv is validated, and none names claude-rollover or a mutating sync. Tests build every argv and never run one.
+
+| Command | argv | Runs |
+|---|---|---|
+| `ClaudeAdd { email }` | `ssh -t agk-shell 'BROWSER=/usr/bin/true ~/.local/bin/claude-add-account <email> <short>'`; the address must match `^[a-z0-9._%+-]+@agentik-os\.com$` and be a seat key (`cc13@…`) | in a new shell session named `add-<short>` that types the line (`JobKind::Create`, kind Shell, `$HOME`, the first-prompt path); the launcher's last agent is untouched |
+| `ClaudeReconnect { short, uuid }` | the same with `CLAA_UUID=<ClaudeSessions folder>` first (a UUID) | session `reconnect-<short>` |
+| `CodexLogin`, `CodexLogout` | `codex login`, `codex logout` | sessions `codex-login`, `codex-logout` |
+| `OpenLlmUsage` | `/usr/bin/open -a "LLM Usage"` | `JobKind::ProviderCommand`; over SSH nothing is opened |
+| `SwitchClaude { account_id }` | `~/Applications/LLM Usage.app/Contents/MacOS/LLM Usage --switch-claude <id>`, then `/usr/bin/python3 ~/.local/bin/agk-provider-sync --force` only after exit 0 | only when the LLM Usage binary contains `--switch-claude` (scanned once per build, by size and mtime); today it does not, so `u` opens LLM Usage |
+
+The person opens the claude.ai link the add or reconnect session prints in Dia (profile Agentik) and pastes the code into the pane; the account becomes a Studio spare (Discord `/accounts add` does the same). The OLED interactive pool add stays blocked until decision 1.
+
+### 7.5 Keys and mouse (#195 to #203, #207)
+
+- `↑↓`/`j k` move; Tab / Shift-Tab cycle All · Claude · Codex · Local · Hermes · Other; the selection follows the account id across reads (#195).
+- `⏎`: the action sheet (`Overlay::ProviderSheet`): Reconnect on AGK, Reconnect in LLM Usage, Use on OLED, Disconnect · via Discord /accounts, Copy short id for a Claude row; Log in, Log out for Codex; a pointer to the Unlock launcher for a local model. A disabled item is faint with its reason; ⏎ on it puts the reason in the status (#196).
+- `a`: `Overlay::AddClaudeAccount` (paste accepted, whitespace dropped), or `codex login` in the Codex group (#197). `c`: reconnect (#198). `d`: refused for `x` and the live sign-in; otherwise `Overlay::ConfirmDisconnect` until the short key is typed, then ⏎ copies `/accounts remove <short>` and says the Discord accounts bot runs it (v1; #199). `u`: refused for a Studio role seat (`Studio seat (role missions) · OLED has its own pool`), the live sign-in, an account not in OLED LLM Usage; otherwise LLM Usage opens, or the switch then the sync once the CLI exists (#200). `y` copies the short id, F5 forces a read, `r` keeps its title meaning (#201).
+- Mouse: a group label switches group, a row selects it, a second click opens the sheet, the wheel moves by 3 (`App::provider_hits`, written by the renderer; #202).
+- Palette: `Go to › Providers` (p), `Add Claude account…`, `Open LLM Usage`, and account rows by short key (never by address) that open the sheet (#203).
+- Hint line: `↑↓ move   tab group   ⏎ actions   a add   c reconnect   d disconnect   u use on OLED   / filter   y copy id   F5 rescan   ctrl-p commands`, cut from the end; compact `↑↓ move   ⏎ actions   a add`; the faint note `providers read 14s ago` (not compact). The key sheet lists every binding (#207).
+
+### 7.6 Session routes (#204)
+
+`App::session_route(name)` gives `system · provider · account` for each session from the last read:
+
+1. a provider process with `ANTHROPIC_BASE_URL` `…/seat/<x>` or `/anthropic/seat/<x>`: `seat <short>`; `/role/<r>`: `role r`;
+2. plain `claude` with no base URL (what AGK launches): the live OLED sign-in's key with `*` (follows the sign-in; it moves within about 30 s of a switch);
+3. Hermes: the profile's base URL (`main` for no profile); Unlock: `local qwen-unlocked`; Codex: `codex login`; a shell or another program: `—`; a T3 Claude thread: T3 Claude auto's route.
+
+System: `rmux` for AGK and external sessions, `Hermes` for Hermes and Unlock, `T3` for T3 rows. The pane header shows `rmux · cc9*` at priority 1 (it gives way like the source); the Providers view lists every live session with the full cell, and the consumers that are not AGK sessions (T3 Claude auto, T3 seat instances, Hermes profiles grouped by route, the rotor chain) with `uses Studio role seat (<role>)` when they draw on one.
+
+### 7.7 Policy shown, never run (#205)
+
+`OLED cc9 · auto off (LLM Usage) · sync ok` on the group row: LLM Usage rollover (`auto 85/95 on`, `auto off` while its settings.json is absent, `LLM Usage closed: auto-switch paused`), the relay cap per role from the probe, agk-provider-sync's state. Banners: tunnel down, relay unreachable, quota feed down, LLM Usage closed, sync drift (#194).
+
+### 7.8 Theme (#206)
+
+Theme tokens only: text, muted, faint, warning (near, cooling, usage read failed, banners), error (≥95 cap, reconnect needed). The accent marks the live OLED sign-in's key once, besides the selection marker and the current group label. Checked in Agentik dark and light and every legacy theme.
+
+### 7.9 Not in step 4c
+
+- Rollout step 3: `--switch-claude` in LLM Usage (decision 4); the builder and its detection are in, gated.
+- Step 4: the OLED interactive pool and LLM Usage rollover on (decisions 1 and 2), config only.
+- Step 5: `claude-rollover status --json` and a remove wrapper on AGK (decision 3); disconnect stays the Discord instruction.
+- The `L` log overlay (relay and sync log lines), the `OLED pool exhausted` needs-you chip, the session cell on the list rows at 120 columns (it is in the pane header and the Providers view), installing OpenCode or Pi from the view (Settings › Agents does it).
+
 ## 11. Tests
 
 ### 11.3 Focused tests
@@ -168,7 +253,11 @@ Python: `test_create_sets_rmux_identity_options`, `test_kind_tags_mirror_the_tui
 
 Step 4b, Rust: `t3_threads_are_listed_with_project_and_never_resumable`, `t3_cache_requeries_only_on_change`, `t3_threads_sharing_an_agk_native_session_are_deduped`, `t3_schema_drift_and_errors_degrade_silently`, `hermes_cli_sessions_exclude_linked_t3_owned_oneshot_and_launch_race`, `hermes_cli_rows_are_capped_across_profiles`, `pi_sessions_detected_only_with_binary_and_header_only_read` (tests/data_sources.rs); `t3_sql_never_selects_payloads_or_messages`, `t3_kind_follows_the_underlying_provider`, `t3_url_is_built_from_the_env_file_and_encoded`, `cli_sql_needs_its_columns_and_excludes_scripted_and_acp_runs`, `pi_header_is_read_alone_and_bounded`, `source_words_for_health`, `suffixes_and_unique_names` (data_sources.rs); `t3_enter_opens_external`, `hermes_cli_enter_resumes_and_asks_when_elsewhere`, `pi_enter_is_refused_with_the_pi_command` (input.rs); `open_external_builds_the_link_in_the_job_only`, `store_only_rows_skip_the_rmux_preview` (main.rs); `t3_pending_request_needs_you_without_live` (model.rs); `external_rows_say_where_they_live`, `health_sources_line_counts_each_source` (ui.rs). Python: `test_every_step_four_b_control_has_a_row_and_a_test`.
 
+Step 4c, Rust: `masking_covers_free_text_and_is_idempotent`, `parse_quota_feed_fixture_masks_labels_and_maps_windows`, `parse_probe_json_week_is_max_of_weekly_all_seven_day_opus_and_5h_is_max_of_five_hour_session`, `merge_relay_llm_usage_quota_rows_by_short_key_and_flags_disagreement_over_5_points`, `classify_state_ok_near_atcap_cooldown_token_expired_released_spare_off`, `a_failed_source_keeps_previous_rows_marked_stale`, `route_from_env_extracts_only_anthropic_base_url_and_drops_the_rest`, `plain_claude_without_base_url_maps_to_live_sign_in_with_follows_marker`, `hermes_profile_base_url_and_unlock_ollama_map_to_the_right_account`, `llm_usage_settings_absent_means_auto_off`, `sync_status_parses_masked_and_flags_drift`, `tunnel_check_is_tcp_connect_only_and_never_sends_http_to_8790`, `http_get_reads_a_local_answer_and_refuses_redirects`, `provider_command_builder_is_a_closed_whitelist`, `switch_then_sync_runs_agk_provider_sync_force_only_after_switch_exit_0`, `disconnect_use_and_reconnect_rules` (providers.rs); `tabs_include_providers_right_of_library` (model.rs); `compact_header_hits_only_the_active_name` (layout.rs, rewritten); `p_opens_providers_and_ctrl_p_still_opens_the_palette`, `providers_tab_cycles_groups_and_selection_follows_account_id_across_refresh`, `providers_r_keeps_the_title_meaning_status`, `disconnect_requires_typing_the_short_key_and_refuses_x_and_the_live_sign_in`, `use_on_oled_is_refused_for_studio_role_seats_with_a_reason`, `add_account_accepts_only_pool_addresses_and_starts_a_visible_session`, `enter_opens_the_action_sheet_with_reasons`, `providers_keymap_matches_dispatch` (input.rs); `providers_request_never_queues_two_loads_and_refreshes_30s_shown_120s_hidden`, `load_providers_runs_as_a_job_and_input_is_handled_while_it_runs`, `provider_sessions_type_the_whitelisted_line_in_a_new_shell`, `provider_commands_open_nothing_over_ssh_and_never_switch_without_the_cli`, `horizontal_arrows_cycle_four_tabs_and_header_click_opens_providers`, `providers_rows_and_groups_answer_clicks_and_the_wheel` (main.rs); `no_unmasked_email_in_any_rendered_buffer`, `redesign_screens_render_providers_wide_and_compact`, `accent_used_once_for_the_current_oled_sign_in`, `stale_tunnel_down_llm_usage_closed_and_sync_drift_have_visible_text`, `sessions_row_shows_system_provider_account_at_120_and_only_in_pane_header_at_48`, `provider_sheet_lists_valid_actions_and_reasons` (ui.rs). Python: `tests/test_agk_provider_probe.py` (redaction, the 5h and week rule, missing files, no write or spawn) and `test_every_step_four_c_control_has_a_row_and_a_test`. Updated for four tabs: `sessions_enter_and_horizontal_arrows_are_direct`, `terminal_sidebar_arrows_move_the_global_top_menu_without_a_middle_step`, `click_maps_rows_and_view_names`, `compact_navigation_is_one_line_and_keeps_every_selected_label_complete`, `redesign_screens_render`.
+
 ### 11.4 CONTROLS.md updates
+
+Step 4c: table O, rows #187 to #207 (the design's "table M": M is step 4a's).
 
 Step 4b: table N, rows #175 to #186.
 
@@ -192,3 +281,10 @@ Step 4b click-through, 2026-12-06: release build in `/private/tmp/claude-501/ste
 9. Open CLI row: pane `running in another terminal · active 1m ago · ⏎ asks first`; Enter opened the confirm; Esc: `Left Live CLI session in its terminal`.
 10. Pi row: pane `ended 16:58 · resume it in Pi with pi --session`; Enter: `Pi sessions resume in Pi (pi --session); AGK only lists them`.
 11. Health: `Sources   t3 2 · cli 2 · chat 0 · pi 1`. 48x27: the same rows, tags in the fixed slot.
+
+Step 4c click-through, 2026-12-06: release build in `/private/tmp/claude-501/step4-4c/target` (never installed), a throwaway RMUX server with `HOME` and `RMUX_TMPDIR` under `/private/tmp/claude-501/step4-4c/` through the guarded wrapper (no `kill-server`; both sessions removed by name), AGK started with `env -i`, `AGK_PROVIDERS_OFFLINE=1` and `SSH_CONNECTION` set. Fixtures: a `.claude.json` signed in as the cc9 fixture, an LLM Usage accounts.json with two Claude accounts (one in rollover), a main Hermes config on nous and one profile on the cc9 seat. No provider, claude-add-account, agk-provider-sync or LLM Usage ran. Separately, the probe ran once for real, read-only, against agk-shell: 11 seats, 6 roles, no unmasked address and no forbidden field in its output.
+
+12. 120x30, `p`: `All   Claude 2   Codex 0   Local 0   Hermes   Other … OLED cc9 · auto off (LLM Usage) · sync ?`, rows `› cc9  c***@agentik-os.com  signed in  41%  62%  pool ?  OLED · Hermes 1  LLM Usage …` and `cc20 … ≥95 cap`, consumers `Hermes 1 profile → nous`, `→ seat cc9`, sessions `zz-claude  rmux · sleep · —`, the detail of cc9 (#187, #191 to #194, #204, #205).
+13. ⏎ on cc20: the sheet with `Reconnect on AGK` faint and its reason `no AGK sign-in folder · use LLM Usage`; Use on OLED: `LLM Usage opens on the Mac that runs it; nothing opened over SSH` (#196, #200).
+14. `d`, typing `cc20`, ⏎: `Copied /accounts remove cc20 …` (#199). `a`, `bad@gmail.com`, ⏎: `only agentik-os.com addresses can be added`, no session (#197). Tab and Shift-Tab: the groups (#195). `u` on cc9: `cc9 is already the OLED sign-in` (#200).
+15. 48x27: ` agk   Ses   Proj   Lib   Prov         ● 2  ○ 0`, compact rows `› cc9    signed in   5h  41% wk  62%`, hint `↑↓ move   ⏎ actions   a add`; `1` went back to Sessions (#188, #207). q q quit AGK.

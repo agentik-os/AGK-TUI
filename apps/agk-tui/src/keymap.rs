@@ -17,6 +17,8 @@ pub enum Cmd {
     ViewSessions,
     ViewProjects,
     ViewLibrary,
+    /// `p`: the Providers view (step 4c).
+    ViewProviders,
     ViewSection,
     PrevNextView,
     NextSection,
@@ -59,6 +61,12 @@ pub enum Cmd {
     Restore,
     Field,
     FolderPick,
+    /// Providers: next group, add, reconnect, disconnect, use on OLED.
+    NextGroup,
+    AddAccount,
+    Reconnect,
+    Disconnect,
+    UseOnOled,
 }
 
 pub const SESSIONS: u32 = 1;
@@ -84,8 +92,10 @@ pub const ARCHIVE: u32 = 1 << 15;
 /// Typing, with the focus on the list beside the pane (one Tab): the
 /// terminal view stays and the selected session previews live.
 pub const TYPING_LIST: u32 = 1 << 16;
+/// The Providers view (STEP4-SPEC §7).
+pub const PROVIDERS: u32 = 1 << 17;
 
-pub const LIST: u32 = SESSIONS | PROJECTS | LIBRARY;
+pub const LIST: u32 = SESSIONS | PROJECTS | LIBRARY | PROVIDERS;
 pub const CONTROL: u32 = LIST | ARCHIVE;
 pub const OVERLAYS: u32 =
     LAUNCHER | PALETTE | SEARCH | CONFIRM | FIELD | KEYSHEET | EDITOR | SETTINGS;
@@ -172,6 +182,16 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::Filter, "/", "filter", "Filter the list; ⏎ keeps the filter, esc restores it", LIST | COMPACT_HIDE, 6),
     bind(Cmd::Copy, "y", "copy name", "Copy the selected name; in the Archive, the session id", LIBRARY, 6),
     bind(Cmd::Rescan, "F5", "rescan", "Rescan sessions, projects and the library", PROJECTS | LIBRARY | COMPACT_HIDE, 7),
+    // Providers (step 4c). Every change is delegated to the program that owns it.
+    bind(Cmd::Select, "↑↓", "move", "Move the selection; j and k work too", PROVIDERS, 1),
+    bind(Cmd::NextGroup, "tab", "group", "Providers: next group (All, Claude, Codex, Local, Hermes, Other); shift-tab goes back", PROVIDERS | COMPACT_HIDE, 2),
+    bind(Cmd::Open, "⏎", "actions", "Providers: the action sheet of the selected account, with the reason for any action that cannot run", PROVIDERS, 3),
+    bind(Cmd::AddAccount, "a", "add", "Providers: add a Claude account (claude-add-account on AGK, in a visible session) or log in to Codex", PROVIDERS, 4),
+    bind(Cmd::Reconnect, "c", "reconnect", "Providers: reconnect the account on AGK in place, or log in to Codex again", PROVIDERS | COMPACT_HIDE, 5),
+    bind(Cmd::Disconnect, "d", "disconnect", "Providers: disconnect, after typing the short key (runs through the Discord accounts bot)", PROVIDERS | COMPACT_HIDE, 6),
+    bind(Cmd::UseOnOled, "u", "use on OLED", "Providers: make the account the OLED sign-in through LLM Usage", PROVIDERS | COMPACT_HIDE, 7),
+    bind(Cmd::Copy, "y", "copy id", "Providers: copy the short id (never the address)", PROVIDERS | COMPACT_HIDE, 9),
+    bind(Cmd::Rescan, "F5", "rescan", "Providers: read every source again", PROVIDERS | COMPACT_HIDE, 10),
     bind(Cmd::Palette, "ctrl-p", "commands", "Command palette", LIST | COMPACT_HIDE, 8),
     bind(Cmd::Keys, "?", "keys", "This key sheet", SESSIONS | PROJECTS | COMPACT_HIDE, 9),
     bind(Cmd::TogglePreview, "v", "", "Show or hide the preview beside the list", SESSIONS, 90),
@@ -181,6 +201,7 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::ViewSessions, "1", "", "Sessions", CONTROL, 90),
     bind(Cmd::ViewProjects, "2", "", "Projects", CONTROL, 90),
     bind(Cmd::ViewLibrary, "3", "", "Library, at the last section used", CONTROL, 90),
+    bind(Cmd::ViewProviders, "p", "", "Providers: accounts, quotas and which account each session uses", CONTROL, 90),
     bind(Cmd::ViewSection, "4 5 6 7", "", "Library at OS, MCP, Skills or Rules", LIST, 90),
     bind(Cmd::PrevNextView, "←→", "", "Previous or next view", CONTROL, 90),
     bind(Cmd::Settings, ",", "", "Settings; 8 works too", CONTROL, 90),

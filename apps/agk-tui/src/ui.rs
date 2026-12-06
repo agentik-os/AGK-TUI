@@ -103,6 +103,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
     if let Some(hairline) = frame_layout.hairline
         && frame_layout.list.width > 0
         && frame_layout.detail.width > 0
+        && app.view != View::Providers
     {
         // While the pane owns the keys the vertical line takes the accent:
         // the one focus cue of the typing view (V3b).
@@ -166,6 +167,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
             draw_rules(frame, app, content, size, colors);
         }
         View::Archive => draw_archive(frame, app, &frame_layout, colors),
+        View::Providers => draw_providers(frame, app, content, frame_layout.compact, colors),
     }
     draw_hint_line(frame, app, frame_layout.hint, frame_layout.compact, colors);
     draw_selection(frame, app, colors);
@@ -281,18 +283,20 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
     let active = app.view.top();
     let mut left = vec![Span::styled(" agk", text(colors))];
     let mut column = 4u16;
-    for (range, top) in layout::header_hits(rect.width, app.view, compact) {
+    let hits = layout::header_hits(rect.width, app.view, compact);
+    let lone = hits.len() == 1;
+    for (range, top) in hits {
         left.push(Span::raw(" ".repeat(usize::from(range.start - column))));
         // The active view stays lit while typing (V3c).
-        let style = if Some(top) == active || compact {
+        let style = if Some(top) == active {
             Style::default().fg(colors.accent)
         } else {
             muted(colors)
         };
-        left.push(Span::styled(top.label(), style));
+        left.push(Span::styled(layout::header_label(top, compact), style));
         column = range.end;
     }
-    if compact {
+    if compact && lone {
         left.push(Span::styled(" ›", faint(colors)));
     }
     let left_width = spans_width(&left);
@@ -428,6 +432,10 @@ pub fn hint_context(app: &App) -> u32 {
         Overlay::ConfirmClose { .. } | Overlay::ConfirmResume { .. } | Overlay::ConfirmQuit => {
             return keymap::CONFIRM;
         }
+        Overlay::ProviderSheet { .. } => return keymap::PALETTE,
+        Overlay::AddClaudeAccount { .. } | Overlay::ConfirmDisconnect { .. } => {
+            return keymap::FIELD;
+        }
         Overlay::KeySheet { .. } => return keymap::KEYSHEET,
         Overlay::CustomTheme { .. } => return keymap::EDITOR,
         Overlay::NewAgentConversation { .. }
@@ -444,6 +452,7 @@ pub fn hint_context(app: &App) -> u32 {
         View::Sessions => keymap::SESSIONS,
         View::Projects => keymap::PROJECTS,
         View::Archive => keymap::ARCHIVE,
+        View::Providers => keymap::PROVIDERS,
         _ => keymap::LIBRARY,
     }
 }
@@ -656,6 +665,11 @@ fn hint_note(app: &App, compact: bool) -> String {
         }
         Overlay::None if app.view.is_library() && app.mode == Mode::Control => match &app.library {
             Some(library) => format!("library read {}", age_ago(app.now(), library.read_at)),
+            None => String::new(),
+        },
+        Overlay::None if app.view == View::Providers && !compact => match &app.providers {
+            _ if app.providers_loading && app.providers.is_none() => "reading providers…".into(),
+            Some(snapshot) => format!("providers read {}", age_ago(app.now(), snapshot.read_at)),
             None => String::new(),
         },
         _ => String::new(),
@@ -1370,6 +1384,20 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
     if let Some(source) = identity::source_word(runtime) {
         parts.push((2, 1, vec![gap(), Span::styled(source, faint(colors))]));
     }
+    // Which account the session draws on (STEP4-SPEC §7.6): `rmux · cc9*`.
+    if let Some(route) = app.session_route(&runtime.name) {
+        parts.push((
+            7,
+            1,
+            vec![
+                gap(),
+                Span::styled(
+                    format!("{} · {}", route.system, route.account),
+                    faint(colors),
+                ),
+            ],
+        ));
+    }
     if runtime.display_name() != runtime.name {
         parts.push((
             3,
@@ -1578,6 +1606,500 @@ fn draw_projects(frame: &mut Frame, app: &App, area: Rect, size: Density, colors
         );
         detail(frame, detail_area, text, app, colors);
     }
+}
+
+// ------------------------------------------------------------- providers
+
+fn tone_style(tone: crate::providers::Tone, colors: Palette) -> Style {
+    use crate::providers::Tone;
+    match tone {
+        Tone::Normal => text(colors),
+        Tone::Warn => Style::default().fg(colors.warning),
+        Tone::Danger => Style::default().fg(colors.error),
+        Tone::Muted => muted(colors),
+    }
+}
+
+/// The value cut to leave at least one blank column, then padded.
+fn pad(value: &str, width: usize) -> String {
+    let value = abbreviate_end(value, width.saturating_sub(1));
+    let count = value.chars().count();
+    format!("{value}{}", " ".repeat(width.saturating_sub(count)))
+}
+
+fn pad_left(value: &str, width: usize) -> String {
+    let count = value.chars().count();
+    format!("{}{value}", " ".repeat(width.saturating_sub(count)))
+}
+
+/// The source label and age of a row's primary number: `relay 40s`.
+fn reading_source(row: &crate::providers::AccountRow, now: f64) -> String {
+    use crate::providers::AccountKind;
+    match (row.kind, row.primary()) {
+        (AccountKind::Local, _) => "local".into(),
+        (_, Some(reading)) => {
+            let age = reading
+                .at
+                .map(|at| format!(" {}", crate::providers::short_age(now - at)))
+                .unwrap_or_default();
+            let stale = if row.stale { " stale" } else { "" };
+            format!("{}{age}{stale}", reading.source.label())
+        }
+        (_, None) => "—".into(),
+    }
+}
+
+/// One account row; the live OLED sign-in's key takes the accent (once).
+fn provider_row_line(
+    row: &crate::providers::AccountRow,
+    selected: bool,
+    width: usize,
+    now: f64,
+    colors: Palette,
+) -> Line<'static> {
+    use crate::providers::pct;
+    let marker = if selected { "› " } else { "  " };
+    let key_style = if row.signed_in {
+        Style::default().fg(colors.accent)
+    } else {
+        text(colors)
+    };
+    let state = tone_style(row.state.tone(), colors);
+    let mut spans = vec![Span::styled(
+        format!(" {marker}"),
+        Style::default().fg(colors.accent),
+    )];
+    // A local model's name takes the key and address columns.
+    let local = row.kind == crate::providers::AccountKind::Local;
+    if width >= 100 {
+        if local {
+            spans.push(Span::styled(pad(&row.short, 21), key_style));
+            spans.push(Span::styled(pad(&row.masked, 8), muted(colors)));
+        } else {
+            spans.push(Span::styled(pad(&row.short, 7), key_style));
+            spans.push(Span::styled(pad(&row.masked, 22), muted(colors)));
+        }
+        spans.extend([
+            Span::styled(pad(&row.state.word(now), 19), state),
+            Span::styled(pad_left(&pct(row.h5()), 5), text(colors)),
+            Span::styled(pad_left(&pct(row.week()), 7), text(colors)),
+            Span::raw("   "),
+            Span::styled(pad(&row.owner.word(), 18), muted(colors)),
+            Span::styled(pad(&row.used_by.join(" · "), 25), muted(colors)),
+            Span::styled(reading_source(row, now), faint(colors)),
+        ]);
+        return Line::from(fit_spans(spans, width));
+    }
+    spans.push(Span::styled(
+        pad(&row.short, if local { 19 } else { 7 }),
+        key_style,
+    ));
+    if local {
+        // No quota on a local model: its state and size only.
+        spans.push(Span::styled(pad(row.state.short_word(), 12), state));
+        spans.push(Span::styled(row.masked.clone(), muted(colors)));
+    } else if width >= 64 {
+        spans.extend([
+            Span::styled(pad(&row.state.word(now), 19), state),
+            Span::styled(pad_left(&pct(row.h5()), 5), text(colors)),
+            Span::styled(pad_left(&pct(row.week()), 7), text(colors)),
+            Span::raw("   "),
+            Span::styled(row.owner.word(), muted(colors)),
+        ]);
+    } else {
+        spans.extend([
+            Span::styled(pad(row.state.short_word(), 12), state),
+            Span::styled(
+                format!("5h {} ", pad_left(&pct(row.h5()), 4)),
+                muted(colors),
+            ),
+            Span::styled(
+                format!("wk {}", pad_left(&pct(row.week()), 4)),
+                muted(colors),
+            ),
+        ]);
+    }
+    Line::from(fit_spans(spans, width))
+}
+
+/// The Providers view (STEP4-SPEC §7.3): the group row and the policy, the
+/// warnings, the account rows by provider, the providers without
+/// accounts, the consumers and the session routes, then the detail of the
+/// selected row.
+fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, colors: Palette) {
+    use crate::providers::{AccountKind, ProviderGroup};
+    let mut hits = Vec::new();
+    if area.width == 0 || area.height == 0 {
+        *app.provider_hits.borrow_mut() = hits;
+        return;
+    }
+    let width = usize::from(area.width);
+    let now = app.now();
+    let Some(snapshot) = app.providers.as_ref() else {
+        let text_lines = vec![
+            Line::styled(
+                if app.providers_loading {
+                    " Reading providers…"
+                } else {
+                    " Providers not read yet · F5 reads them"
+                },
+                muted(colors),
+            ),
+            Line::raw(""),
+            Line::styled(
+                " Read only: the AGK relay over ssh, the quota feed, LLM Usage, agk-provider-sync, T3, Hermes, Ollama, Codex.",
+                faint(colors),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(text_lines).wrap(Wrap { trim: false }), area);
+        *app.provider_hits.borrow_mut() = hits;
+        return;
+    };
+    let mut y = area.y;
+    let bottom = area.bottom();
+    // Group row.
+    let mut spans = vec![Span::raw(" ")];
+    let mut column = area.x + 1;
+    for group in ProviderGroup::ALL {
+        let count = match group {
+            ProviderGroup::All | ProviderGroup::Hermes | ProviderGroup::Other => None,
+            group => Some(snapshot.count(group)),
+        };
+        let label = match count {
+            Some(count) if !compact || group == app.providers_group => {
+                format!("{} {count}", group.label())
+            }
+            _ => group.label().to_owned(),
+        };
+        let gap = if compact { 2 } else { 3 };
+        let end = column + label.chars().count() as u16;
+        if end > area.right() {
+            break;
+        }
+        hits.push(crate::model::ProviderHit::Group {
+            row: y,
+            columns: column..end,
+            group,
+        });
+        let style = if group == app.providers_group {
+            Style::default().fg(colors.accent)
+        } else {
+            muted(colors)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" ".repeat(gap)));
+        column = end + gap as u16;
+    }
+    let policy = &snapshot.policy;
+    let sign_in = policy.signed_in.as_ref().map_or_else(
+        || "OLED sign-in ?".to_owned(),
+        |(short, _)| format!("OLED {short}"),
+    );
+    let status = format!(
+        "{sign_in} · {} · {}",
+        policy.auto_words(),
+        policy.sync_words()
+    );
+    if compact {
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+        if y < bottom {
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(" {}", abbreviate_end(&status, width - 1)),
+                    muted(colors),
+                )),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
+    } else {
+        draw_split_row(
+            frame,
+            Rect::new(area.x, y, area.width, 1),
+            spans,
+            vec![Span::styled(status, muted(colors)), Span::raw(" ")],
+            Style::default(),
+        );
+        y += 1;
+    }
+    // Warnings: every state has a visible text (§7).
+    for banner in snapshot.banners() {
+        if y >= bottom {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {}", abbreviate_end(&banner, width.saturating_sub(1))),
+                Style::default().fg(colors.warning),
+            )),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    // The detail of the selected row takes the last lines.
+    let selected_row = app.current_provider_row();
+    let detail_height: u16 = if area.height >= 14 && selected_row.is_some() {
+        4
+    } else {
+        0
+    };
+    let list_bottom = bottom.saturating_sub(detail_height);
+    if !compact && width >= 100 && y < list_bottom {
+        let header = format!(
+            "   {}{}{}{}   {}{}{}",
+            pad("ACCOUNT", 29),
+            pad("STATE", 19),
+            pad_left("5H", 5),
+            pad_left("WEEK", 7),
+            pad("OWNER", 18),
+            pad("USED BY", 25),
+            "SOURCE"
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(abbreviate_end(&header, width), faint(colors))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    // The scrolling list: section headers, rows, the rest.
+    let rows = app.filtered_provider_rows().collect::<Vec<_>>();
+    let mut lines: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+    let mut kind = None;
+    for (index, row) in rows.iter().enumerate() {
+        if kind != Some(row.kind) {
+            kind = Some(row.kind);
+            let header = match row.kind {
+                AccountKind::Claude => {
+                    let cap = policy.relay_threshold.map_or_else(
+                        || "relay ?".into(),
+                        |threshold| format!("relay cap {threshold:.0}% per role (AGK)"),
+                    );
+                    let tunnel = match snapshot.tunnel_up {
+                        Some(true) => " · tunnel ok",
+                        Some(false) => " · tunnel down",
+                        None => "",
+                    };
+                    let age = snapshot
+                        .relay_at
+                        .map(|at| format!(" · relay {}", crate::providers::short_age(now - at)))
+                        .unwrap_or_default();
+                    format!("Claude Code · {cap}{tunnel}{age}")
+                }
+                AccountKind::Codex => "Codex".into(),
+                AccountKind::Local => match snapshot.ollama_up {
+                    Some(true) => "Local · Ollama 127.0.0.1:11434 up".into(),
+                    Some(false) => "Local · Ollama down".into(),
+                    None => "Local".into(),
+                },
+            };
+            lines.push((
+                Line::styled(
+                    format!(" {}", abbreviate_end(&header, width.saturating_sub(1))),
+                    muted(colors),
+                ),
+                None,
+            ));
+        }
+        lines.push((
+            provider_row_line(row, index == app.selected, width, now, colors),
+            Some(index),
+        ));
+    }
+    let group = app.providers_group;
+    if matches!(
+        group,
+        ProviderGroup::All | ProviderGroup::Hermes | ProviderGroup::Other
+    ) {
+        let shown = snapshot
+            .lines
+            .iter()
+            .filter(|line| group == ProviderGroup::All || line.group == group)
+            .collect::<Vec<_>>();
+        if compact || group != ProviderGroup::All {
+            for line in shown {
+                lines.push((
+                    Line::from(vec![
+                        Span::styled(format!(" {}  ", line.name), muted(colors)),
+                        Span::styled(line.word.clone(), faint(colors)),
+                    ]),
+                    None,
+                ));
+            }
+        } else {
+            let mut spans = Vec::new();
+            for line in shown {
+                spans.push(Span::styled(format!(" {}  ", line.name), muted(colors)));
+                spans.push(Span::styled(format!("{}    ", line.word), faint(colors)));
+            }
+            lines.push((Line::from(fit_spans(spans, width)), None));
+        }
+    }
+    if group == ProviderGroup::All && app.query.is_empty() {
+        if !snapshot.consumers.is_empty() {
+            lines.push((Line::raw(""), None));
+            lines.push((
+                Line::styled(" Consumers (not AGK sessions)", muted(colors)),
+                None,
+            ));
+            for consumer in &snapshot.consumers {
+                let mut spans = vec![
+                    Span::styled(format!("   {} → ", consumer.label), text(colors)),
+                    Span::styled(consumer.route.clone(), muted(colors)),
+                ];
+                if let Some(warn) = &consumer.warn {
+                    spans.push(Span::styled(
+                        format!("  {warn}"),
+                        Style::default().fg(colors.warning),
+                    ));
+                }
+                lines.push((Line::from(fit_spans(spans, width)), None));
+            }
+        }
+        let mut routes = app
+            .snapshot
+            .runtimes
+            .iter()
+            .filter(|runtime| runtime.live)
+            .filter_map(|runtime| {
+                snapshot
+                    .routes
+                    .get(&runtime.name)
+                    .map(|route| (runtime.display_name().to_owned(), route.cell()))
+            })
+            .collect::<Vec<_>>();
+        routes.sort();
+        if !routes.is_empty() {
+            lines.push((Line::raw(""), None));
+            lines.push((
+                Line::styled(
+                    " Sessions · system · provider · account (* follows the OLED sign-in)",
+                    muted(colors),
+                ),
+                None,
+            ));
+            for (name, cell) in routes {
+                let name_width = if compact { 14 } else { 28 };
+                lines.push((
+                    Line::from(fit_spans(
+                        vec![
+                            Span::styled(format!("   {}", pad(&name, name_width)), text(colors)),
+                            Span::styled(cell, muted(colors)),
+                        ],
+                        width,
+                    )),
+                    None,
+                ));
+            }
+        }
+    }
+    if rows.is_empty() && lines.is_empty() {
+        lines.push((
+            Line::styled(
+                " No account in this group · Tab changes group",
+                muted(colors),
+            ),
+            None,
+        ));
+    }
+    // Keep the selected row on screen.
+    let room = usize::from(list_bottom.saturating_sub(y));
+    let selected_line = lines
+        .iter()
+        .position(|(_, index)| *index == Some(app.selected))
+        .unwrap_or(0);
+    let first = selected_line.saturating_sub(room.saturating_sub(1));
+    for (line, index) in lines.into_iter().skip(first).take(room) {
+        frame.render_widget(Paragraph::new(line), Rect::new(area.x, y, area.width, 1));
+        if let Some(index) = index {
+            hits.push(crate::model::ProviderHit::Account { row: y, index });
+        }
+        y += 1;
+    }
+    // Detail of the selected row.
+    if let Some(row) = selected_row
+        && detail_height > 0
+    {
+        let top = list_bottom;
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "─".repeat(width),
+                Style::default().fg(colors.hairline),
+            )),
+            Rect::new(area.x, top, area.width, 1),
+        );
+        let mut first_line = format!("{} · {}", row.short, row.owner.word());
+        if !row.masked.is_empty() {
+            first_line = format!("{} · {} · {}", row.short, row.masked, row.owner.word());
+        }
+        if row.signed_in {
+            first_line.push_str(" · OLED sign-in");
+        }
+        if !row.used_by.is_empty() {
+            first_line.push_str(&format!(" · used by {}", row.used_by.join(", ")));
+        }
+        let mut numbers = Vec::new();
+        if let Some(reading) = row.primary() {
+            let reset = |at: Option<f64>| {
+                at.map(|at| format!(" resets {}", crate::providers::clock(at, now)))
+                    .unwrap_or_default()
+            };
+            numbers.push(format!(
+                "5h {}{} · week {}{} ({})",
+                crate::providers::pct(reading.h5),
+                reset(reading.reset_5h),
+                crate::providers::pct(reading.week),
+                reset(reading.reset_week),
+                reading.source.label()
+            ));
+        }
+        if let Some(other) = row.disagreement() {
+            numbers.push(format!(
+                "{} {} · {} (differs)",
+                other.source.label(),
+                crate::providers::pct(other.h5),
+                crate::providers::pct(other.week)
+            ));
+        }
+        match row.token_ok {
+            Some(true) => numbers.push("token ok".into()),
+            Some(false) => numbers.push("token expired: c reconnects".into()),
+            None => {}
+        }
+        let third = if row.kind == AccountKind::Claude {
+            if row.in_rollover {
+                "in the OLED pool (LLM Usage rollover)".to_owned()
+            } else if row.llm_usage_id.is_some() {
+                "in OLED LLM Usage, not in its rollover".to_owned()
+            } else {
+                "not in OLED LLM Usage".to_owned()
+            }
+        } else {
+            String::new()
+        };
+        let detail = [
+            (first_line, text(colors)),
+            (numbers.join(" · "), muted(colors)),
+            (third, faint(colors)),
+        ];
+        for (offset, (line, style)) in detail.into_iter().enumerate() {
+            let line_y = top + 1 + offset as u16;
+            if line_y >= bottom {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(" {}", abbreviate_end(&line, width.saturating_sub(1))),
+                    style,
+                )),
+                Rect::new(area.x, line_y, area.width, 1),
+            );
+        }
+    }
+    *app.provider_hits.borrow_mut() = hits;
 }
 
 // --------------------------------------------------------------- library
@@ -3540,6 +4062,103 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
             ],
             Vec::new(),
         ),
+        Overlay::ProviderSheet { id, selected } => {
+            let (row, policy) = app
+                .providers
+                .as_ref()
+                .and_then(|snapshot| snapshot.account(id).map(|row| (row, &snapshot.policy)))?;
+            let now = app.now();
+            let rows = crate::providers::sheet(row, policy)
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let style = if item.action.is_some() {
+                        text(colors)
+                    } else {
+                        faint(colors)
+                    };
+                    OverlayRow {
+                        item: Some(index),
+                        left: vec![Span::styled(format!(" {}", item.label), style)],
+                        right: item
+                            .reason
+                            .map(|reason| vec![Span::styled(reason, faint(colors))])
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect();
+            OverlayContent {
+                width: 84,
+                head: vec![
+                    Line::styled(
+                        format!("{} · {}", row.short, row.state.word(now)),
+                        text(colors),
+                    ),
+                    Line::styled(
+                        if row.masked.is_empty() {
+                            row.owner.word()
+                        } else {
+                            format!("{} · {}", row.masked, row.owner.word())
+                        },
+                        muted(colors),
+                    ),
+                    Line::raw(""),
+                ],
+                rows,
+                selected: Some(*selected),
+                scroll: None,
+                tail: vec![
+                    Line::raw(""),
+                    Line::styled(
+                        "Changes run in the program that owns them; AGK writes no account file.",
+                        faint(colors),
+                    ),
+                ],
+                selection_muted: false,
+                top_aligned: false,
+            }
+        }
+        Overlay::AddClaudeAccount { value } => plain(
+            70,
+            vec![
+                Line::styled("Add a Claude account to the Studio pool", text(colors)),
+                Line::raw(""),
+                field_line("Address", format!("{value}▌"), true, colors),
+            ],
+            vec![
+                Line::raw(""),
+                Line::styled(
+                    format!(
+                        "{} only · claude-add-account runs on AGK in a new session",
+                        crate::providers::POOL_DOMAIN
+                    ),
+                    muted(colors),
+                ),
+                Line::styled(
+                    "Open its sign-in link in Dia (Agentik), paste the code in the pane. It becomes a Studio spare; Discord /accounts add does the same.",
+                    faint(colors),
+                ),
+            ],
+        ),
+        Overlay::ConfirmDisconnect { short, value } => plain(
+            66,
+            vec![
+                Line::styled(format!("Disconnect {short}?"), text(colors)),
+                Line::styled(
+                    "Removal runs on AGK through the accounts bot: /accounts remove in Discord #claude-accounts.",
+                    muted(colors),
+                ),
+                Line::raw(""),
+                field_line("Type", format!("{value}▌"), true, colors),
+            ],
+            vec![
+                Line::raw(""),
+                Line::styled(
+                    format!("type {short} then ⏎ copies the command · esc keeps it"),
+                    Style::default().fg(colors.warning),
+                ),
+            ],
+        ),
         Overlay::ConfirmQuit => plain(
             62,
             vec![
@@ -5252,9 +5871,13 @@ mod tests {
         // A1
         assert!(header.starts_with(" agk"), "{label}: {header}");
         if compact {
-            assert!(header.contains(" ›"), "{label}: {header}");
+            // Step 4c: the short labels of the four tabs.
+            assert!(
+                header.contains("Ses   Proj   Lib   Prov"),
+                "{label}: {header}"
+            );
         } else {
-            for name in ["Sessions", "Projects", "Library"] {
+            for name in ["Sessions", "Projects", "Library", "Providers"] {
                 assert!(header.contains(name), "{label}: {header}");
             }
         }
@@ -5569,7 +6192,7 @@ mod tests {
             Screen::Late => {
                 // Screen 7.
                 assert!(
-                    header.contains("Sessions ›") && header.contains("◆ 1"),
+                    header.contains("Ses   Proj") && header.contains("◆ 1"),
                     "{header}"
                 );
                 assert!(hint.contains("space next ◆   n new"), "{hint}");
@@ -5839,10 +6462,11 @@ mod tests {
                 );
                 let title = row(buffer, row_of(buffer, "Set title…").unwrap());
                 assert!(title.trim_end_matches(['│', ' ']).ends_with('r'), "{title}");
-                // The last group needs two more rows than 30: the box keeps
-                // a blank row off both rules.
+                // The last group needs three more rows than 30 (step 4c adds
+                // `Go to › Providers`): the box keeps a blank row off both
+                // rules.
                 let mut taller = screen_app(Screen::Palette, app.theme);
-                let taller = render_buffer(&mut taller, 120, 32, SessionPreview::Unavailable(None));
+                let taller = render_buffer(&mut taller, 120, 33, SessionPreview::Unavailable(None));
                 let archive = row(
                     &taller,
                     row_of(&taller, "Archive · 14 sessions").expect("archive"),
@@ -6070,7 +6694,7 @@ mod tests {
 
     fn compact_checks(buffer: &Buffer, colors: Palette, theme: Theme, text: &[String]) {
         let header = row(buffer, 0);
-        assert!(header.contains("Sessions ›"), "{header}");
+        assert!(header.contains("Ses   Proj   Lib   Prov"), "{header}");
         assert!(header.contains("● 4"), "{header}");
         assert!(
             !header.contains("OLED") && !header.contains("working"),
@@ -6990,11 +7614,18 @@ mod tests {
             app.set_view(view);
             let buffer = render_buffer(&mut app, 45, 16, SessionPreview::Unavailable(None));
             let header = row(&buffer, 0);
-            let label = match view.top() {
-                Some(top) => top.label(),
-                None => "Settings",
-            };
-            assert!(header.contains(&format!("{label} ›")), "{view:?}: {header}");
+            // Step 4c: the four short labels, the current one in the accent.
+            assert!(
+                header.starts_with(" agk   Ses   Proj   Lib   Prov"),
+                "{view:?}: {header}"
+            );
+            let top = view.top().expect("every view has a tab");
+            let (range, _) = layout::header_hits(45, view, true)
+                .into_iter()
+                .find(|(_, hit)| *hit == top)
+                .expect("the current tab is drawn");
+            let accent = app.resolved_palette().palette.accent;
+            assert_eq!(buffer[(range.start, 0)].fg, accent, "{view:?}");
             assert!(header.chars().count() <= 45, "{header}");
             assert_eq!(row(&buffer, 1), "─".repeat(45), "{view:?}");
         }
@@ -7837,5 +8468,198 @@ mod tests {
         let state = PaneState::from_snapshot(fits);
         let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Live(&state));
         assert!((3..28).all(|y| buffer[(118, y)].symbol() != "›"));
+    }
+
+    // ------------------------------------------------------- step 4c
+
+    fn providers_screen(theme: Theme) -> App {
+        let mut app = quiet(test_app_redesign(theme, Mode::Control));
+        app.clock = Some(1_796_570_030.0);
+        app.set_providers(crate::providers::fixtures::snapshot());
+        app.set_view(View::Providers);
+        app
+    }
+
+    /// Every `@` on screen follows a masked local part (`c***@`).
+    fn assert_masked(text: &str, label: &str) {
+        let chars = text.chars().collect::<Vec<_>>();
+        for (index, character) in chars.iter().enumerate() {
+            if *character == '@' {
+                assert!(
+                    index > 0 && chars[index - 1] == '*',
+                    "{label}: unmasked address near {:?}",
+                    chars[index.saturating_sub(12)..(index + 4).min(chars.len())]
+                        .iter()
+                        .collect::<String>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_unmasked_email_in_any_rendered_buffer() {
+        for theme in Theme::ALL {
+            for (width, height) in [(120, 30), (48, 27)] {
+                let mut app = providers_screen(theme);
+                let buffer =
+                    render_buffer(&mut app, width, height, SessionPreview::Unavailable(None));
+                let text = screen(&buffer);
+                assert_masked(&text, &format!("{theme:?} {width}x{height}"));
+                // The action sheet and the detail too.
+                app.overlay = Overlay::ProviderSheet {
+                    id: "claude:cc9".into(),
+                    selected: 0,
+                };
+                let text = render(app, width, height);
+                assert_masked(&text, &format!("sheet {theme:?} {width}x{height}"));
+            }
+        }
+    }
+
+    #[test]
+    fn redesign_screens_render_providers_wide_and_compact() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            let mut app = providers_screen(theme);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let text = screen(&buffer);
+            let header = row(&buffer, 0);
+            assert!(header.contains("Library   Providers"), "{header}");
+            for needle in [
+                "Claude 9   Codex 1   Local 2",
+                "relay 40s",
+                "qwen-unlocked        17 GB",
+                "OLED cc9 · auto off (LLM Usage) · sync ok",
+                "ACCOUNT",
+                "Claude Code · relay cap 95% per role (AGK) · tunnel ok",
+                "› cc9",
+                "≥95 cap",
+                "reconnect needed",
+                "cooling until",
+                "role missions",
+                "Codex",
+                "Local · Ollama 127.0.0.1:11434 up",
+            ] {
+                assert!(text.contains(needle), "{theme:?}: {needle}\n{text}");
+            }
+            // The detail of cc9 names both sources that disagree.
+            assert!(text.contains("LLM Usage 58% · 62% (differs)"), "{text}");
+            let hint = row(&buffer, 29);
+            assert!(
+                hint.starts_with(" LIST  ↑↓ move   tab group   ⏎ actions   a add"),
+                "{hint}"
+            );
+            assert!(hint.contains("providers read"), "{hint}");
+            // 48x27: the short labels and the compact rows.
+            let mut app = providers_screen(theme);
+            let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+            let text = screen(&buffer);
+            assert!(
+                row(&buffer, 0).starts_with(" agk   Ses   Proj   Lib   Prov"),
+                "{text}"
+            );
+            assert!(text.contains("OLED cc9 · auto off"), "{text}");
+            assert!(text.contains("5h  41% wk  62%"), "{text}");
+            assert!(text.contains("qwen-unlocked"), "{text}");
+            for y in 0..27 {
+                assert!(row(&buffer, y).chars().count() <= 48);
+            }
+        }
+    }
+
+    #[test]
+    fn accent_used_once_for_the_current_oled_sign_in() {
+        let mut app = providers_screen(Theme::AgentikDark);
+        let accent = app.resolved_palette().palette.accent;
+        // Move the selection off cc9 so its marker is not the accent.
+        app.select_index(3);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let snapshot = app.providers.clone().unwrap();
+        let mut accented = Vec::new();
+        for account in snapshot.accounts.iter() {
+            let pattern = format!("  {} ", account.short);
+            let Some(y) = (2..28).find(|y| {
+                row(&buffer, *y).starts_with(&format!(" {pattern}"))
+                    || row(&buffer, *y).starts_with(&format!(" ›{}", &pattern[1..]))
+            }) else {
+                continue;
+            };
+            let x = column_of(&buffer, y, &account.short).unwrap();
+            if buffer[(x, y)].fg == accent {
+                accented.push(account.short.clone());
+            }
+        }
+        assert_eq!(accented, ["cc9"]);
+    }
+
+    #[test]
+    fn stale_tunnel_down_llm_usage_closed_and_sync_drift_have_visible_text() {
+        let mut app = providers_screen(Theme::AgentikDark);
+        let mut snapshot = app.providers.clone().unwrap();
+        snapshot.tunnel_up = Some(false);
+        snapshot.relay_stale = true;
+        snapshot.policy.llm_usage_running = Some(false);
+        snapshot.policy.sync.as_mut().unwrap().in_sync = false;
+        snapshot.policy.sync.as_mut().unwrap().drift = 2;
+        snapshot.quota_ok = Some(false);
+        app.set_providers(snapshot);
+        let text = render(app, 120, 30);
+        for needle in [
+            "relay tunnel down: T3 and Hermes seat routes fail; plain claude unaffected",
+            "AGK relay unreachable: rows kept from the last read",
+            "quota feed down",
+            "LLM Usage closed: auto-switch paused",
+            "sync drift: 2 paths out of sync",
+            "tunnel down",
+        ] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
+        // Before the first read the view says so.
+        let mut empty = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        empty.set_view(View::Providers);
+        assert!(render(empty, 120, 30).contains("Providers not read yet · F5 reads them"));
+    }
+
+    #[test]
+    fn sessions_row_shows_system_provider_account_at_120_and_only_in_pane_header_at_48() {
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        let name = app.current_session().unwrap().name.clone();
+        let mut snapshot = crate::providers::fixtures::snapshot();
+        snapshot.routes.insert(
+            name.clone(),
+            crate::providers::SessionRoute {
+                system: "rmux".into(),
+                provider: "Claude".into(),
+                account: "cc9*".into(),
+            },
+        );
+        app.set_providers(snapshot);
+        let buffer = render_buffer(&mut app, 160, 45, SessionPreview::Unavailable(None));
+        let header = row(&buffer, 2);
+        assert!(header.contains("rmux · cc9*"), "{header}");
+        // The Providers view lists the session with its full cell.
+        app.set_view(View::Providers);
+        let text = render(app, 160, 45);
+        assert!(text.contains("rmux · Claude · cc9*"), "{text}");
+    }
+
+    #[test]
+    fn provider_sheet_lists_valid_actions_and_reasons() {
+        let mut app = providers_screen(Theme::AgentikDark);
+        app.overlay = Overlay::ProviderSheet {
+            id: "claude:cc5".into(),
+            selected: 0,
+        };
+        let text = render(app, 120, 30);
+        for needle in [
+            "cc5 · reconnect needed",
+            "Reconnect on AGK (claude-add-account)",
+            "Reconnect in LLM Usage (OLED)",
+            "Use on OLED",
+            "Studio seat (role default)",
+            "Disconnect · via Discord /accounts",
+            "Copy short id",
+        ] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
     }
 }

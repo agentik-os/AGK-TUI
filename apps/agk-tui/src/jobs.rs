@@ -83,6 +83,12 @@ pub enum JobKind {
         name: String,
         thread_id: String,
     },
+    /// Reads every Providers source (STEP4-SPEC §7.2). Never more than one.
+    LoadProviders,
+    /// A delegated, non-interactive provider command from the whitelist.
+    ProviderCommand {
+        command: crate::providers::ProviderCommand,
+    },
 }
 
 impl JobKind {
@@ -115,7 +121,9 @@ impl JobKind {
             | Self::LoadArchive { .. }
             | Self::MarkSeen { .. }
             | Self::SaveSnapshot { .. }
-            | Self::ClearAnswered { .. } => None,
+            | Self::ClearAnswered { .. }
+            | Self::LoadProviders
+            | Self::ProviderCommand { .. } => None,
         }
     }
 
@@ -134,7 +142,9 @@ impl JobKind {
             | Self::LoadArchive { .. }
             | Self::MarkSeen { .. }
             | Self::SaveSnapshot { .. }
-            | Self::ClearAnswered { .. } => "busy",
+            | Self::ClearAnswered { .. }
+            | Self::LoadProviders
+            | Self::ProviderCommand { .. } => "busy",
         }
     }
 
@@ -155,6 +165,8 @@ impl JobKind {
             Self::MarkSeen { .. } => "Marking seen in",
             Self::SaveSnapshot { .. } => "Saving",
             Self::ClearAnswered { .. } => "Clearing an answered question in",
+            Self::LoadProviders => "Reading",
+            Self::ProviderCommand { .. } => "Running",
         }
     }
 
@@ -165,6 +177,8 @@ impl JobKind {
             Self::LoadLibrary => "the library",
             Self::MarkSeen { .. } | Self::ClearAnswered { .. } => "runtime.db",
             Self::SaveSnapshot { .. } => "the session snapshot",
+            Self::LoadProviders => "the providers",
+            Self::ProviderCommand { .. } => "the provider command",
             _ => "the archive",
         })
     }
@@ -175,6 +189,7 @@ pub enum JobOutcome {
     /// A subprocess: its message, or the error text.
     Done(Result<String, String>),
     Library(Box<LibrarySnapshot>),
+    Providers(Box<crate::providers::ProvidersSnapshot>),
     Archive(Result<Vec<RuntimeRecord>, String>),
     Saved(Result<(), String>),
     /// A seen mark, an answered-question clear or a snapshot save;
@@ -481,6 +496,9 @@ impl Jobs {
             if matches!(job.kind, JobKind::LoadArchive { .. }) {
                 app.archive_loading = false;
             }
+            if matches!(job.kind, JobKind::LoadProviders) {
+                app.providers_loading = false;
+            }
             if let JobKind::SavePreferences { .. } = job.kind
                 && let Some((next, preferences)) = self.pending_save.take()
             {
@@ -519,6 +537,32 @@ pub fn library_request(app: &App, previous: View, forced: bool) -> bool {
     }
     matches!(&app.overlay, Overlay::Palette { query, .. } if !query.trim().is_empty())
         && app.library.is_none()
+}
+
+/// When to read the Providers sources (§7.2): every 30 s while the view
+/// is shown and on F5 there, every 120 s in the background so the session
+/// routes and warnings stay current; the first background read waits for
+/// `providers_first_due`. Never two at once.
+pub fn providers_request(app: &App, now: f64) -> bool {
+    use crate::providers::{HIDDEN_REFRESH_SECS, SHOWN_REFRESH_SECS};
+    if app.providers_loading {
+        return false;
+    }
+    let shown = app.view == View::Providers;
+    if shown && app.providers_forced {
+        return true;
+    }
+    match app.providers_requested_at {
+        None => shown || now >= app.providers_first_due,
+        Some(at) => {
+            let interval = if shown {
+                SHOWN_REFRESH_SECS
+            } else {
+                HIDDEN_REFRESH_SECS
+            };
+            now - at >= interval
+        }
+    }
 }
 
 /// Whether AGK may resize the session's window (§7, `resize_session`).

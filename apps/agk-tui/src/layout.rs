@@ -328,29 +328,43 @@ const HEADER_PREFIX: u16 = 4; // " agk"
 const HEADER_GAP: u16 = 3;
 
 /// Column ranges of the clickable view names in the header. Drawing and the
-/// mouse both use it, so a click always lands on the name it shows.
+/// mouse both use it, so a click always lands on the name it shows. A
+/// compact header uses the short labels (`Ses Proj Lib Prov`, step 4c), and
+/// only the current one when even those do not fit.
 pub fn header_hits(width: u16, view: View, compact: bool) -> Vec<(Range<u16>, TopView)> {
+    let label = |top: TopView| header_label(top, compact);
     let mut hits = Vec::new();
     let mut column = HEADER_PREFIX + HEADER_GAP;
-    if compact {
-        let Some(top) = view.top() else {
-            return hits;
-        };
-        let end = column + top.label().chars().count() as u16;
-        if end <= width {
-            hits.push((column..end, top));
-        }
-        return hits;
-    }
     for top in View::TABS {
-        let end = column + top.label().chars().count() as u16;
+        let end = column + label(top).chars().count() as u16;
         if end > width {
+            hits.clear();
             break;
         }
         hits.push((column..end, top));
         column = end + HEADER_GAP;
     }
+    if hits.is_empty() {
+        hits.clear();
+        let Some(top) = view.top() else {
+            return hits;
+        };
+        let column = HEADER_PREFIX + HEADER_GAP;
+        let end = column + label(top).chars().count() as u16;
+        if end <= width {
+            hits.push((column..end, top));
+        }
+    }
     hits
+}
+
+/// The label a header tab shows.
+pub const fn header_label(top: TopView, compact: bool) -> &'static str {
+    if compact {
+        top.short_label()
+    } else {
+        top.label()
+    }
 }
 
 /// Column ranges of the Library section names (`Agents 1`, …) on the
@@ -484,6 +498,7 @@ mod tests {
                 (7..15, TopView::Sessions),
                 (18..26, TopView::Projects),
                 (29..36, TopView::Library),
+                (39..48, TopView::Providers),
             ]
         );
         // Two-line rows: the click maps through the list offset.
@@ -726,14 +741,25 @@ mod tests {
 
     #[test]
     fn compact_header_hits_only_the_active_name() {
+        // 48 columns: the four short labels fit.
         assert_eq!(
             header_hits(48, View::Mcp, true),
-            vec![(7..14, TopView::Library)]
+            vec![
+                (7..10, TopView::Sessions),
+                (13..17, TopView::Projects),
+                (20..23, TopView::Library),
+                (26..30, TopView::Providers),
+            ]
         );
-        // The Archive belongs to the Sessions tab.
+        // Narrower than the four: only the current one, the Archive in the
+        // Sessions tab.
         assert_eq!(
-            header_hits(48, View::Archive, true),
-            vec![(7..15, TopView::Sessions)]
+            header_hits(28, View::Archive, true),
+            vec![(7..10, TopView::Sessions)]
+        );
+        assert_eq!(
+            header_hits(28, View::Providers, true),
+            vec![(7..11, TopView::Providers)]
         );
     }
 

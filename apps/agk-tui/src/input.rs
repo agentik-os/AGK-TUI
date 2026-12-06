@@ -10,6 +10,7 @@ use crate::{
         SessionTarget, SettingsRow, SettingsState, StateKind, View, matches_query,
         next_needing_you,
     },
+    providers::{self, ProviderAction, ProviderCommand, ProviderGroup},
     theme::{CustomColors, RgbColor, Theme},
 };
 
@@ -70,6 +71,16 @@ pub enum Action {
         name: String,
         thread_id: String,
     },
+    /// A delegated provider command in a visible session (STEP4-SPEC §7.4):
+    /// claude-add-account on AGK, `codex login`/`logout`.
+    ProviderSession {
+        command: ProviderCommand,
+    },
+    /// A delegated provider command without a session (open LLM Usage; the
+    /// switch then the sync, once LLM Usage has `--switch-claude`).
+    ProviderRun {
+        command: ProviderCommand,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,6 +115,10 @@ pub enum PaletteCommand {
     RestoreArchived,
     CopyText(String),
     LaunchWith(SessionKind),
+    /// Providers: an account row by id (opens its action sheet).
+    ProviderRow(String),
+    AddClaudeAccount,
+    OpenLlmUsage,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -330,7 +345,17 @@ fn palette_actions(app: &App) -> Vec<PaletteItem> {
             Some(Cmd::ViewLibrary),
             PaletteCommand::OpenLibrary,
         ),
+        item(
+            "Go to",
+            "Providers",
+            Some(Cmd::ViewProviders),
+            PaletteCommand::Open(View::Providers),
+        ),
     ]);
+    // The Providers actions show in Providers, and for any query.
+    if app.view == View::Providers {
+        items.extend(provider_palette_actions());
+    }
     if app.snapshot.archived_count > 0 {
         items.push(item(
             "Go to",
@@ -396,6 +421,23 @@ fn palette_actions(app: &App) -> Vec<PaletteItem> {
         item("System", "Quit AGK", Some(Cmd::Quit), PaletteCommand::Quit),
     ]);
     items
+}
+
+fn provider_palette_actions() -> [PaletteItem; 2] {
+    [
+        item(
+            "Providers",
+            "Add Claude account…",
+            None,
+            PaletteCommand::AddClaudeAccount,
+        ),
+        item(
+            "Providers",
+            "Open LLM Usage",
+            None,
+            PaletteCommand::OpenLlmUsage,
+        ),
+    ]
 }
 
 /// Every palette row for `query`. Built from memory only; nothing is read.
@@ -500,7 +542,25 @@ fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
         .collect::<Vec<_>>();
     cap("Sessions", sessions, &mut items);
 
+    // Provider accounts by short key (never the full address).
+    let accounts = app
+        .providers
+        .iter()
+        .flat_map(|snapshot| snapshot.accounts.iter())
+        .filter(|row| matches(&[&row.short, row.state.short_word(), "provider account"]))
+        .map(|row| PaletteItem {
+            group: "Providers".to_owned(),
+            label: format!("{} · {}", row.short, row.state.short_word()),
+            hint: row.owner.word(),
+            command: Some(PaletteCommand::ProviderRow(row.id.clone())),
+        })
+        .collect::<Vec<_>>();
+    cap("Providers", accounts, &mut items);
+
     let mut actions = palette_actions(app);
+    if app.view != View::Providers {
+        actions.extend(provider_palette_actions());
+    }
     actions.retain(|item| {
         // The group names the session, so it is left out of the match.
         let haystack = format!("{} {}", item.label, item.hint).to_ascii_lowercase();
@@ -709,6 +769,7 @@ pub fn handle_key_for_layout(
         KeyCode::Char('6') => set_view(app, View::Skills),
         KeyCode::Char('7') => set_view(app, View::Rules),
         KeyCode::Char('8' | ',') => open_settings(app, SettingsRow::Theme, false),
+        KeyCode::Char('p') => set_view(app, View::Providers),
         KeyCode::Char('s') => open_settings(app, SettingsRow::Agents, true),
         KeyCode::Char('?') => {
             app.overlay = Overlay::KeySheet { scroll: 0 };
@@ -733,6 +794,25 @@ pub fn handle_key_for_layout(
             Action::None
         }
         KeyCode::Char('y') if archive || app.view.is_library() => copy_selected_name(app),
+        KeyCode::Char('y') if app.view == View::Providers => {
+            provider_act(app, |row, _| Ok(ProviderAction::Copy(row.short.clone())))
+        }
+        KeyCode::Char('a') if app.view == View::Providers => add_provider_account(app),
+        KeyCode::Char('c') if app.view == View::Providers => {
+            provider_act(app, |row, _| providers::reconnect(row))
+        }
+        KeyCode::Char('d') if app.view == View::Providers => {
+            provider_act(app, |row, _| providers::disconnect(row))
+        }
+        KeyCode::Char('u') if app.view == View::Providers => {
+            provider_act(app, providers::use_on_oled)
+        }
+        KeyCode::Enter if app.view == View::Providers => open_provider_sheet(app),
+        KeyCode::F(5) if app.view == View::Providers => {
+            app.providers_forced = true;
+            app.status = Some("Reading providers…".into());
+            Action::Refresh
+        }
         KeyCode::Char('n') if app.view == View::Os && app.os_conversations.is_some() => {
             let context = app
                 .os_conversations
@@ -778,6 +858,14 @@ pub fn handle_key_for_layout(
         KeyCode::Char('z') if app.view == View::Sessions => toggle_hide_list(app),
         KeyCode::Tab if app.view.is_library() => {
             app.cycle_library_section(true);
+            Action::None
+        }
+        KeyCode::Tab if app.view == View::Providers => {
+            app.cycle_provider_group(true);
+            Action::None
+        }
+        KeyCode::BackTab if app.view == View::Providers => {
+            app.cycle_provider_group(false);
             Action::None
         }
         KeyCode::BackTab if app.view.is_library() => {
@@ -1188,7 +1276,17 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
                 }
             }
         }
+        Overlay::AddClaudeAccount { value } | Overlay::ConfirmDisconnect { value, .. } => {
+            let room = 80usize.saturating_sub(value.chars().count());
+            value.extend(
+                text.trim()
+                    .chars()
+                    .filter(|character| !character.is_whitespace() && !character.is_control())
+                    .take(room),
+            );
+        }
         Overlay::Settings(_)
+        | Overlay::ProviderSheet { .. }
         | Overlay::KeySheet { .. }
         | Overlay::ConfirmClose { .. }
         | Overlay::ConfirmResume { .. }
@@ -1829,6 +1927,123 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             KeyCode::Enter | KeyCode::Char('q' | 'y' | 'Y') => Action::Quit,
             _ => Action::None,
         },
+        Overlay::ProviderSheet { id, selected } => {
+            let items = app
+                .providers
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .account(&id)
+                        .map(|row| providers::sheet(row, &snapshot.policy))
+                })
+                .unwrap_or_default();
+            let last = items.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc => Action::None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.overlay = Overlay::ProviderSheet {
+                        id,
+                        selected: selected.saturating_sub(1),
+                    };
+                    Action::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.overlay = Overlay::ProviderSheet {
+                        id,
+                        selected: (selected + 1).min(last),
+                    };
+                    Action::None
+                }
+                KeyCode::Enter => match items.get(selected) {
+                    Some(item) => match &item.action {
+                        Some(action) => run_provider_action(app, action.clone()),
+                        None => {
+                            app.status = item.reason.clone();
+                            app.overlay = Overlay::ProviderSheet { id, selected };
+                            Action::None
+                        }
+                    },
+                    None => Action::None,
+                },
+                _ => {
+                    app.overlay = Overlay::ProviderSheet { id, selected };
+                    Action::None
+                }
+            }
+        }
+        Overlay::AddClaudeAccount { mut value } => match key.code {
+            KeyCode::Esc => Action::None,
+            KeyCode::Backspace => {
+                value.pop();
+                app.overlay = Overlay::AddClaudeAccount { value };
+                Action::None
+            }
+            KeyCode::Char(character)
+                if printable(key.modifiers)
+                    && !character.is_whitespace()
+                    && value.chars().count() < 80 =>
+            {
+                value.push(character);
+                app.overlay = Overlay::AddClaudeAccount { value };
+                Action::None
+            }
+            KeyCode::Enter => {
+                let email = value.trim().to_ascii_lowercase();
+                let command = ProviderCommand::ClaudeAdd {
+                    email: email.clone(),
+                };
+                match command.argv(std::path::Path::new(&app.home)) {
+                    Ok(_) => {
+                        app.status = Some(format!(
+                            "Adding {} on AGK · open the sign-in link in Dia (Agentik) and paste the code in the pane",
+                            providers::mask_email(&email)
+                        ));
+                        Action::ProviderSession { command }
+                    }
+                    Err(error) => {
+                        app.status = Some(error);
+                        app.overlay = Overlay::AddClaudeAccount { value };
+                        Action::None
+                    }
+                }
+            }
+            _ => {
+                app.overlay = Overlay::AddClaudeAccount { value };
+                Action::None
+            }
+        },
+        Overlay::ConfirmDisconnect { short, mut value } => match key.code {
+            KeyCode::Esc => {
+                app.status = Some(format!("Kept {short}"));
+                Action::None
+            }
+            KeyCode::Backspace => {
+                value.pop();
+                app.overlay = Overlay::ConfirmDisconnect { short, value };
+                Action::None
+            }
+            KeyCode::Char(character) if printable(key.modifiers) && value.chars().count() < 16 => {
+                value.push(character);
+                app.overlay = Overlay::ConfirmDisconnect { short, value };
+                Action::None
+            }
+            KeyCode::Enter if value.trim() == short => {
+                let text = format!("/accounts remove {short}");
+                app.status = Some(format!(
+                    "Copied {text} · removal runs on AGK through the accounts bot in Discord #claude-accounts"
+                ));
+                Action::Copy { text }
+            }
+            KeyCode::Enter => {
+                app.status = Some(format!("Type {short} to confirm"));
+                app.overlay = Overlay::ConfirmDisconnect { short, value };
+                Action::None
+            }
+            _ => {
+                app.overlay = Overlay::ConfirmDisconnect { short, value };
+                Action::None
+            }
+        },
         Overlay::RenameSession { target, mut value } => match key.code {
             KeyCode::Esc => Action::None,
             KeyCode::Backspace => {
@@ -2018,6 +2233,23 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
 fn execute_palette(app: &mut App, command: PaletteCommand) -> Action {
     match command {
         PaletteCommand::Open(view) => set_view(app, view),
+        PaletteCommand::ProviderRow(id) => {
+            app.set_view(View::Providers);
+            app.providers_group = ProviderGroup::All;
+            let found = app.filtered_provider_rows().position(|row| row.id == id);
+            if let Some(index) = found {
+                app.select_index(index);
+            }
+            open_provider_sheet(app)
+        }
+        PaletteCommand::AddClaudeAccount => {
+            app.set_view(View::Providers);
+            app.providers_group = ProviderGroup::Claude;
+            add_provider_account(app)
+        }
+        PaletteCommand::OpenLlmUsage => Action::ProviderRun {
+            command: ProviderCommand::OpenLlmUsage,
+        },
         PaletteCommand::OpenLibrary => {
             app.open_library();
             Action::None
@@ -2109,6 +2341,110 @@ fn kind_for_letter(letter: char) -> Option<SessionKind> {
 fn set_view(app: &mut App, view: View) -> Action {
     app.set_view(view);
     Action::None
+}
+
+/// ⏎ in Providers: the action sheet of the selected account row.
+fn open_provider_sheet(app: &mut App) -> Action {
+    match app.current_provider_row() {
+        Some(row) => {
+            app.overlay = Overlay::ProviderSheet {
+                id: row.id.clone(),
+                selected: 0,
+            };
+        }
+        None => {
+            app.status = Some(if app.providers.is_none() {
+                "Providers not read yet · F5 reads them".into()
+            } else {
+                "No account in this group · Tab changes group".into()
+            });
+        }
+    }
+    Action::None
+}
+
+/// `a` in Providers: add to the group's provider (Claude: an address for
+/// claude-add-account on AGK; Codex: `codex login`).
+fn add_provider_account(app: &mut App) -> Action {
+    match app.providers_group {
+        ProviderGroup::All | ProviderGroup::Claude => {
+            app.overlay = Overlay::AddClaudeAccount {
+                value: String::new(),
+            };
+            Action::None
+        }
+        ProviderGroup::Codex => {
+            run_provider_action(app, ProviderAction::Session(ProviderCommand::CodexLogin))
+        }
+        group => {
+            app.status = Some(format!(
+                "{} has no accounts to add · Settings › Agents sets providers up",
+                group.label()
+            ));
+            Action::None
+        }
+    }
+}
+
+/// A row key (`c`, `d`, `u`, `y`): the rule says what to do or why not.
+fn provider_act(
+    app: &mut App,
+    rule: impl Fn(&providers::AccountRow, &providers::Policy) -> Result<ProviderAction, String>,
+) -> Action {
+    let Some(snapshot) = app.providers.as_ref() else {
+        app.status = Some("Providers not read yet · F5 reads them".into());
+        return Action::None;
+    };
+    let Some(row) = app.current_provider_row() else {
+        app.status = Some("No account selected".into());
+        return Action::None;
+    };
+    match rule(row, &snapshot.policy) {
+        Ok(action) => run_provider_action(app, action),
+        Err(reason) => {
+            app.status = Some(reason);
+            Action::None
+        }
+    }
+}
+
+/// Turns a sheet or key action into what the event loop runs.
+fn run_provider_action(app: &mut App, action: ProviderAction) -> Action {
+    match action {
+        ProviderAction::Session(command) => {
+            app.status = Some(match &command {
+                ProviderCommand::ClaudeReconnect { short, .. } => format!(
+                    "Reconnecting {short} on AGK · open the sign-in link in Dia (Agentik) and paste the code in the pane"
+                ),
+                ProviderCommand::CodexLogin => "Starting codex login in a session…".into(),
+                ProviderCommand::CodexLogout => "Starting codex logout in a session…".into(),
+                _ => "Starting…".into(),
+            });
+            Action::ProviderSession { command }
+        }
+        ProviderAction::Run(command) => {
+            if command == ProviderCommand::OpenLlmUsage {
+                app.status =
+                    Some("Opening LLM Usage · pick the account, then Use in Claude Code".into());
+            }
+            Action::ProviderRun { command }
+        }
+        ProviderAction::Disconnect { short } => {
+            app.overlay = Overlay::ConfirmDisconnect {
+                short,
+                value: String::new(),
+            };
+            Action::None
+        }
+        ProviderAction::Copy(text) => {
+            app.status = Some(format!("Copied {text}"));
+            Action::Copy { text }
+        }
+        ProviderAction::Say(text) => {
+            app.status = Some(text);
+            Action::None
+        }
+    }
 }
 
 fn toggle_preview(app: &mut App) -> Action {
@@ -3084,15 +3420,17 @@ mod tests {
             Action::EnterTerminal
         );
 
-        // Left and right walk the three header views.
+        // Left and right walk the four header views (Providers last).
         handle_key(&mut app, key(KeyCode::Right), true);
         assert_eq!(app.view, View::Projects);
         assert_eq!(app.focus, Focus::List);
 
         app.set_view(View::Sessions);
         handle_key(&mut app, key(KeyCode::Left), true);
-        assert_eq!(app.view, View::Agents);
+        assert_eq!(app.view, View::Providers);
         assert_eq!(app.focus, Focus::List);
+        handle_key(&mut app, key(KeyCode::Left), true);
+        assert_eq!(app.view, View::Agents);
 
         // In the Settings overlay they change the value instead.
         open_settings(&mut app, SettingsRow::Theme, false);
@@ -3773,6 +4111,7 @@ mod tests {
                         Cmd::ViewSessions => app.view == View::Sessions,
                         Cmd::ViewProjects => app.view == View::Projects,
                         Cmd::ViewLibrary => app.view.is_library(),
+                        Cmd::ViewProviders => app.view == View::Providers,
                         Cmd::ViewSection => app.view.is_library() && app.view != View::Agents,
                         Cmd::PrevNextView => app.view != before_view,
                         Cmd::Settings => {
@@ -4500,5 +4839,318 @@ mod tests {
         state.settle_folder();
         state.step_folder(true);
         assert_eq!(chosen(&state), "/home/a/Projects/agk");
+    }
+
+    // ------------------------------------------------------- step 4c
+
+    fn providers_app() -> App {
+        let mut app = app();
+        app.home = "/home/test".into();
+        app.set_providers(crate::providers::fixtures::snapshot());
+        app.set_view(View::Providers);
+        app
+    }
+
+    fn select_row(app: &mut App, id: &str) {
+        let index = app
+            .filtered_provider_rows()
+            .position(|row| row.id == id)
+            .unwrap_or_else(|| panic!("{id}"));
+        app.select_index(index);
+    }
+
+    #[test]
+    fn p_opens_providers_and_ctrl_p_still_opens_the_palette() {
+        let mut app = app();
+        app.set_providers(crate::providers::fixtures::snapshot());
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('p')), true),
+            Action::None
+        );
+        assert_eq!(app.view, View::Providers);
+        let control_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        handle_key(&mut app, control_p, true);
+        assert!(matches!(app.overlay, Overlay::Palette { .. }));
+        // The palette offers the view, and the Providers actions there.
+        let items = palette_items(&app, "");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "Providers" && item.hint == "p")
+        );
+        assert!(items.iter().any(|item| item.label == "Add Claude account…"));
+        // An account is found by its short key, never by its address.
+        let found = palette_items(&app, "cc12");
+        let row = found
+            .iter()
+            .find(|item| item.group == "Providers")
+            .expect("cc12 is listed");
+        assert_eq!(
+            row.command,
+            Some(PaletteCommand::ProviderRow("claude:cc12".into()))
+        );
+        assert!(
+            palette_items(&app, "agentik-os.com")
+                .iter()
+                .all(|item| item.group != "Providers")
+        );
+    }
+
+    #[test]
+    fn providers_tab_cycles_groups_and_selection_follows_account_id_across_refresh() {
+        let mut app = providers_app();
+        assert_eq!(app.providers_group, ProviderGroup::All);
+        handle_key(&mut app, key(KeyCode::Tab), true);
+        assert_eq!(app.providers_group, ProviderGroup::Claude);
+        assert!(
+            app.filtered_provider_rows()
+                .all(|row| row.kind == crate::providers::AccountKind::Claude)
+        );
+        handle_key(&mut app, key(KeyCode::Tab), true);
+        assert_eq!(app.providers_group, ProviderGroup::Codex);
+        assert_eq!(app.visible_len(), 1);
+        handle_key(&mut app, key(KeyCode::BackTab), true);
+        assert_eq!(app.providers_group, ProviderGroup::Claude);
+        select_row(&mut app, "claude:cc4");
+        // A refresh that moves rows keeps the same account selected.
+        let mut next = crate::providers::fixtures::snapshot();
+        next.accounts.reverse();
+        app.set_providers(next);
+        assert_eq!(app.current_provider_row().unwrap().id, "claude:cc4");
+        // The arrows move it.
+        handle_key(&mut app, key(KeyCode::Down), true);
+        assert_ne!(app.current_provider_row().unwrap().id, "claude:cc4");
+    }
+
+    #[test]
+    fn providers_r_keeps_the_title_meaning_status() {
+        let mut app = providers_app();
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('r')), true),
+            Action::None
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("r sets a session title · F5 rescans")
+        );
+        assert_eq!(app.overlay, Overlay::None);
+        // F5 asks for a forced read.
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::F(5)), true),
+            Action::Refresh
+        );
+        assert!(app.providers_forced);
+    }
+
+    #[test]
+    fn disconnect_requires_typing_the_short_key_and_refuses_x_and_the_live_sign_in() {
+        let mut app = providers_app();
+        for refused in ["claude:x", "claude:cc9"] {
+            select_row(&mut app, refused);
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::Char('d')), true),
+                Action::None
+            );
+            assert_eq!(app.overlay, Overlay::None, "{refused}");
+            assert!(app.status.is_some());
+        }
+        select_row(&mut app, "claude:cc12");
+        handle_key(&mut app, key(KeyCode::Char('d')), true);
+        assert!(matches!(app.overlay, Overlay::ConfirmDisconnect { .. }));
+        // Enter before typing the key does nothing.
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some("Type cc12 to confirm"));
+        for character in "cc1".chars() {
+            handle_key(&mut app, key(KeyCode::Char(character)), true);
+        }
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        handle_key(&mut app, key(KeyCode::Char('2')), true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::Copy {
+                text: "/accounts remove cc12".into()
+            }
+        );
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("Discord #claude-accounts")
+        );
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn use_on_oled_is_refused_for_studio_role_seats_with_a_reason() {
+        let mut app = providers_app();
+        select_row(&mut app, "claude:cc12");
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('u')), true),
+            Action::None
+        );
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("Studio seat (role missions)"),
+            "{:?}",
+            app.status
+        );
+        // An OLED LLM Usage account outside the Studio roles: LLM Usage
+        // opens (no --switch-claude in the fixture).
+        select_row(&mut app, "claude:cc20");
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('u')), true),
+            Action::ProviderRun {
+                command: ProviderCommand::OpenLlmUsage
+            }
+        );
+    }
+
+    #[test]
+    fn add_account_accepts_only_pool_addresses_and_starts_a_visible_session() {
+        let mut app = providers_app();
+        handle_key(&mut app, key(KeyCode::Char('a')), true);
+        assert!(matches!(app.overlay, Overlay::AddClaudeAccount { .. }));
+        handle_paste(&mut app, "someone@gmail.com");
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert!(matches!(app.overlay, Overlay::AddClaudeAccount { .. }));
+        assert!(app.status.as_deref().unwrap().contains("agentik-os.com"));
+        app.overlay = Overlay::AddClaudeAccount {
+            value: String::new(),
+        };
+        handle_paste(&mut app, " cc13@agentik-os.com\n");
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::ProviderSession {
+                command: ProviderCommand::ClaudeAdd {
+                    email: "cc13@agentik-os.com".into()
+                }
+            }
+        );
+        // The status masks the address.
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("c***@agentik-os.com")
+        );
+        // In the Codex group, `a` is a codex login session.
+        app.providers_group = ProviderGroup::Codex;
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('a')), true),
+            Action::ProviderSession {
+                command: ProviderCommand::CodexLogin
+            }
+        );
+    }
+
+    #[test]
+    fn enter_opens_the_action_sheet_with_reasons() {
+        let mut app = providers_app();
+        select_row(&mut app, "claude:cc5");
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(
+            app.overlay,
+            Overlay::ProviderSheet {
+                id: "claude:cc5".into(),
+                selected: 0
+            }
+        );
+        // ⏎ on the first item: the reconnect session.
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::ProviderSession {
+                command: ProviderCommand::ClaudeReconnect { .. }
+            }
+        ));
+        // A disabled item says why and keeps the sheet.
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        handle_key(&mut app, key(KeyCode::Down), true);
+        handle_key(&mut app, key(KeyCode::Down), true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert!(app.status.as_deref().unwrap().contains("Studio seat"));
+        assert!(matches!(app.overlay, Overlay::ProviderSheet { .. }));
+        assert_eq!(handle_key(&mut app, key(KeyCode::Esc), true), Action::None);
+        assert_eq!(app.overlay, Overlay::None);
+        // `c` on the Codex row logs in again; `y` copies the short id.
+        select_row(&mut app, "codex");
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('c')), true),
+            Action::ProviderSession {
+                command: ProviderCommand::CodexLogin
+            }
+        );
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('y')), true),
+            Action::Copy {
+                text: "codex".into()
+            }
+        );
+    }
+
+    #[test]
+    fn providers_keymap_matches_dispatch() {
+        let mut checked = 0;
+        for binding in keymap::KEYMAP
+            .iter()
+            .filter(|binding| binding.ctx & keymap::PROVIDERS != 0)
+        {
+            for sequence in keymap::parse_keys(binding.keys) {
+                let mut app = providers_app();
+                select_row(&mut app, "claude:cc5");
+                if binding.cmd == Cmd::Back {
+                    app.query = "moon".into();
+                }
+                let before = (app.selected, app.providers_group);
+                let mut action = Action::None;
+                for key in &sequence {
+                    action = handle_key(&mut app, *key, true);
+                }
+                let ok = match binding.cmd {
+                    Cmd::Select => app.selected != before.0,
+                    Cmd::NextGroup => app.providers_group != before.1,
+                    Cmd::Open => matches!(app.overlay, Overlay::ProviderSheet { .. }),
+                    Cmd::AddAccount => matches!(app.overlay, Overlay::AddClaudeAccount { .. }),
+                    Cmd::Reconnect => matches!(action, Action::ProviderSession { .. }),
+                    Cmd::Disconnect => matches!(app.overlay, Overlay::ConfirmDisconnect { .. }),
+                    Cmd::UseOnOled => app
+                        .status
+                        .as_deref()
+                        .is_some_and(|status| status.contains("Studio seat")),
+                    Cmd::Copy => matches!(action, Action::Copy { .. }),
+                    Cmd::Rescan => action == Action::Refresh,
+                    Cmd::Filter => matches!(app.overlay, Overlay::Search { .. }),
+                    Cmd::Palette => matches!(app.overlay, Overlay::Palette { .. }),
+                    Cmd::Back => app.query.is_empty(),
+                    Cmd::Quit => action == Action::Quit,
+                    Cmd::ViewSessions => app.view == View::Sessions,
+                    Cmd::ViewProjects => app.view == View::Projects,
+                    Cmd::ViewLibrary => app.view.is_library(),
+                    Cmd::ViewProviders => app.view == View::Providers,
+                    Cmd::PrevNextView => app.view != View::Providers,
+                    _ => true,
+                };
+                assert!(
+                    ok,
+                    "{:?} {:?}: {action:?} {:?}",
+                    binding.cmd, binding.keys, app.overlay
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 12, "only {checked}");
     }
 }
