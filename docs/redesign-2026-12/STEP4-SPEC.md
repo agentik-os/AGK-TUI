@@ -185,7 +185,7 @@ AGK is a viewer and a launcher here, never a second account manager. It never wr
 | Ollama | `GET 127.0.0.1:11434/api/tags`, 1 s | model names and sizes |
 | Codex | `codex login status` (5 s) when `codex` is on PATH, exit code and `logged in` only; never `~/.codex/auth.json` | signed in or out |
 | Tunnel | TCP connect to 127.0.0.1:8790, then close; no byte is sent (an HTTP request there would reach api.anthropic.com) | up or down |
-| Processes | `rmux list-panes -a -F '#{session_name}\t#{pane_pid}'`, `ps -A -o pid=,ppid=,comm=` for the provider descendant, `ps -E -ww -o pid=,command=` | only `ANTHROPIC_BASE_URL`, as a route word; the rest of the line is dropped where it is read |
+| Processes | `rmux list-panes -a -F '#{session_name}\t#{pane_pid}'`, `ps -A -o pid=,ppid=,comm=` for the provider process (the pane process itself when the provider is the pane command, as AGK and RMUX start `claude`, else its first provider descendant), `ps -E -ww -o pid=,command=` | only `ANTHROPIC_BASE_URL`, as a route word; the rest of the line is dropped where it is read |
 
 `AGK_PROVIDERS_OFFLINE=1` keeps every network and command read off (sandbox click-throughs); `AGK_PROVIDER_SSH=off` (or another host) changes the probe target. A route word is `seat cc9`, `role hermes`, `relay`, `ollama local`, `nous` or a masked host: a URL is never kept.
 
@@ -230,7 +230,7 @@ System: `rmux` for AGK and external sessions, `Hermes` for Hermes and Unlock, `T
 
 ### 7.7 Policy shown, never run (#205)
 
-`OLED cc9 · auto off (LLM Usage) · sync ok` on the group row: LLM Usage rollover (`auto 85/95 on`, `auto off` while its settings.json is absent, `LLM Usage closed: auto-switch paused`), the relay cap per role from the probe, agk-provider-sync's state. Banners: tunnel down, relay unreachable, quota feed down, LLM Usage closed, sync drift (#194).
+`OLED cc9 · auto off (LLM Usage) · sync ok` on the group row: LLM Usage rollover (`auto 85/95 on`, `auto off` while its settings.json is absent or its rollover is off, whether LLM Usage runs or not; `LLM Usage closed: auto-switch paused` only when the rollover is on and LLM Usage is closed), the relay cap per role from the probe, agk-provider-sync's state. Banners: tunnel down, relay unreachable, quota feed down, LLM Usage closed (rollover on), sync drift (#194). On the last account the list scrolls on to its end, so the Hermes and other lines, the consumers and the Sessions routes are reachable on a short terminal; in the action sheet a long reason is cut before the item it explains (#196, #204).
 
 ### 7.8 Theme (#206)
 

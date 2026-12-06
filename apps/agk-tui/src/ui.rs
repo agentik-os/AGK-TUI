@@ -1680,7 +1680,7 @@ fn provider_row_line(
             spans.push(Span::styled(pad(&row.masked, 22), muted(colors)));
         }
         spans.extend([
-            Span::styled(pad(&row.state.word(now), 19), state),
+            Span::styled(pad(&row.state.word(now), 20), state),
             Span::styled(pad_left(&pct(row.h5()), 5), text(colors)),
             Span::styled(pad_left(&pct(row.week()), 7), text(colors)),
             Span::raw("   "),
@@ -1700,7 +1700,7 @@ fn provider_row_line(
         spans.push(Span::styled(row.masked.clone(), muted(colors)));
     } else if width >= 64 {
         spans.extend([
-            Span::styled(pad(&row.state.word(now), 19), state),
+            Span::styled(pad(&row.state.word(now), 20), state),
             Span::styled(pad_left(&pct(row.h5()), 5), text(colors)),
             Span::styled(pad_left(&pct(row.week()), 7), text(colors)),
             Span::raw("   "),
@@ -1852,7 +1852,7 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         let header = format!(
             "   {}{}{}{}   {}{}{}",
             pad("ACCOUNT", 29),
-            pad("STATE", 19),
+            pad("STATE", 20),
             pad_left("5H", 5),
             pad_left("WEEK", 7),
             pad("OWNER", 18),
@@ -2011,7 +2011,15 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         .iter()
         .position(|(_, index)| *index == Some(app.selected))
         .unwrap_or(0);
-    let first = selected_line.saturating_sub(room.saturating_sub(1));
+    let mut first = selected_line.saturating_sub(room.saturating_sub(1));
+    // On the last account the list scrolls on to its end, so the lines
+    // below the accounts (Hermes and the others, the consumers and the
+    // Sessions routes) are reachable however short the terminal is.
+    if lines.iter().rposition(|(_, index)| index.is_some()) == Some(selected_line) {
+        first = first
+            .max(lines.len().saturating_sub(room))
+            .min(selected_line);
+    }
     for (line, index) in lines.into_iter().skip(first).take(room) {
         frame.render_widget(Paragraph::new(line), Rect::new(area.x, y, area.width, 1));
         if let Some(index) = index {
@@ -4605,7 +4613,12 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
                 .buffer_mut()
                 .set_style(overlay_row_rect(&geometry, offset), base);
         }
-        draw_split_row(frame, rect, row.left, row.right, base);
+        // The label keeps up to half the row when both do not fit: a long
+        // reason (a Providers sheet at 48 columns) never hides its item.
+        let width = usize::from(rect.width);
+        let left_floor = spans_width(&row.left).min(width / 2);
+        let right = fit_spans(row.right, width.saturating_sub(left_floor + 1));
+        draw_split_row(frame, rect, row.left, right, base);
         if selected {
             frame
                 .buffer_mut()
@@ -8597,6 +8610,7 @@ mod tests {
         let mut snapshot = app.providers.clone().unwrap();
         snapshot.tunnel_up = Some(false);
         snapshot.relay_stale = true;
+        snapshot.policy.rollover = true;
         snapshot.policy.llm_usage_running = Some(false);
         snapshot.policy.sync.as_mut().unwrap().in_sync = false;
         snapshot.policy.sync.as_mut().unwrap().drift = 2;
@@ -8643,6 +8657,44 @@ mod tests {
     }
 
     #[test]
+    fn last_account_scrolls_the_providers_list_to_the_sessions_routes() {
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        let name = app.current_session().unwrap().name.clone();
+        let mut snapshot = crate::providers::fixtures::snapshot();
+        snapshot.routes.insert(
+            name,
+            crate::providers::SessionRoute {
+                system: "rmux".into(),
+                provider: "Claude".into(),
+                account: "seat cc12".into(),
+            },
+        );
+        app.set_providers(snapshot);
+        app.set_view(View::Providers);
+        let last = app.providers.as_ref().unwrap().accounts.len() - 1;
+        // 80x24: the accounts alone fill the list.
+        let text = screen(&render_buffer(
+            &mut app,
+            80,
+            24,
+            SessionPreview::Unavailable(None),
+        ));
+        assert!(!text.contains("rmux · Claude · seat cc12"), "{text}");
+        app.select_index(last);
+        let text = screen(&render_buffer(
+            &mut app,
+            80,
+            24,
+            SessionPreview::Unavailable(None),
+        ));
+        assert!(text.contains("rmux · Claude · seat cc12"), "{text}");
+        assert!(
+            text.contains(" › "),
+            "the selection stays on screen\n{text}"
+        );
+    }
+
+    #[test]
     fn provider_sheet_lists_valid_actions_and_reasons() {
         let mut app = providers_screen(Theme::AgentikDark);
         app.overlay = Overlay::ProviderSheet {
@@ -8658,6 +8710,21 @@ mod tests {
             "Studio seat (role default)",
             "Disconnect · via Discord /accounts",
             "Copy short id",
+        ] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
+        // 48 columns: a long reason is cut, never the item it explains.
+        let mut app = providers_screen(Theme::AgentikDark);
+        app.overlay = Overlay::ProviderSheet {
+            id: "claude:cc9".into(),
+            selected: 0,
+        };
+        let text = render(app, 48, 27);
+        for needle in [
+            " Reconnect on",
+            " Use on OLED",
+            " Disconnect",
+            " Copy short id",
         ] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }

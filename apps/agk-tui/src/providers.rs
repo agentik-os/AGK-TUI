@@ -499,11 +499,13 @@ pub struct Policy {
 impl Policy {
     /// `auto 85/95 on (LLM Usage)`, `auto off`, `LLM Usage closed`.
     pub fn auto_words(&self) -> String {
-        if self.llm_usage_running == Some(false) {
-            return "LLM Usage closed: auto-switch paused".into();
-        }
+        // Closed only pauses a rollover that is on; an off rollover stays
+        // "off" whether LLM Usage runs or not.
         if !self.rollover {
             return "auto off (LLM Usage)".into();
+        }
+        if self.llm_usage_running == Some(false) {
+            return "LLM Usage closed: auto-switch paused".into();
         }
         let near = self.rollover_threshold.unwrap_or(NEAR_PCT);
         format!("auto {near:.0}/95 on (LLM Usage)")
@@ -612,7 +614,7 @@ impl ProvidersSnapshot {
         if self.quota_ok == Some(false) {
             out.push("quota feed down: relay data still shown".into());
         }
-        if self.policy.llm_usage_running == Some(false) {
+        if self.policy.rollover && self.policy.llm_usage_running == Some(false) {
             out.push("LLM Usage closed: auto-switch paused".into());
         }
         if let Some(sync) = &self.policy.sync
@@ -2145,6 +2147,39 @@ pub fn switch_cli_available(binary: &Path) -> bool {
     found
 }
 
+fn provider_process(comm: &str) -> bool {
+    let base = comm.rsplit('/').next().unwrap_or(comm);
+    matches!(base, "claude" | "hermes" | "node")
+        || (base.chars().next().is_some_and(|c| c.is_ascii_digit()) && base.contains('.'))
+}
+
+/// The provider process of a pane: the pane process itself when the
+/// provider is the pane command (how AGK and RMUX start `claude`), else
+/// the first provider process below it (a shell that ran `claude`).
+fn provider_pid(
+    root: u32,
+    comms: &HashMap<u32, String>,
+    children: &HashMap<u32, Vec<u32>>,
+) -> Option<u32> {
+    if comms.get(&root).is_some_and(|comm| provider_process(comm)) {
+        return Some(root);
+    }
+    let mut queue = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(pid) = queue.pop() {
+        if !seen.insert(pid) || seen.len() > 256 {
+            continue;
+        }
+        for child in children.get(&pid).into_iter().flatten() {
+            if comms.get(child).is_some_and(|comm| provider_process(comm)) {
+                return Some(*child);
+            }
+            queue.push(*child);
+        }
+    }
+    None
+}
+
 /// Session name -> provider process route, from `rmux list-panes` pane
 /// pids and two `ps` calls. Only `ANTHROPIC_BASE_URL` is kept.
 fn process_routes(sessions: &[SessionProbe]) -> HashMap<String, Option<String>> {
@@ -2197,7 +2232,8 @@ fn process_routes(sessions: &[SessionProbe]) -> HashMap<String, Option<String>> 
     ) else {
         return out;
     };
-    let mut children: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    let mut comms: HashMap<u32, String> = HashMap::new();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for line in table.lines() {
         let mut fields = line.split_whitespace();
         let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
@@ -2205,34 +2241,16 @@ fn process_routes(sessions: &[SessionProbe]) -> HashMap<String, Option<String>> 
         };
         let comm = fields.collect::<Vec<_>>().join(" ");
         if let (Ok(pid), Ok(ppid)) = (pid.parse(), ppid.parse()) {
-            children.entry(ppid).or_default().push((pid, comm));
+            children.entry(ppid).or_default().push(pid);
+            comms.insert(pid, comm);
         }
     }
-    let provider_process = |comm: &str| {
-        let base = comm.rsplit('/').next().unwrap_or(comm);
-        matches!(base, "claude" | "hermes" | "node")
-            || (base.chars().next().is_some_and(|c| c.is_ascii_digit()) && base.contains('.'))
-    };
     let mut targets: Vec<(String, u32)> = Vec::new();
     for probe in wanted {
         let Some(root) = pane_pids.get(probe.rmux_session.as_str()) else {
             continue;
         };
-        let mut queue = vec![*root];
-        let mut seen = HashSet::new();
-        let mut found = None;
-        while let Some(pid) = queue.pop() {
-            if !seen.insert(pid) || seen.len() > 256 {
-                continue;
-            }
-            for (child, comm) in children.get(&pid).into_iter().flatten() {
-                if found.is_none() && provider_process(comm) {
-                    found = Some(*child);
-                }
-                queue.push(*child);
-            }
-        }
-        if let Some(pid) = found {
+        if let Some(pid) = provider_pid(*root, &comms, &children) {
             targets.push((probe.name.clone(), pid));
         }
     }
@@ -2748,6 +2766,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_pid_is_the_pane_process_itself_or_the_first_provider_below_it() {
+        let comms = HashMap::from([
+            (10, "/Users/u/.local/bin/claude".to_owned()),
+            (20, "-zsh".to_owned()),
+            (21, "/opt/homebrew/bin/git".to_owned()),
+            (22, "2.1.9".to_owned()),
+            (30, "/bin/zsh".to_owned()),
+        ]);
+        let children = HashMap::from([(20, vec![21, 22])]);
+        // `claude` as the pane command: the pane pid is the provider.
+        assert_eq!(provider_pid(10, &comms, &children), Some(10));
+        // A shell that ran claude: the versioned binary below it.
+        assert_eq!(provider_pid(20, &comms, &children), Some(22));
+        // A bare shell: none.
+        assert_eq!(provider_pid(30, &comms, &children), None);
+    }
+
+    #[test]
     fn route_from_env_extracts_only_anthropic_base_url_and_drops_the_rest() {
         let line = "/usr/local/bin/claude --resume OPENAI_API_KEY=sk-live-SECRET \
                     ANTHROPIC_BASE_URL=http://127.0.0.1:8790/seat/cc7@agentik-os.com \
@@ -2873,8 +2909,19 @@ mod tests {
         );
         let snapshot = merge(inputs(), None, &[]);
         assert_eq!(snapshot.policy.auto_words(), "auto off (LLM Usage)");
+        // Closed with the rollover off: still off, no "paused" banner.
         let mut closed = inputs();
         closed.llm_usage_running = Some(false);
+        let snapshot = merge(closed.clone(), None, &[]);
+        assert_eq!(snapshot.policy.auto_words(), "auto off (LLM Usage)");
+        assert!(
+            !snapshot
+                .banners()
+                .iter()
+                .any(|banner| banner.contains("paused"))
+        );
+        // Closed with the rollover on: paused.
+        closed.llm_usage.as_mut().unwrap().rollover = true;
         let snapshot = merge(closed, None, &[]);
         assert_eq!(
             snapshot.policy.auto_words(),
