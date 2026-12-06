@@ -291,6 +291,12 @@ fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
             }
             Err(error) => app.status = Some(format!("Session title failed: {error}")),
         },
+        (JobKind::OpenExternal { name, .. }, JobOutcome::Done(result)) => {
+            app.status = Some(match result {
+                Ok(message) => message,
+                Err(error) => format!("Could not open {name} in T3: {error}"),
+            });
+        }
         (JobKind::SendPrompt { name, .. }, JobOutcome::Done(result)) => {
             app.status = Some(match result {
                 Ok(_) => format!("Sent the first prompt to {name}"),
@@ -347,6 +353,12 @@ fn run_job(kind: &JobKind, registry: &RegistryClient) -> JobOutcome {
                 Err("the pane did not accept the paste".into())
             })
         }
+        JobKind::OpenExternal { thread_id, .. } => done(open_t3_thread(
+            &registry.paths,
+            thread_id,
+            under_ssh(),
+            &system_open,
+        )),
         JobKind::LoadLibrary => JobOutcome::Library(Box::new(registry.load_library())),
         JobKind::LoadArchive { .. } => JobOutcome::Archive(
             registry
@@ -1730,8 +1742,56 @@ fn action_session(action: &Action) -> Option<&str> {
         | Action::RenameSession { target, .. }
         | Action::SetTitle { target, .. }
         | Action::CloseSession { target } => Some(&target.name),
+        Action::OpenExternal { name, .. } => Some(name),
         _ => None,
     }
+}
+
+/// True for a row with no RMUX session behind it: read from another app's
+/// store and not live.
+fn preview_is_external(runtime: &data::RuntimeRecord) -> bool {
+    !runtime.live && runtime.source.store_only()
+}
+
+/// True when AGK runs over SSH: nothing is opened on the remote Mac.
+fn under_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+}
+
+/// `/usr/bin/open <url>`: the default browser shows the thread. The error
+/// never repeats the link.
+fn system_open(url: &str) -> Result<()> {
+    let status = Command::new("/usr/bin/open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| anyhow::anyhow!("/usr/bin/open could not start"))?;
+    if !status.success() {
+        anyhow::bail!("/usr/bin/open failed ({status})");
+    }
+    Ok(())
+}
+
+/// Opens a T3 thread in T3 (STEP4-SPEC §6.3). The link (T3S_URL, the
+/// environment id and the thread id) is built here, inside the job, and is
+/// never returned, stored in the snapshot cache or shown: the status line
+/// only says what happened. Over SSH nothing is spawned.
+fn open_t3_thread(
+    paths: &data::RegistryPaths,
+    thread_id: &str,
+    ssh: bool,
+    opener: &dyn Fn(&str) -> Result<()>,
+) -> Result<String> {
+    if ssh {
+        return Ok("T3 threads open on the Mac that runs T3; nothing opened over SSH".into());
+    }
+    let url = data::sources::t3_open_url(&paths.t3_env_file, &paths.t3_environment_id, thread_id);
+    opener(&url)?;
+    Ok("Opened in T3".into())
 }
 
 /// Turns an action into its job: status, pending word and placeholder now,
@@ -1772,6 +1832,10 @@ fn action_job(app: &mut App, jobs: &mut Jobs, action: Action) -> Option<JobKind>
             app.mark_pending(&session, "starting");
             app.status = Some(format!("Opening {session}…"));
             JobKind::OpenAgent { id, session }
+        }
+        Action::OpenExternal { name, thread_id } => {
+            app.status = Some(format!("Opening {name} in T3…"));
+            JobKind::OpenExternal { name, thread_id }
         }
         Action::ResumeConversation { target } => {
             app.mark_pending(&target.name, "starting");
@@ -2192,6 +2256,19 @@ async fn refresh_preview(
         cache.captured = None;
         cache.error = None;
         cache.state = PreviewState::CurrentSession;
+        return;
+    }
+    // A row read from another app's store (a T3 thread, a Hermes chat or
+    // CLI session, a Pi session) has no RMUX session: no RMUX call is made
+    // and the pane shows its placeholder line (STEP4-SPEC §6.5).
+    if preview_is_external(runtime) {
+        cache.invalidate_handle();
+        cache.pane = None;
+        cache.history = None;
+        cache.captured = None;
+        cache.error = None;
+        cache.capture_error = None;
+        cache.state = PreviewState::Unavailable;
         return;
     }
 
@@ -4176,6 +4253,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            external: None,
             source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
@@ -6750,6 +6828,82 @@ mod tests {
         assert_eq!(app.selected, 5);
         let outcome = handle_mouse(&mut app, click(5, 2 + 2), size);
         assert_eq!(outcome.key, Some(enter_key()));
+    }
+
+    /// STEP4-SPEC §6.3: the T3 link is built inside the job and never
+    /// reaches the status line; over SSH nothing is spawned.
+    #[test]
+    fn open_external_builds_the_link_in_the_job_only() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = data::RegistryPaths::for_home(home.path(), home.path(), home.path());
+        std::fs::create_dir_all(paths.t3_env_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.t3_env_file, "T3S_URL=https://t3.host.test\n").unwrap();
+        std::fs::create_dir_all(paths.t3_environment_id.parent().unwrap()).unwrap();
+        std::fs::write(&paths.t3_environment_id, "env-9\n").unwrap();
+        let opened = std::cell::RefCell::new(Vec::new());
+        let opener = |url: &str| -> Result<()> {
+            opened.borrow_mut().push(url.to_owned());
+            Ok(())
+        };
+        let message = open_t3_thread(&paths, "mcp:abc", true, &opener).unwrap();
+        assert!(opened.borrow().is_empty(), "nothing spawned over SSH");
+        assert!(
+            !message.contains("http") && !message.contains("env-9"),
+            "{message}"
+        );
+        let message = open_t3_thread(&paths, "mcp:abc", false, &opener).unwrap();
+        assert_eq!(message, "Opened in T3");
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://t3.host.test/env-9/mcp%3Aabc"]
+        );
+
+        // The action queues the job and the status names the row only.
+        let mut app = App::new(Preferences::default());
+        let mut jobs = test_jobs();
+        let kind = action_job(
+            &mut app,
+            &mut jobs,
+            input::Action::OpenExternal {
+                name: "operator-t3-x".into(),
+                thread_id: "mcp:abc".into(),
+            },
+        )
+        .expect("queued");
+        assert_eq!(
+            kind,
+            JobKind::OpenExternal {
+                name: "operator-t3-x".into(),
+                thread_id: "mcp:abc".into()
+            }
+        );
+        apply_job(
+            &mut app,
+            kind,
+            JobOutcome::Done(Err("/usr/bin/open failed (exit status: 1)".into())),
+        );
+        let status = app.status.clone().unwrap();
+        assert!(
+            status.starts_with("Could not open operator-t3-x in T3"),
+            "{status}"
+        );
+        assert!(!status.contains("t3.host.test"));
+    }
+
+    /// STEP4-SPEC §6.5: rows read from another app's store make no RMUX
+    /// call in the preview; a live external RMUX session still does.
+    #[test]
+    fn store_only_rows_skip_the_rmux_preview() {
+        let mut t3 = runtime("t3-row", false);
+        t3.source = data::Source::T3;
+        assert!(preview_is_external(&t3));
+        let mut chat = runtime("chat-row", false);
+        chat.source = data::Source::HermesChat("discord".into());
+        assert!(preview_is_external(&chat));
+        let mut external = runtime("ext", true);
+        external.source = data::Source::External;
+        assert!(!preview_is_external(&external));
+        assert!(!preview_is_external(&runtime("agk", false)));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Step 4 spec: identity, responsive provider panes, sources
 
-Step 4 makes every session say what runs in it and where it lives, keeps provider TUIs usable at every terminal width, and stops one AGK window from leaving a session tiny for every other viewer. Step 4a (this commit) covers the merged research plan P0, P1, P2, P3, P7 and the docs for them (P8). Step 4b covers P4 (Hermes CLI sessions), P5 (T3 threads, read-only), P6 (Pi) and the Providers view; its rules that 4a already fixes are recorded here (§2.4, §5).
+Step 4 makes every session say what runs in it and where it lives, keeps provider TUIs usable at every terminal width, and stops one AGK window from leaving a session tiny for every other viewer. Step 4a covers the merged research plan P0, P1, P2, P3, P7 and the docs for them (P8). Step 4b (§6) covers P4 (Hermes CLI sessions), P5 (T3 threads, read-only), P6 (Pi) and Health's per-source counters; the Providers view is still to come (§5).
 
-Line numbers are not given: the code moves. Names are: `apps/agk-tui/src/identity.rs` (new), `lease.rs` (new), `layout.rs`, `data.rs`, `model.rs`, `ui.rs`, `main.rs`, `input.rs`, `snapshot_cache.rs`; `scripts/agk_control.py`; `rmux/rmux.conf`.
+Line numbers are not given: the code moves. Names are: `apps/agk-tui/src/identity.rs` (new), `lease.rs` (new), `data_sources.rs` (new in 4b, the `data::sources` module), `layout.rs`, `data.rs`, `model.rs`, `ui.rs`, `main.rs`, `input.rs`, `snapshot_cache.rs`; `scripts/agk_control.py`; `rmux/rmux.conf`.
 
 ## 0. Rules for this step
 
@@ -24,7 +24,7 @@ Line numbers are not given: the code moves. Names are: `apps/agk-tui/src/identit
 
 ### 2.1 Model
 
-- `data::Source` on `RuntimeRecord` (`#[serde(default)]`): `Agk` (default), `External` (a live RMUX session with no registry row), `HermesChat(channel)` (a synced gateway conversation, channel lowercase). 4b adds `HermesCli`, `T3` and `Pi`. `Source::word()` gives `None`, `external` or `via <channel>`.
+- `data::Source` on `RuntimeRecord` (`#[serde(default)]`): `Agk` (default), `External` (a live RMUX session with no registry row), `HermesChat(channel)` (a synced gateway conversation, channel lowercase). 4b adds `HermesCli`, `T3` and `Pi` (§6). `Source::word()` gives `None`, `external`, `via <channel>`, `cli` (Hermes CLI and Pi) or `via T3`.
 - `identity::ProviderFamily` from `(kind, hermes_profile)`: Claude, Codex, Hermes, Unlock (`unlock-agent` profile), OpenCode, OpenRouter, Pi, Shell (`shell`, `terminal`, `unmanaged`, empty), Agent (`agent`, `workflow`, `monitor`, and a probable agent found running), Other(command).
   - `tag()`: `CLAUDE CODEX HERMES UNLOCK OPENCD ROUTER PI SHELL AGENT`; Other is its command, uppercase alphanumerics, at most six (`NODE`, `VIM`).
   - `label()`: `Claude`, `Unlock Agent`, `Terminal`, …
@@ -105,9 +105,58 @@ Shells keep their numbers; from 36 to 39 columns a compact shell's typing list n
 - `rmux/rmux.conf`: `set -g set-titles on` and `set-titles-string '#{?#{@agk_tag},#{@agk_tag} · ,#{pane_current_command} · }#{?#{@agk_title},#{@agk_title},#S}'`, so a direct `rmux attach` titles the window `CLAUDE · Fix Stripe retries`. Checked in a scratch server.
 - Terminal.app appends ` — agk-tui ◂ agk` itself (active process and parent). Only the owner can untick it: Terminal › Settings › Profiles › Window › Title. AGK never changes it.
 
-## 5. Not in 4a
+## 5. Not in step 4
 
-P4 Hermes CLI sessions, P5 T3 threads (read-only, `mode=ro`, ids, titles, timestamps and counts only), P6 Pi, the Providers view, Health per-source rows, and the regenerated step-3 snapshots at 48x27 and 120x30. The rules in §0 and §2.4 bind them.
+The Providers view (research `w6fxa5qbb`: rollover, LLM usage, provider sync) and the regenerated step-3 snapshots at 48x27 and 120x30. The rules in §0 and §2.4 bind them.
+
+## 6. Sessions other apps own (step 4b: P4, P5, P6)
+
+Three read-only readers run next to the Hermes gateway reader in `RegistryClient::load`, on the background refresh only (`read_refresh`, the blocking pool): nothing is added to the input path. Each opens its store `SQLITE_OPEN_READ_ONLY` (the `mode=ro` of the research), closes it before returning, selects ids, titles, timestamps, counts, folders and native ids only, and has its own change detection. Rows are `managed: false`, `live: false`, never resized, never typed into.
+
+### 6.1 Model
+
+- `RuntimeRecord.external: Option<ExternalRef>` (`#[serde(default)]`, so a step-4a cache still loads and `snapshot_cache::VERSION` stays 2): `external_id` (T3 thread id, Hermes session id, Pi session file), `elsewhere`, `pending_approvals`, `pending_inputs`, `also_in` (`T3` on an AGK row). It never holds a URL, a host or an environment id; the provider natives T3 reports are used for the dedupe during the load and are not stored.
+- `Source::store_only()` is true for `HermesChat`, `HermesCli`, `T3` and `Pi`.
+- `resumable()` is false for `T3` and `Pi`, so no row or pane line promises a resume Enter would refuse.
+- `row_state`: `elsewhere` is Working with the word `elsewhere`.
+- `RegistrySnapshot.sources: Vec<SourceHealth>` (`chat`, `cli`, `t3`, `pi`, each `Absent`, `Ok` with a count, `SchemaDrift` or `Error`).
+
+### 6.2 Hermes CLI sessions (P4)
+
+- Same per-store loop, cache and file stamp as the gateway rows (§1); one connection runs both selects (`read_hermes_rows`). The CLI select (`sources::cli_sql`): `source IN ('cli','local','tui')`, `created_source NOT IN ('acp','oneshot')`, not archived or hidden, `message_count > 0`, not a compression parent, newest 50 per store. Missing optional columns are skipped; a store without `id`, `source` or `started_at` gives no CLI rows.
+- Left out at build time: sessions older than 14 days, sessions linked to an AGK runtime, sessions a T3 thread holds (T3 is read first), and the launch race (a session started within 30 s of an unlinked AGK Hermes runtime with the same profile and folder). At most 30 CLI rows across every profile, newest first.
+- Row: id `hermes-cli:<profile|main>:<sid>`, name `<prefix>-cli-<title slug>-<suffix>`, the session title as display title, kind `hermes` (UNLOCK for the unlock profile), source `cli`, status `exited` or `elsewhere` (not ended and active in the last 10 minutes).
+- Enter: an ended row resumes through `ResumeConversation` (`agk new hermes --native-session --profile --cwd`). An `elsewhere` row opens `Overlay::ConfirmResume` first: `Running in another terminal (active 2m ago). Resuming here forks the session.` y or ⏎ resumes; any other key says `Left … in its terminal`. (#175, #176)
+
+### 6.3 T3 threads (P5)
+
+- Store: `~/.t3/userdata/statev2.sqlite` (`$T3CODE_HOME/userdata/…` when set), read before Hermes so its natives feed the Hermes dedupe.
+- Change detection: the file stamp of the database and its WAL; while the stamp keeps changing (T3 streams tokens), a new query at most every 2 s (`T3_REQUERY`), otherwise the cached rows. The connection is never kept between refreshes, so the WAL is never pinned. (#179)
+- Query (`sources::t3_threads_sql`): `orchestration_v2_projection_threads` (required: `thread_id, project_id, title, created_at, updated_at, archived_at, deleted_at`), with `projection_projects` (title, workspace root), the latest run's status, counts of pending `runtime_requests` by kind (`approval` vs `user_input`, never the payload) and the provider threads' `nativeThreadRef` ids, each used only when its table and columns are there. Subagent threads, `system:` titles, archived and deleted threads are left out; newest 200. The SQL test asserts that no request payload, run payload or message table is selected and that payloads are only read through `json_extract` of named keys. (#178)
+- Drift: no threads table or a missing required column gives no rows, Health `t3 schema?` and no warning; a store that cannot be read gives `t3 error` and the other sources still load. (#180)
+- Row: id `t3:<thread_id>`, name `<env>-t3-<title slug>-<suffix>`, the thread title as display title, the project title as project, kind from the provider thread's driver (else the default provider): CLAUDE, CODEX, HERMES, UNLOCK (`hermes-unlock`), OPENCD, else AGENT; source `via T3`; status `running`, `failed` or `idle`; `native_session: None`, which blocks every resume path.
+- ◆ (§2.4, the documented exception): pending approvals or inputs make a `waiting` signal with the fixed reason `approval` or `input` (never the request text), at the oldest pending request. `signal_state` lets a non-live row through only for T3; seen marks are never written for T3 rows. (#182)
+- Dedupe: a thread whose provider native id an AGK runtime holds is not listed; that AGK row shows ` · also in T3` and keeps its own Enter. (#183)
+- Enter: `Action::OpenExternal { name, thread_id }` → `JobKind::OpenExternal`. The job builds the link `<T3S_URL>/<environment-id>/<percent-encoded thread id>` from `~/.agentik/t3s.env` (else `http://127.0.0.1:<T3CODE_PORT or 3773>`) and `~/.t3/userdata/environment-id`, runs `/usr/bin/open` (the default browser), and returns `Opened in T3`. The link is never returned, logged, stored in the snapshot cache or shown; an `open` failure says `/usr/bin/open failed (…)` without it. Under `SSH_CONNECTION`, `SSH_TTY` or `SSH_CLIENT` nothing is spawned: `T3 threads open on the Mac that runs T3; nothing opened over SSH`. (#181)
+- x, r, a and R: `Owned by T3 · manage it there`. (#177)
+
+### 6.4 Pi (P6)
+
+- Only when `~/.pi/agent/sessions` (`$PI_CODING_AGENT_DIR/sessions`) is a folder and `pi` is on PATH; otherwise `pi absent`. No Pi is installed on OLED, so this is fixture-tested.
+- `stat` of `sessions/<folder>/*.jsonl` within 14 days, the newest 50; only the first line of each (4 KiB at most) is read, cached by path, length and mtime. A header that is not `{"type":"session","id":…}` is skipped (all skipped: `pi schema?`). Message lines are never read.
+- Row: `PI  cli · {folder} · ended` (or `elsewhere` when written in the last minute), id `pi:<id>`, the session file as `native_session`, at most 30. Enter says `Pi sessions resume in Pi (pi --session); AGK only lists them`: AGK has no Pi launch type yet. (#185)
+
+### 6.5 Surfaces
+
+- Pane: `refresh_preview` makes no RMUX call for a store-only row that is not live (`preview_is_external`); the pane line says `T3 thread · 1 approval pending · ⏎ opens in T3` (`running in T3`, `updated 14:02`), `running in another terminal · active 2m ago · ⏎ asks first`, `ended 16:58 · ⏎ resumes`, `ended 16:58 · resume it in Pi with pi --session`. (#184)
+- Close, title, auto-title and rename on a store-only row give the owner's message (`Owned by T3 · manage it there`, `Hermes CLI history is kept by Hermes · ⏎ resumes it in AGK, then close it there`, `Pi keeps this session · AGK only lists it`, the synced-chat message). (#177)
+- The Library's agent status reads `cli · exited` for an agent whose newest conversation is a CLI session.
+- Settings › Health › Sources: `t3 2 · cli 2 · chat 0 · pi 1`, with `absent`, `schema?` or `error` in place of a count; shown once a refresh has read the sources. (#186)
+
+### 6.6 Performance and privacy
+
+- Stat-only change detection per source; a changed T3 store costs one open and one query of about 1 ms (research measurement on the 935 MB OLED store), at most every 2 s. Nothing runs on the key path.
+- The snapshot cache test serialises a snapshot with T3 rows and asserts that no request payload, no `http` and no environment id is in it; the Pi test asserts that no message line is.
 
 ## 11. Tests
 
@@ -117,7 +166,11 @@ Rust (`cargo test --locked`): `agent_typing_pane_floor`, `shell_typing_unchanged
 
 Python: `test_create_sets_rmux_identity_options`, `test_kind_tags_mirror_the_tui_and_fit_six_columns`, the updated `test_manual_title_persists_through_rename_without_touching_rmux`, and `test_every_step_four_a_control_has_a_row_and_a_test`.
 
+Step 4b, Rust: `t3_threads_are_listed_with_project_and_never_resumable`, `t3_cache_requeries_only_on_change`, `t3_threads_sharing_an_agk_native_session_are_deduped`, `t3_schema_drift_and_errors_degrade_silently`, `hermes_cli_sessions_exclude_linked_t3_owned_oneshot_and_launch_race`, `hermes_cli_rows_are_capped_across_profiles`, `pi_sessions_detected_only_with_binary_and_header_only_read` (tests/data_sources.rs); `t3_sql_never_selects_payloads_or_messages`, `t3_kind_follows_the_underlying_provider`, `t3_url_is_built_from_the_env_file_and_encoded`, `cli_sql_needs_its_columns_and_excludes_scripted_and_acp_runs`, `pi_header_is_read_alone_and_bounded`, `source_words_for_health`, `suffixes_and_unique_names` (data_sources.rs); `t3_enter_opens_external`, `hermes_cli_enter_resumes_and_asks_when_elsewhere`, `pi_enter_is_refused_with_the_pi_command` (input.rs); `open_external_builds_the_link_in_the_job_only`, `store_only_rows_skip_the_rmux_preview` (main.rs); `t3_pending_request_needs_you_without_live` (model.rs); `external_rows_say_where_they_live`, `health_sources_line_counts_each_source` (ui.rs). Python: `test_every_step_four_b_control_has_a_row_and_a_test`.
+
 ### 11.4 CONTROLS.md updates
+
+Step 4b: table N, rows #175 to #186.
 
 Table M, rows 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173 and 174. Rows #90, #96, #106, #108, #113 and #122 carry a **Step 4a:** note.
 
@@ -131,3 +184,11 @@ Release build in `/private/tmp/claude-501/step4-4a/target` (never installed), a 
 4. 160x45 AGK previewing: `preview · 104×40 of 160×40` with markers; Enter: 104x40 with its lease. The 48x27 AGK then typed into it: 45x22; the 160x45 header said `typing · 45×22 · small`; one key there brought 104x40 back.
 5. Ctrl-g on the 160x45 AGK: lease unset, 104x40 kept (above the floor); Ctrl-g on the 48x27 AGK: nothing (not its lease).
 6. 48x27 AGK typing again (45x22), Tab, q q: AGK quit and the window went back to 160x40, automatic.
+
+Step 4b click-through, 2026-12-06: release build in `/private/tmp/claude-501/step4-4b/target` (never installed), a throwaway RMUX server with `HOME` and `RMUX_TMPDIR` under `/private/tmp/claude-501/step4-4b/` through the guarded wrapper (no `kill-server`; the one session removed by name), AGK started with `env -i` (so no `T3CODE_HOME` of the real account leaks in) and `SSH_CONNECTION` set (so nothing was opened). Fixtures: a T3 store with two threads (one pending approval, one running Codex run), a Hermes store with an ended and an open CLI session, one Pi session file and a fake `pi`.
+
+7. 120x30: rows `◆ Fix the release notes / CLAUDE  via T3 · Dusty · asks: approval`, `CODEX   via T3 · Dusty · working`, `HERMES  cli · tmp · elsewhere`, `HERMES  cli · tmp · ended · ⏎ resumes`, `PI      cli · piproj · ended`; header `◆ 1 needs you`.
+8. T3 row selected: pane `T3 thread · 1 approval pending · ⏎ opens in T3`; Enter: `T3 threads open on the Mac that runs T3; nothing opened over SSH`; `x`: `Owned by T3 · manage it there`.
+9. Open CLI row: pane `running in another terminal · active 1m ago · ⏎ asks first`; Enter opened the confirm; Esc: `Left Live CLI session in its terminal`.
+10. Pi row: pane `ended 16:58 · resume it in Pi with pi --session`; Enter: `Pi sessions resume in Pi (pi --session); AGK only lists them`.
+11. Health: `Sources   t3 2 · cli 2 · chat 0 · pi 1`. 48x27: the same rows, tags in the fixed slot.

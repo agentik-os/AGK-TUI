@@ -14,7 +14,7 @@ use ratatui::{
 use ratatui_rmux::{PaneState, PaneWidget};
 
 use crate::{
-    data::{ControlObject, DETECTED_STATUS, RuntimeRecord},
+    data::{ControlObject, DETECTED_STATUS, RuntimeRecord, Source},
     identity,
     input::{LAUNCHER_LETTERS, palette_items},
     keymap,
@@ -425,7 +425,9 @@ pub fn hint_context(app: &App) -> u32 {
         Overlay::Palette { .. } => return keymap::PALETTE,
         Overlay::Launcher(_) => return keymap::LAUNCHER,
         Overlay::Settings(_) => return keymap::SETTINGS,
-        Overlay::ConfirmClose { .. } | Overlay::ConfirmQuit => return keymap::CONFIRM,
+        Overlay::ConfirmClose { .. } | Overlay::ConfirmResume { .. } | Overlay::ConfirmQuit => {
+            return keymap::CONFIRM;
+        }
         Overlay::KeySheet { .. } => return keymap::KEYSHEET,
         Overlay::CustomTheme { .. } => return keymap::EDITOR,
         Overlay::NewAgentConversation { .. }
@@ -893,6 +895,13 @@ fn session_item(
     if state.kind == StateKind::Ended && runtime.resumable() {
         facts.push_str(" · ⏎ resumes");
     }
+    if let Some(app_name) = runtime
+        .external
+        .as_ref()
+        .and_then(|external| external.also_in.as_deref())
+    {
+        facts.push_str(&format!(" · also in {app_name}"));
+    }
     if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
         facts.push_str(" · local, no cloud");
     }
@@ -1192,6 +1201,9 @@ fn unavailable_line(app: &App, detail: Option<&str>) -> String {
     let detail = detail.map(str::trim).filter(|detail| !detail.is_empty());
     match app.current_session() {
         None if app.data == DataSource::None => String::new(),
+        Some(runtime) if !runtime.live && runtime.source.store_only() => {
+            external_line(app, runtime)
+        }
         Some(runtime) if !runtime.live => {
             let at = local_hour_minute(runtime.last_activity);
             if runtime.resumable() {
@@ -1205,6 +1217,51 @@ fn unavailable_line(app: &App, detail: Option<&str>) -> String {
             None => "offline".into(),
         },
     }
+}
+
+/// The pane line of a row another app owns (STEP4-SPEC §6.5): where it
+/// lives and what Enter does there. No RMUX call is made for it.
+fn external_line(app: &App, runtime: &RuntimeRecord) -> String {
+    let external = runtime.external.clone().unwrap_or_default();
+    let at = local_hour_minute(runtime.last_activity);
+    match &runtime.source {
+        Source::T3 => {
+            let mut line = "T3 thread".to_owned();
+            let pending = match (external.pending_approvals, external.pending_inputs) {
+                (0, 0) => None,
+                (approvals, 0) => Some(plural(approvals, "approval")),
+                (0, inputs) => Some(plural(inputs, "input")),
+                (approvals, inputs) => Some(format!(
+                    "{} · {}",
+                    plural(approvals, "approval"),
+                    plural(inputs, "input")
+                )),
+            };
+            if let Some(pending) = pending {
+                line.push_str(&format!(" · {pending} pending"));
+            } else if external.elsewhere {
+                line.push_str(" · running in T3");
+            } else {
+                line.push_str(&format!(" · updated {at}"));
+            }
+            line.push_str(" · ⏎ opens in T3");
+            line
+        }
+        Source::HermesCli if external.elsewhere => format!(
+            "running in another terminal · active {} ago · ⏎ asks first",
+            age(app.now(), runtime.last_activity)
+        ),
+        Source::Pi if external.elsewhere => {
+            "running in Pi · resume it with pi --session".to_owned()
+        }
+        Source::Pi => format!("ended {at} · resume it in Pi with pi --session"),
+        _ if runtime.resumable() => format!("ended {at} · ⏎ resumes"),
+        _ => format!("ended {at}"),
+    }
+}
+
+fn plural(count: u32, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
 fn local_hour_minute(seconds: f64) -> String {
@@ -2943,6 +3000,11 @@ fn settings_lines(
     let now = Instant::now();
     lines.extend(health("Data", health_data_line(app, now), ""));
     lines.extend(health("Signals", health_signals_line(app), ""));
+    // The outside sources (T3, Hermes CLI and chat, Pi) once a refresh
+    // has read them.
+    if !app.snapshot.sources.is_empty() {
+        lines.extend(health("Sources", health_sources_line(app), ""));
+    }
     lines.extend(health(
         "Host",
         format!(
@@ -3072,6 +3134,22 @@ pub fn health_rmux_word(health: &crate::model::HealthCounters, now: Instant) -> 
         ),
         _ => "linked".to_owned(),
     }
+}
+
+/// Health's Sources line: each outside source's rows, or why it has none
+/// (STEP4-SPEC §6.5): `t3 4 · cli 2 · chat 3 · pi absent`.
+pub fn health_sources_line(app: &App) -> String {
+    ["t3", "cli", "chat", "pi"]
+        .iter()
+        .filter_map(|name| {
+            app.snapshot
+                .sources
+                .iter()
+                .find(|source| source.name == *name)
+                .map(|source| source.word())
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Health's Signals line: when each provider's hook last wrote (§7.3).
@@ -3422,6 +3500,26 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                 Line::raw(""),
                 Line::styled(
                     "y or ⏎ closes · any other key keeps it",
+                    Style::default().fg(colors.warning),
+                ),
+            ],
+            Vec::new(),
+        ),
+        Overlay::ConfirmResume { target, note } => plain(
+            62,
+            vec![
+                Line::styled(
+                    format!(
+                        "Resume {}?",
+                        target.title.as_deref().unwrap_or(&target.name)
+                    ),
+                    text(colors),
+                ),
+                Line::styled(note.clone(), muted(colors)),
+                Line::styled("Resuming here forks the session.", muted(colors)),
+                Line::raw(""),
+                Line::styled(
+                    "y or ⏎ resumes · any other key leaves it",
                     Style::default().fg(colors.warning),
                 ),
             ],
@@ -4156,6 +4254,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            external: None,
             source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
@@ -6096,6 +6195,85 @@ mod tests {
         app.snapshot.runtimes[index].native_session = Some("native-9".into());
         let line = unavailable_line(&app, None);
         assert!(line.ends_with("· ⏎ resumes"), "{line}");
+    }
+
+    /// STEP4-SPEC §6.5: a row another app owns says where it lives and
+    /// what Enter does there; an AGK row a T3 thread also holds says so.
+    #[test]
+    fn external_rows_say_where_they_live() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        let index = app
+            .snapshot
+            .runtimes
+            .iter()
+            .position(|runtime| runtime.name == "dusty-release")
+            .unwrap();
+        let runtime = &mut app.snapshot.runtimes[index];
+        runtime.live = false;
+        runtime.managed = false;
+        runtime.native_session = None;
+        runtime.source = Source::T3;
+        runtime.external = Some(crate::data::ExternalRef {
+            external_id: "mcp:abc".into(),
+            pending_approvals: 2,
+            ..Default::default()
+        });
+        assert!(app.select_session_by_name("dusty-release"));
+        let line = unavailable_line(&app, None);
+        assert_eq!(line, "T3 thread · 2 approvals pending · ⏎ opens in T3");
+
+        let runtime = &mut app.snapshot.runtimes[index];
+        runtime.source = Source::HermesCli;
+        runtime.native_session = Some("native-1".into());
+        runtime.external = Some(crate::data::ExternalRef {
+            elsewhere: true,
+            ..Default::default()
+        });
+        let line = unavailable_line(&app, None);
+        assert!(
+            line.starts_with("running in another terminal · active "),
+            "{line}"
+        );
+        assert!(line.ends_with("⏎ asks first"), "{line}");
+
+        let runtime = &mut app.snapshot.runtimes[index];
+        runtime.external = None;
+        assert!(unavailable_line(&app, None).ends_with("· ⏎ resumes"));
+
+        // An AGK row whose provider session T3 also holds.
+        let runtime = &mut app.snapshot.runtimes[index];
+        runtime.source = Source::Agk;
+        runtime.live = true;
+        runtime.managed = true;
+        runtime.signal = None;
+        runtime.status = "idle".into();
+        runtime.external = Some(crate::data::ExternalRef {
+            also_in: Some("T3".into()),
+            ..Default::default()
+        });
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let all = (0..30)
+            .map(|y| row(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("also in T3"), "{all}");
+    }
+
+    /// STEP4-SPEC §6.5: Settings › Health counts each outside source.
+    #[test]
+    fn health_sources_line_counts_each_source() {
+        use crate::data::sources::{SourceHealth, SourceState};
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.snapshot.sources = vec![
+            SourceHealth::new("chat", SourceState::Ok, 3),
+            SourceHealth::new("cli", SourceState::Ok, 0),
+            SourceHealth::new("t3", SourceState::SchemaDrift, 0),
+            SourceHealth::new("pi", SourceState::Absent, 0),
+        ];
+        assert_eq!(
+            health_sources_line(&app),
+            "t3 schema? · cli 0 · chat 3 · pi absent"
+        );
     }
 
     #[test]

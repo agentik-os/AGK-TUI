@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
+    data::Source,
     keymap::{self, Cmd},
     model::{
         App, DataSource, Focus, Jump, LauncherField, LauncherState, Overlay, SessionKind,
@@ -62,6 +63,12 @@ pub enum Action {
     /// Copy text to the clipboard (native or OSC 52).
     Copy {
         text: String,
+    },
+    /// Open a T3 thread in T3. The link is built inside the job, from the
+    /// thread id; it is never stored or shown (STEP4-SPEC §6.3).
+    OpenExternal {
+        name: String,
+        thread_id: String,
     },
 }
 
@@ -1184,6 +1191,7 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
         Overlay::Settings(_)
         | Overlay::KeySheet { .. }
         | Overlay::ConfirmClose { .. }
+        | Overlay::ConfirmResume { .. }
         | Overlay::ConfirmQuit
         | Overlay::None => {}
     }
@@ -1205,6 +1213,40 @@ fn close_selected_session(app: &mut App) -> Action {
     close_conversation_target(app, app.current_session_target())
 }
 
+/// What a row read from another app's store says when AGK cannot act on
+/// it, per source (STEP4-SPEC §6). `None` for AGK and live RMUX rows.
+fn store_owner_refusal(source: &Source, verb: &str) -> Option<String> {
+    match source {
+        Source::T3 => Some("Owned by T3 · manage it there".into()),
+        Source::HermesCli => Some(format!(
+            "Hermes CLI history is kept by Hermes · ⏎ resumes it in AGK, then {verb} it there"
+        )),
+        Source::Pi => Some("Pi keeps this session · AGK only lists it".into()),
+        Source::HermesChat(_) => Some(format!(
+            "Synced Hermes history is preserved; resume it to {verb} it, or archive it from Hermes Sessions"
+        )),
+        Source::Agk | Source::External => None,
+    }
+}
+
+/// Refuses x, r, a and R on a row another app owns, with its message.
+fn refuse_store_only(app: &mut App, target: &SessionTarget, verb: &str) -> bool {
+    let refusal = app
+        .snapshot
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.id == target.id)
+        .filter(|runtime| !runtime.live)
+        .and_then(|runtime| store_owner_refusal(&runtime.source, verb));
+    match refusal {
+        Some(message) => {
+            app.status = Some(message);
+            true
+        }
+        None => false,
+    }
+}
+
 fn open_conversation_target(app: &mut App, target: Option<SessionTarget>) -> Action {
     let Some(target) = target else {
         app.status = Some("No conversation selected".into());
@@ -1212,6 +1254,51 @@ fn open_conversation_target(app: &mut App, target: Option<SessionTarget>) -> Act
     };
     if refuse_busy(app, &target.name) {
         return Action::None;
+    }
+    // The source decides first: a T3 row opens in T3 and never reaches the
+    // resume path; a Pi row has no AGK resume yet; a Hermes CLI session
+    // still open in another terminal asks first (STEP4-SPEC §6).
+    let external = app
+        .snapshot
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.id == target.id)
+        .filter(|runtime| !runtime.live)
+        .map(|runtime| {
+            (
+                runtime.source.clone(),
+                runtime.external.clone().unwrap_or_default(),
+                runtime.last_activity,
+            )
+        });
+    match external {
+        Some((Source::T3, external, _)) => {
+            let thread_id = if external.external_id.is_empty() {
+                target.id.trim_start_matches("t3:").to_owned()
+            } else {
+                external.external_id
+            };
+            return Action::OpenExternal {
+                name: target.name,
+                thread_id,
+            };
+        }
+        Some((Source::Pi, _, _)) => {
+            app.status =
+                Some("Pi sessions resume in Pi (pi --session); AGK only lists them".into());
+            return Action::None;
+        }
+        Some((Source::HermesCli, external, last_activity))
+            if external.elsewhere && target.native_session.is_some() =>
+        {
+            let ago = crate::ui::age(app.now(), last_activity);
+            app.overlay = Overlay::ConfirmResume {
+                target,
+                note: format!("Running in another terminal (active {ago} ago)."),
+            };
+            return Action::None;
+        }
+        _ => {}
     }
     let live = app
         .snapshot
@@ -1249,8 +1336,12 @@ fn close_conversation_target(app: &mut App, target: Option<SessionTarget>) -> Ac
         .iter()
         .find(|runtime| runtime.id == target.id)
         .is_some_and(|runtime| runtime.live);
-    // A synced messaging conversation is read-only history. A live RMUX
-    // session started outside AGK is a real process and can be closed.
+    // A row read from another app's store is that app's history; each
+    // source says where to manage it. A live RMUX session started outside
+    // AGK is a real process and can be closed.
+    if refuse_store_only(app, &target, "close") {
+        return Action::None;
+    }
     if !target.managed && !live {
         app.status = Some(
             "Synced Hermes history is preserved; resume it or archive it from Hermes Sessions"
@@ -1271,7 +1362,7 @@ fn rename_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
-    if refuse_busy(app, &target.name) {
+    if refuse_busy(app, &target.name) || refuse_store_only(app, &target, "rename") {
         return Action::None;
     }
     app.overlay = Overlay::RenameSession {
@@ -1289,7 +1380,7 @@ fn title_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
-    if refuse_busy(app, &target.name) {
+    if refuse_busy(app, &target.name) || refuse_store_only(app, &target, "title") {
         return Action::None;
     }
     if !target.managed {
@@ -1311,7 +1402,7 @@ fn auto_title_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
-    if refuse_busy(app, &target.name) {
+    if refuse_busy(app, &target.name) || refuse_store_only(app, &target, "title") {
         return Action::None;
     }
     if !target.managed {
@@ -1700,6 +1791,20 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             KeyCode::Enter | KeyCode::Char('y' | 'Y') => Action::CloseSession { target },
             _ => {
                 app.status = Some(format!("Kept {} running", target.name));
+                Action::None
+            }
+        },
+        Overlay::ConfirmResume { target, .. } => match key.code {
+            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                app.set_view(View::Sessions);
+                app.select_session_by_name(&target.name);
+                Action::ResumeConversation { target }
+            }
+            _ => {
+                app.status = Some(format!(
+                    "Left {} in its terminal",
+                    target.title.as_deref().unwrap_or(&target.name)
+                ));
                 Action::None
             }
         },
@@ -2111,6 +2216,7 @@ mod tests {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                external: None,
                 source: Default::default(),
                 id: "runtime-moon".into(),
                 name: "moon".into(),
@@ -2134,6 +2240,119 @@ mod tests {
             }],
             ..RegistrySnapshot::default()
         });
+    }
+
+    /// One store-only row of `source` in place of the AGK session.
+    fn external_session(app: &mut App, source: crate::data::Source, elsewhere: bool) {
+        add_session(app);
+        let mut runtime = app.snapshot.runtimes[0].clone();
+        runtime.id = "ext-1".into();
+        runtime.name = "operator-ext-1".into();
+        runtime.rmux_session = "operator-ext-1".into();
+        runtime.managed = false;
+        runtime.live = false;
+        runtime.status = if elsewhere { "elsewhere" } else { "exited" }.into();
+        runtime.native_session = match source {
+            crate::data::Source::T3 => None,
+            _ => Some("native-1".into()),
+        };
+        runtime.external = Some(crate::data::ExternalRef {
+            external_id: "mcp:abc".into(),
+            elsewhere,
+            ..Default::default()
+        });
+        runtime.source = source;
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime],
+            ..RegistrySnapshot::default()
+        });
+        app.focus = Focus::List;
+    }
+
+    /// STEP4-SPEC §6.3: Enter on a T3 row opens the thread in T3 and never
+    /// resumes; x, r, a and R say who owns it.
+    #[test]
+    fn t3_enter_opens_external() {
+        let mut app = app();
+        external_session(&mut app, crate::data::Source::T3, false);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::OpenExternal {
+                name: "operator-ext-1".into(),
+                thread_id: "mcp:abc".into()
+            }
+        );
+        for character in ['x', 'r', 'a', 'R'] {
+            app.status = None;
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::Char(character)), true),
+                Action::None,
+                "{character}"
+            );
+            assert_eq!(app.overlay, Overlay::None, "{character}");
+            assert_eq!(
+                app.status.as_deref(),
+                Some("Owned by T3 · manage it there"),
+                "{character}"
+            );
+        }
+    }
+
+    /// STEP4-SPEC §6.2: an ended Hermes CLI session resumes; one still open
+    /// in another terminal asks first; close says where its history lives.
+    #[test]
+    fn hermes_cli_enter_resumes_and_asks_when_elsewhere() {
+        let mut app = app();
+        external_session(&mut app, crate::data::Source::HermesCli, false);
+        let target = app.current_session_target().unwrap();
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::ResumeConversation {
+                target: target.clone()
+            }
+        );
+        handle_key(&mut app, key(KeyCode::Char('x')), true);
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .starts_with("Hermes CLI history"),
+            "{:?}",
+            app.status
+        );
+
+        let mut app = self::app();
+        external_session(&mut app, crate::data::Source::HermesCli, true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert!(matches!(app.overlay, Overlay::ConfirmResume { .. }));
+        // Any other key leaves it running there.
+        assert_eq!(handle_key(&mut app, key(KeyCode::Esc), true), Action::None);
+        assert_eq!(app.overlay, Overlay::None);
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('y')), true),
+            Action::ResumeConversation { target }
+        );
+    }
+
+    /// STEP4-SPEC §6.4: a Pi row is listed, not resumed by AGK.
+    #[test]
+    fn pi_enter_is_refused_with_the_pi_command() {
+        let mut app = app();
+        external_session(&mut app, crate::data::Source::Pi, false);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
+        );
+        assert!(app.status.as_deref().unwrap().contains("pi --session"));
+        handle_key(&mut app, key(KeyCode::Char('x')), true);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Pi keeps this session · AGK only lists it")
+        );
     }
 
     /// STEP4-SPEC §2: the palette and the list filter find a session by
@@ -2917,6 +3136,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            external: None,
             source: Default::default(),
             id: "runtime-weekly".into(),
             name: "operator-research-agent-weekly".into(),

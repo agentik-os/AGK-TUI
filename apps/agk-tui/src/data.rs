@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+#[path = "data_sources.rs"]
+pub mod sources;
+
+use sources::{SourceHealth, SourceState};
+
 const PROJECT_SCAN_TTL: Duration = Duration::from_secs(15);
 const MAX_DETECTED_PROJECTS: usize = 500;
 /// Status of a project found on disk rather than registered in control.db.
@@ -122,6 +127,29 @@ pub struct RuntimeRecord {
     /// Snapshots saved before step 4 have no field and read as AGK.
     #[serde(default)]
     pub source: Source,
+    /// What AGK knows of a session another app owns (STEP4-SPEC §6): its id
+    /// there, pending counts, whether it runs elsewhere. Never a URL, a host
+    /// or message text, so the snapshot cache holds nothing private.
+    #[serde(default)]
+    pub external: Option<ExternalRef>,
+}
+
+/// Facts about a session owned outside AGK, or an AGK row that another app
+/// also holds. Built by the background refresh from read-only stores.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRef {
+    /// The T3 thread id, the Hermes session id or the Pi session file.
+    pub external_id: String,
+    /// Probably open in another frontend right now (recent activity).
+    #[serde(default)]
+    pub elsewhere: bool,
+    #[serde(default)]
+    pub pending_approvals: u32,
+    #[serde(default)]
+    pub pending_inputs: u32,
+    /// `T3` on an AGK row whose provider session a T3 thread also holds.
+    #[serde(default)]
+    pub also_in: Option<String>,
 }
 
 /// Where a session lives: started by AGK, found running in RMUX, or a
@@ -136,6 +164,12 @@ pub enum Source {
     External,
     /// A Hermes gateway conversation; the channel is lowercase (`discord`).
     HermesChat(String),
+    /// A Hermes CLI session started outside AGK (step 4b).
+    HermesCli,
+    /// A T3 Code thread, read-only; T3 owns it (step 4b).
+    T3,
+    /// A Pi coding agent session file (step 4b).
+    Pi,
 }
 
 impl Source {
@@ -146,7 +180,20 @@ impl Source {
             Self::Agk => None,
             Self::External => Some("external".into()),
             Self::HermesChat(channel) => Some(format!("via {channel}")),
+            Self::HermesCli | Self::Pi => Some("cli".into()),
+            Self::T3 => Some("via T3".into()),
         }
+    }
+
+    /// True for rows read from another app's store: they have no RMUX
+    /// session, so the preview makes no RMUX call for them. (Used by the
+    /// TUI, not by the registry tests that include this file.)
+    #[allow(dead_code)]
+    pub const fn store_only(&self) -> bool {
+        matches!(
+            self,
+            Self::HermesChat(_) | Self::HermesCli | Self::T3 | Self::Pi
+        )
     }
 }
 
@@ -217,8 +264,12 @@ impl RuntimeRecord {
     /// True when Enter resumes this session: it is not live and it has a
     /// provider session to resume. The row, the pane line and Enter all use
     /// this one rule, so a hint never promises what Enter refuses.
+    /// A T3 thread opens in T3 and a Pi session has no AGK resume yet, so
+    /// neither is resumable.
     pub fn resumable(&self) -> bool {
-        !self.live && self.native_session.is_some()
+        !self.live
+            && self.native_session.is_some()
+            && !matches!(self.source, Source::T3 | Source::Pi)
     }
 }
 
@@ -451,6 +502,9 @@ pub struct RegistrySnapshot {
     /// `not checked` for the provider hooks until it does.
     #[serde(default)]
     pub signal_columns: bool,
+    /// Each outside source's state and row count (STEP4-SPEC §6.5).
+    #[serde(default)]
+    pub sources: Vec<SourceHealth>,
 }
 
 /// The Library: catalog data read only while a Library screen or the palette
@@ -501,6 +555,14 @@ pub struct RegistryPaths {
     pub executable_paths: Vec<PathBuf>,
     /// Folders whose children are detected as projects.
     pub project_roots: Vec<PathBuf>,
+    /// T3 Code's store, opened read-only (`~/.t3/userdata/statev2.sqlite`).
+    pub t3_state_db: PathBuf,
+    /// T3's environment id, the first path segment of a thread link.
+    pub t3_environment_id: PathBuf,
+    /// `~/.agentik/t3s.env`, which holds `T3S_URL`.
+    pub t3_env_file: PathBuf,
+    /// Pi coding agent sessions (`~/.pi/agent/sessions`).
+    pub pi_sessions: PathBuf,
 }
 
 impl RegistryPaths {
@@ -540,6 +602,10 @@ impl RegistryPaths {
             claude_mcp_logs: claude_cache_root(home, None),
             executable_paths: Vec::new(),
             project_roots: Vec::new(),
+            t3_state_db: home.join(".t3/userdata/statev2.sqlite"),
+            t3_environment_id: home.join(".t3/userdata/environment-id"),
+            t3_env_file: agentik.join("t3s.env"),
+            pi_sessions: home.join(".pi/agent/sessions"),
         }
     }
 
@@ -599,6 +665,13 @@ impl RegistryPaths {
             fs::read_to_string(environment_config).ok().as_deref(),
             &home,
         );
+        if let Some(t3_home) = env::var_os("T3CODE_HOME").map(PathBuf::from) {
+            paths.t3_state_db = t3_home.join("userdata/statev2.sqlite");
+            paths.t3_environment_id = t3_home.join("userdata/environment-id");
+        }
+        if let Some(pi_home) = env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from) {
+            paths.pi_sessions = pi_home.join("sessions");
+        }
         paths
     }
 }
@@ -618,7 +691,16 @@ pub struct RegistryClient {
     /// The MCP inventory parses several config files and probes Composio; it
     /// changes rarely, so it is reused for a few seconds.
     mcp_inventory: Arc<Mutex<Option<McpInventoryCache>>>,
+    /// T3's threads with the store's file stamp and when they were read.
+    t3_threads: Arc<Mutex<Option<T3Cache>>>,
+    /// Parsed Pi session headers, keyed by path, length and mtime.
+    pi_headers: Arc<Mutex<sources::PiCache>>,
+    /// How many times T3's store was queried; the cache test reads it.
+    t3_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The last T3 read: file stamp, when it ran, result.
+type T3Cache = (FileStamp, Instant, sources::T3Read);
 
 type McpInventoryCache = (Instant, Vec<FileStamp>, Vec<CapabilityRecord>, Vec<String>);
 
@@ -629,8 +711,16 @@ type ProjectScan = Option<(Instant, Vec<ControlObject>)>;
 /// (session id, source, title, cwd, started_at, last activity).
 type GatewayRow = (String, String, String, String, f64, f64);
 
-/// Cached conversation rows (or the read error) per Hermes state database.
-type GatewayCache = HashMap<PathBuf, (FileStamp, std::result::Result<Vec<GatewayRow>, String>)>;
+/// What one Hermes state database holds for AGK: open messaging
+/// conversations and CLI sessions started outside AGK.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HermesRows {
+    gateway: Vec<GatewayRow>,
+    cli: Vec<sources::CliRow>,
+}
+
+/// Cached rows (or the read error) per Hermes state database.
+type GatewayCache = HashMap<PathBuf, (FileStamp, std::result::Result<HermesRows, String>)>;
 
 /// How long the MCP inventory is reused before it is read again.
 const MCP_INVENTORY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -673,6 +763,9 @@ impl RegistryClient {
             detected_projects: Arc::default(),
             gateway_rows: Arc::default(),
             mcp_inventory: Arc::default(),
+            t3_threads: Arc::default(),
+            pi_headers: Arc::default(),
+            t3_queries: Arc::default(),
         }
     }
 
@@ -722,14 +815,38 @@ impl RegistryClient {
             }
         };
 
-        match self.load_synced_gateway_conversations(&snapshot.runtimes, &mut snapshot.warnings) {
-            Ok(records) => snapshot.runtimes.extend(records),
-            Err(error) => warn(
-                &mut snapshot.warnings,
-                "Hermes messaging conversations",
-                error,
-            ),
+        // T3 first: the natives its threads hold keep the same Hermes
+        // session from showing twice (STEP4-SPEC §6.3).
+        let (t3_records, t3_natives, t3_health) = self.load_t3_threads(&mut snapshot.runtimes);
+        snapshot.runtimes.extend(t3_records);
+        match self.load_synced_gateway_conversations(
+            &snapshot.runtimes,
+            &t3_natives,
+            &mut snapshot.warnings,
+        ) {
+            Ok((records, chat, cli)) => {
+                snapshot.runtimes.extend(records);
+                snapshot.sources.push(chat);
+                snapshot.sources.push(cli);
+            }
+            Err(error) => {
+                warn(
+                    &mut snapshot.warnings,
+                    "Hermes messaging conversations",
+                    error,
+                );
+                snapshot
+                    .sources
+                    .push(SourceHealth::new("chat", SourceState::Error, 0));
+                snapshot
+                    .sources
+                    .push(SourceHealth::new("cli", SourceState::Error, 0));
+            }
         }
+        snapshot.sources.push(t3_health);
+        let (pi_records, pi_health) = self.load_pi_sessions(&snapshot.runtimes);
+        snapshot.runtimes.extend(pi_records);
+        snapshot.sources.push(pi_health);
         snapshot.runtimes.sort_by(|left, right| {
             right
                 .last_activity
@@ -879,6 +996,7 @@ impl RegistryClient {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                external: None,
                 source: Source::Agk,
                 tokens: 0,
                 model_usage: Vec::new(),
@@ -1053,6 +1171,7 @@ impl RegistryClient {
                 signal,
                 seen_at,
                 signal_stamp,
+                external: None,
                 source: Source::Agk,
             });
         }
@@ -1076,8 +1195,9 @@ impl RegistryClient {
     fn load_synced_gateway_conversations(
         &self,
         runtimes: &[RuntimeRecord],
+        t3_natives: &HashSet<String>,
         warnings: &mut Vec<String>,
-    ) -> Result<Vec<RuntimeRecord>> {
+    ) -> Result<(Vec<RuntimeRecord>, SourceHealth, SourceHealth)> {
         let mut stores = vec![(None, self.paths.hermes_state_db.clone())];
         if let Some(hermes_root) = self.paths.hermes_state_db.parent()
             && hermes_root
@@ -1123,6 +1243,10 @@ impl RegistryClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("Hermes conversation cache is poisoned"))?;
         cache.retain(|path, _| stores.iter().any(|(_, database)| database == path));
+        let now = sources::unix_now();
+        let mut store_errors = 0usize;
+        let mut readable = 0usize;
+        let mut cli_candidates = Vec::new();
         for (profile, database) in stores {
             let stamp = FileStamp::of(&database);
             // A failure is cached with its stamp too: a broken database is
@@ -1130,7 +1254,7 @@ impl RegistryClient {
             let read = match cache.get(&database) {
                 Some((cached, read)) if *cached == stamp => read.clone(),
                 _ => {
-                    let read = read_gateway_rows(&database).map_err(|error| format!("{error:#}"));
+                    let read = read_hermes_rows(&database).map_err(|error| format!("{error:#}"));
                     cache.insert(database.clone(), (stamp, read.clone()));
                     read
                 }
@@ -1138,6 +1262,7 @@ impl RegistryClient {
             let rows = match read {
                 Ok(rows) => rows,
                 Err(error) => {
+                    store_errors += 1;
                     warnings.push(format!(
                         "Hermes messaging conversations ({}): {error}",
                         profile.as_deref().unwrap_or("main")
@@ -1145,8 +1270,23 @@ impl RegistryClient {
                     continue;
                 }
             };
+            if database.is_file() {
+                readable += 1;
+            }
             let workspace = hermes_workspace_for_state_db(&database);
-            for row in rows {
+            for row in rows.cli {
+                // Linked to an AGK runtime, held by a T3 thread, past the
+                // window, or the AGK runtime of a launch still linking.
+                if linked.contains(&(profile.clone(), row.id.clone()))
+                    || t3_natives.contains(&row.id)
+                    || now - row.last_activity > sources::SOURCE_WINDOW_SECS
+                    || sources::launch_race(&row, profile.as_deref(), runtimes)
+                {
+                    continue;
+                }
+                cli_candidates.push((profile.clone(), workspace.clone(), row));
+            }
+            for row in rows.gateway {
                 let (session_id, source, title, cwd, created_at, last_activity) = row;
                 let link = (profile.clone(), session_id.clone());
                 if linked.contains(&link) {
@@ -1161,26 +1301,11 @@ impl RegistryClient {
                         None => self.environment.clone(),
                     });
                 let title_slug = session_title_slug(&title, &source);
-                let suffix = session_id
-                    .chars()
-                    .filter(|character| character.is_ascii_alphanumeric())
-                    .rev()
-                    .take(8)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                let base = format!("{prefix}-chat-{title_slug}-{suffix}");
-                let mut name = base.chars().take(80).collect::<String>();
-                let mut discriminator = 2;
-                while names.contains(&name) {
-                    let tail = format!("-{discriminator}");
-                    let keep = 80usize.saturating_sub(tail.len());
-                    name = format!("{}{}", base.chars().take(keep).collect::<String>(), tail);
-                    discriminator += 1;
-                }
-                names.insert(name.clone());
+                let suffix = sources::id_suffix(&session_id);
+                let name = sources::unique_name(
+                    &format!("{prefix}-chat-{title_slug}-{suffix}"),
+                    &mut names,
+                );
                 linked.insert(link);
                 records.push(RuntimeRecord {
                     id: format!(
@@ -1215,10 +1340,216 @@ impl RegistryClient {
                     seen_at: None,
                     signal_stamp: None,
                     source: Source::HermesChat(source.to_ascii_lowercase()),
+                    external: None,
                 });
             }
         }
-        Ok(records)
+        let chat_rows = records.len();
+        // Hermes CLI sessions: newest first, at most CLI_ROW_CAP across every
+        // profile, so 37 profiles never flood the list (STEP4-SPEC §6.2).
+        cli_candidates
+            .sort_by(|left, right| right.2.last_activity.total_cmp(&left.2.last_activity));
+        let mut cli_rows = 0usize;
+        for (profile, workspace, row) in cli_candidates {
+            if cli_rows >= sources::CLI_ROW_CAP {
+                break;
+            }
+            let link = (profile.clone(), row.id.clone());
+            if !linked.insert(link) {
+                continue;
+            }
+            let prefix = profile
+                .as_ref()
+                .and_then(|profile| profile_prefixes.get(profile))
+                .cloned()
+                .unwrap_or_else(|| match &profile {
+                    Some(profile) => format!("{}-{profile}", self.environment),
+                    None => self.environment.clone(),
+                });
+            let slug = session_title_slug(&row.title, "cli");
+            let name = sources::unique_name(
+                &format!("{prefix}-cli-{slug}-{}", sources::id_suffix(&row.id)),
+                &mut names,
+            );
+            let (status, elsewhere) = sources::cli_status(&row, now);
+            let mut record = sources::store_record(
+                format!(
+                    "hermes-cli:{}:{}",
+                    profile.as_deref().unwrap_or("main"),
+                    row.id
+                ),
+                name,
+                "hermes",
+                &self.environment,
+                if row.cwd.trim().is_empty() {
+                    workspace.to_string_lossy().into_owned()
+                } else {
+                    row.cwd.clone()
+                },
+                status,
+                (row.started_at, row.last_activity),
+                Some(row.id.clone()),
+                profile.clone(),
+                Source::HermesCli,
+                Some(ExternalRef {
+                    external_id: row.id.clone(),
+                    elsewhere,
+                    ..ExternalRef::default()
+                }),
+            );
+            let title = row.title.trim();
+            if !title.is_empty() {
+                record.title = Some(title.chars().take(60).collect());
+            }
+            records.push(record);
+            cli_rows += 1;
+        }
+        let state = |rows: usize| {
+            if store_errors > 0 && rows == 0 {
+                SourceState::Error
+            } else if readable == 0 {
+                SourceState::Absent
+            } else {
+                SourceState::Ok
+            }
+        };
+        let chat = SourceHealth::new("chat", state(chat_rows), chat_rows);
+        let cli = SourceHealth::new("cli", state(cli_rows), cli_rows);
+        Ok((records, chat, cli))
+    }
+
+    /// T3 Code threads, read-only (STEP4-SPEC §6.3). Returns the rows, the
+    /// provider natives T3 holds (for the Hermes CLI dedupe) and the health.
+    /// A thread whose provider session an AGK runtime also holds is not
+    /// listed: the AGK row wins and says `also in T3`.
+    fn load_t3_threads(
+        &self,
+        runtimes: &mut [RuntimeRecord],
+    ) -> (Vec<RuntimeRecord>, HashSet<String>, SourceHealth) {
+        let read = self.read_t3_cached();
+        let rows = match read {
+            sources::T3Read::Absent => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::Absent, 0),
+                );
+            }
+            sources::T3Read::SchemaDrift => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::SchemaDrift, 0),
+                );
+            }
+            sources::T3Read::Error(_) => {
+                return (
+                    Vec::new(),
+                    HashSet::new(),
+                    SourceHealth::new("t3", SourceState::Error, 0),
+                );
+            }
+            sources::T3Read::Rows(rows) => rows,
+        };
+        let agk_natives = runtimes
+            .iter()
+            .filter(|runtime| runtime.source == Source::Agk)
+            .filter_map(|runtime| runtime.native_session.clone())
+            .collect::<HashSet<_>>();
+        let mut names = runtimes
+            .iter()
+            .map(|runtime| runtime.name.clone())
+            .collect::<HashSet<_>>();
+        let mut natives = HashSet::new();
+        let mut shared = HashSet::new();
+        let mut records = Vec::new();
+        for row in &rows {
+            natives.extend(row.natives.iter().map(|(_, id)| id.clone()));
+            let held = row
+                .natives
+                .iter()
+                .filter(|(_, id)| agk_natives.contains(id))
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>();
+            if !held.is_empty() {
+                shared.extend(held);
+                continue;
+            }
+            records.push(sources::t3_record(row, &self.environment, &mut names));
+        }
+        for runtime in runtimes.iter_mut() {
+            if runtime.source == Source::Agk
+                && runtime
+                    .native_session
+                    .as_ref()
+                    .is_some_and(|native| shared.contains(native))
+            {
+                runtime
+                    .external
+                    .get_or_insert_with(ExternalRef::default)
+                    .also_in = Some("T3".into());
+            }
+        }
+        let count = records.len();
+        (
+            records,
+            natives,
+            SourceHealth::new("t3", SourceState::Ok, count),
+        )
+    }
+
+    /// T3's threads from the cache while the store is unchanged; while T3
+    /// writes, a new query at most every `T3_REQUERY`.
+    fn read_t3_cached(&self) -> sources::T3Read {
+        let database = &self.paths.t3_state_db;
+        let stamp = FileStamp::of(database);
+        if stamp.db.is_none() {
+            if let Ok(mut cache) = self.t3_threads.lock() {
+                *cache = None;
+            }
+            return sources::T3Read::Absent;
+        }
+        let Ok(mut cache) = self.t3_threads.lock() else {
+            return sources::T3Read::Error("T3 cache is poisoned".into());
+        };
+        if let Some((cached, queried, read)) = cache.as_ref()
+            && (*cached == stamp || queried.elapsed() < sources::T3_REQUERY)
+        {
+            return read.clone();
+        }
+        self.t3_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read = sources::read_t3_threads(database);
+        *cache = Some((stamp, Instant::now(), read.clone()));
+        read
+    }
+
+    /// How many times T3's store was queried (cache tests).
+    #[allow(dead_code)]
+    pub fn t3_query_count(&self) -> usize {
+        self.t3_queries.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Pi sessions, only when Pi is installed: its sessions folder exists
+    /// and `pi` is on PATH (STEP4-SPEC §6.4).
+    fn load_pi_sessions(&self, runtimes: &[RuntimeRecord]) -> (Vec<RuntimeRecord>, SourceHealth) {
+        let present = self.paths.pi_sessions.is_dir()
+            && executable_in_paths(&self.paths.executable_paths, "pi");
+        let mut names = runtimes
+            .iter()
+            .map(|runtime| runtime.name.clone())
+            .collect::<HashSet<_>>();
+        let Ok(mut cache) = self.pi_headers.lock() else {
+            return (Vec::new(), SourceHealth::new("pi", SourceState::Error, 0));
+        };
+        sources::pi_records(
+            &self.paths.pi_sessions,
+            present,
+            &self.environment,
+            &mut names,
+            &mut cache,
+            sources::unix_now(),
+        )
     }
 
     fn load_hermes_usage(
@@ -1927,6 +2258,7 @@ pub fn attach_agent_state(agents: &mut [AgentRecord], runtimes: &[RuntimeRecord]
                 // The Library has no source column: the channel stays in
                 // the agent's status word.
                 Source::HermesChat(channel) => format!("{channel} · {}", record.status),
+                Source::HermesCli => format!("cli · {}", record.status),
                 _ => record.status.clone(),
             })
             .unwrap_or_else(|| {
@@ -2132,14 +2464,26 @@ fn default_agent_prompt() -> String {
 }
 
 /// Reads the open messaging conversations of one Hermes state database.
-fn read_gateway_rows(database: &Path) -> Result<Vec<GatewayRow>> {
+/// The messaging conversations and the CLI sessions of one Hermes store,
+/// on one read-only connection.
+fn read_hermes_rows(database: &Path) -> Result<HermesRows> {
     let Some(connection) = open_read_only(database)? else {
-        return Ok(Vec::new());
+        return Ok(HermesRows::default());
     };
     // A profile that never chatted may have no sessions table yet.
     let Some(columns) = optional_table_columns(&connection, "sessions")? else {
-        return Ok(Vec::new());
+        return Ok(HermesRows::default());
     };
+    Ok(HermesRows {
+        gateway: read_gateway_rows(&connection, &columns)?,
+        cli: sources::read_cli_rows(&connection, &columns)?,
+    })
+}
+
+fn read_gateway_rows(
+    connection: &Connection,
+    columns: &HashSet<String>,
+) -> Result<Vec<GatewayRow>> {
     if !["id", "source", "session_key", "started_at"]
         .iter()
         .all(|column| columns.contains(*column))
@@ -2475,6 +2819,7 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
         signal: None,
         seen_at: None,
         signal_stamp: None,
+        external: None,
         source: Source::External,
     }
 }

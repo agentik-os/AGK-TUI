@@ -694,6 +694,12 @@ pub enum Overlay {
     ConfirmClose {
         target: SessionTarget,
     },
+    /// Resuming a Hermes CLI session still open in another terminal forks
+    /// it, so Enter asks first (STEP4-SPEC §6.2).
+    ConfirmResume {
+        target: SessionTarget,
+        note: String,
+    },
     ConfirmQuit,
     /// The key sheet generated from the keymap table.
     KeySheet {
@@ -761,6 +767,9 @@ pub fn row_state(runtime: &RuntimeRecord) -> RowState {
         "idle" | "ready" => (StateKind::Idle, "idle".to_owned()),
         // A Hermes messaging conversation; the channel is its source.
         "synced" => (StateKind::Idle, "synced".to_owned()),
+        // A Hermes CLI or Pi session probably still open in another
+        // terminal (STEP4-SPEC §6.2).
+        "elsewhere" => (StateKind::Working, "elsewhere".to_owned()),
         "interrupted" => (StateKind::Ended, "interrupted".to_owned()),
         "exited" => (StateKind::Ended, "ended".to_owned()),
         "failed" | "error" => (StateKind::Failed, "failed".to_owned()),
@@ -776,7 +785,10 @@ pub fn row_state(runtime: &RuntimeRecord) -> RowState {
 /// `attention` (turn end) signal is ◆ while unread, then `your turn`.
 pub fn signal_state(runtime: &RuntimeRecord, seen_at: f64, input_at: f64) -> Option<RowState> {
     let signal = runtime.signal.as_ref()?;
-    if !runtime.live || runtime.archived_at.is_some() {
+    // A T3 thread has no RMUX pane, so it is never live; its pending
+    // request is T3's own state, the documented exception (STEP4-SPEC §2.4).
+    let t3 = runtime.source == crate::data::Source::T3;
+    if (!runtime.live && !t3) || runtime.archived_at.is_some() {
         return None;
     }
     let (kind, word) = match signal.state {
@@ -1227,6 +1239,10 @@ impl App {
             .runtimes
             .iter()
             .find(|runtime| runtime.id == id)?;
+        // T3 owns its threads' state; nothing is written for them.
+        if runtime.source == crate::data::Source::T3 {
+            return None;
+        }
         let signal_at = runtime.signal.as_ref()?.at;
         if signal_at <= self.seen_at_of(runtime) {
             return None;
@@ -1950,6 +1966,7 @@ impl App {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                external: None,
                 source: Default::default(),
                 tokens: 0,
                 model_usage: Vec::new(),
@@ -2635,6 +2652,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            external: None,
             source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
@@ -2708,6 +2726,27 @@ mod tests {
             source: "claude".into(),
         });
         runtime
+    }
+
+    /// STEP4-SPEC §2.4: a T3 thread is never live, yet its pending request
+    /// shows ◆; a non-live AGK row's signal still does not.
+    #[test]
+    fn t3_pending_request_needs_you_without_live() {
+        let mut t3 = signalled("t3-row", SignalState::Waiting, "approval", 100.0);
+        t3.live = false;
+        t3.source = crate::data::Source::T3;
+        assert_eq!(
+            signal_state(&t3, 0.0, 0.0).map(|state| (state.kind, state.word)),
+            Some((StateKind::NeedsYou, "asks: approval".into()))
+        );
+        let mut agk = t3.clone();
+        agk.source = crate::data::Source::Agk;
+        assert_eq!(signal_state(&agk, 0.0, 0.0), None);
+        let mut cli = t3.clone();
+        cli.signal = None;
+        cli.status = "elsewhere".into();
+        assert_eq!(row_state(&cli).kind, StateKind::Working);
+        assert_eq!(row_state(&cli).word, "elsewhere");
     }
 
     fn word(state: Option<RowState>) -> Option<(StateKind, String)> {
@@ -3099,6 +3138,7 @@ mod session_order_tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            external: None,
             source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),

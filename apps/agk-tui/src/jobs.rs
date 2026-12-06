@@ -78,6 +78,11 @@ pub enum JobKind {
         id: String,
         at: f64,
     },
+    /// Opens a T3 thread in T3; the link is built here, never stored.
+    OpenExternal {
+        name: String,
+        thread_id: String,
+    },
 }
 
 impl JobKind {
@@ -103,7 +108,8 @@ impl JobKind {
                 target: SessionTarget { name, .. },
                 ..
             }
-            | Self::SendPrompt { name, .. } => Some(name),
+            | Self::SendPrompt { name, .. }
+            | Self::OpenExternal { name, .. } => Some(name),
             Self::SavePreferences { .. }
             | Self::LoadLibrary
             | Self::LoadArchive { .. }
@@ -118,6 +124,7 @@ impl JobKind {
         match self {
             Self::Create { .. } | Self::Resume { .. } | Self::Restore { .. } => "starting",
             Self::OpenAgent { .. } => "starting",
+            Self::OpenExternal { .. } => "opening",
             Self::Close { .. } => "closing",
             Self::Rename { .. } => "renaming",
             Self::Title { .. } => "titling",
@@ -137,7 +144,7 @@ impl JobKind {
             Self::Create { .. } => "Creating",
             Self::Resume { .. } => "Resuming",
             Self::Restore { .. } => "Restoring",
-            Self::OpenAgent { .. } => "Opening",
+            Self::OpenAgent { .. } | Self::OpenExternal { .. } => "Opening",
             Self::Close { .. } => "Closing",
             Self::Rename { .. } => "Renaming",
             Self::Title { .. } => "Titling",
