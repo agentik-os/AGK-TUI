@@ -128,6 +128,27 @@ def trust_claude_workspace(home: Path, cwd: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def effective_state(row: sqlite3.Row) -> str:
+    """The signal when a provider hook set one, else the RMUX status."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    signal = row["signal"] if "signal" in keys else None
+    if signal in {"waiting", "attention"} and row["archived_at"] is None:
+        return str(signal)
+    return str(row["status"])
+
+
+def session_signal_line(row: sqlite3.Row, now: float | None = None) -> str | None:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "signal" not in keys or row["signal"] not in {"waiting", "attention"}:
+        return None
+    parts = [str(row["signal"])]
+    if row["signal_reason"]:
+        parts.append(str(row["signal_reason"]))
+    if row["signal_at"]:
+        parts.append(format_age(float(row["signal_at"]), now))
+    return "Signal        " + " · ".join(parts)
+
+
 def session_detail_lines(row: sqlite3.Row) -> list[str]:
     keys = row.keys() if hasattr(row, "keys") else ()
     title = row["title"] if "title" in keys else None
@@ -135,6 +156,7 @@ def session_detail_lines(row: sqlite3.Row) -> list[str]:
         f"Title         {title or '—'}",
         f"Type          {str(row['type']).upper()}",
         f"Status        {str(row['status']).upper()}",
+        *([signal_line] if (signal_line := session_signal_line(row)) else []),
         f"Environment   {str(row['environment']).upper()}",
         f"Client        {row['client'] or '—'}",
         f"Project       {row['project'] or '—'}",
@@ -443,11 +465,17 @@ class RmuxRuntime:
         return run("rmux", "has-session", "-t", f"={name}", check=False).returncode == 0
 
     def create(self, name: str, kind: str, cwd: Path, environment: str,
-               command: list[str]) -> None:
+               command: list[str], runtime_id: str | None = None) -> None:
+        # AGK_RUNTIME_ID lets provider hooks (scripts/agk_signal.py) find the
+        # runtime row of the pane they run in. Respawned panes inherit it.
+        marker = ("-e", f"AGK_RUNTIME_ID={runtime_id}") if runtime_id else ()
         run("rmux", "new-session", "-d", "-s", name, "-n", kind.upper(),
             "-c", str(cwd), "-e", "AGENTIK_RMUX=1",
-            "-e", f"AGENTIK_ENVIRONMENT={environment}",
+            "-e", f"AGENTIK_ENVIRONMENT={environment}", *marker,
             "-e", f"PATH={os.environ.get('PATH', '')}", *interactive_process_command(command))
+
+    def set_environment(self, session: str, key: str, value: str) -> None:
+        run("rmux", "set-environment", "-t", f"={session}", key, value, check=False)
 
     def primary_pane(self, session: str) -> str:
         # "=name:" is the exact session; a bare name is a prefix match.
@@ -543,6 +571,17 @@ class RuntimeRegistry:
             # Hash of the terminal text an auto title was made from, so an
             # idle terminal is not sent to the model again.
             "title_context_hash": "TEXT",
+            # Needs-you signals written by provider hooks (scripts/agk_signal.py).
+            # status stays process truth from RMUX; reconcile never touches these.
+            "signal": "TEXT",          # 'waiting' | 'attention' | NULL
+            "signal_reason": "TEXT",   # short, redacted, at most 60 characters
+            "signal_at": "REAL",       # unix seconds of the last hook write, set or clear
+            "signal_source": "TEXT",   # 'claude', 'claude/<agent_id>', 'codex', 'hermes', 'agk'
+            "seen_at": "REAL",         # last time a person looked at the session in AGK
+            # Provider session the hooks follow after /clear or /resume in the
+            # pane (scripts/agk_signal.py relink); native_session stays the
+            # conversation AGK launched.
+            "signal_session": "TEXT",
         }
         for name, sql_type in additions.items():
             if name not in columns:
@@ -586,9 +625,9 @@ class RuntimeRegistry:
         if kind == "claude":
             trust_claude_workspace(self.env.home, cwd)
         launch = command or [os.environ.get("SHELL", "/bin/bash"), "-l"]
-        self.runtime.create(name, kind, cwd, self.env.name, launch)
-        now = time.time()
         runtime_id = "RT-" + uuid.uuid4().hex[:12].upper()
+        self.runtime.create(name, kind, cwd, self.env.name, launch, runtime_id=runtime_id)
+        now = time.time()
         self.db.execute("""
             INSERT INTO runtime_sessions(
               id,name,type,environment,client,project,mission,hermes_session,
@@ -616,6 +655,16 @@ class RuntimeRegistry:
         self.db.execute(f"UPDATE runtime_sessions SET {fields} WHERE id=?", (*values.values(), row["id"]))
         self.db.commit()
         return self.get(row["id"])  # type: ignore[return-value]
+
+    def clear_signal(self, row: sqlite3.Row) -> None:
+        """Drop any needs-you signal; stamped so a late hook cannot revive it."""
+        now = time.time()
+        self.db.execute(
+            "UPDATE runtime_sessions SET signal=NULL, signal_reason=NULL, signal_at=?, signal_source='agk'"
+            " WHERE id=? AND COALESCE(signal_at, 0) <= ?",
+            (now, row["id"], now),
+        )
+        self.db.commit()
 
     def event(self, row: sqlite3.Row, event: str, payload: dict[str, object] | None = None) -> None:
         self.db.execute(
@@ -673,12 +722,14 @@ class RuntimeRegistry:
         return updated
 
     def archive(self, row: sqlite3.Row) -> sqlite3.Row:
+        self.clear_signal(row)
         updated = self.update(row, status="archived", archived_at=time.time())
         self.event(updated, "runtime.archived")
         return updated
 
     def terminate(self, row: sqlite3.Row) -> sqlite3.Row:
         self.runtime.terminate(row["rmux_session"])
+        self.clear_signal(row)
         updated = self.update(row, status="interrupted", exit_code=-15)
         self.event(updated, "runtime.terminated")
         return updated
@@ -702,6 +753,7 @@ class RuntimeRegistry:
                 f"an RMUX session named {row['rmux_session']} is already running; rename it first"
             )
         updated = self.update(row, archived_at=None, status="interrupted")
+        self.clear_signal(updated)
         self.event(updated, "runtime.restored")
         try:
             restarted = self.restart_frontend(updated)
@@ -721,9 +773,12 @@ class RuntimeRegistry:
     def restart_frontend(self, row: sqlite3.Row) -> sqlite3.Row:
         command = resumable_command(self.env.home, row)
         if self.runtime.has_session(row["rmux_session"]):
+            self._mark_runtime_id(row["rmux_session"], row["id"])
             self.runtime.respawn(row["rmux_session"], row["cwd"], command)
         else:
-            self.runtime.create(row["rmux_session"], row["type"], Path(row["cwd"]), self.env.name, command)
+            self.runtime.create(row["rmux_session"], row["type"], Path(row["cwd"]), self.env.name,
+                                command, runtime_id=row["id"])
+        self.clear_signal(row)
         updated = self.update(row, status="running", exit_code=None)
         self.event(updated, "runtime.frontend_restarted", {"native_session": row["native_session"]})
         return updated
@@ -753,10 +808,12 @@ class RuntimeRegistry:
         desired_cwd = str(cwd.resolve())
         if self.runtime.has_session(row["rmux_session"]):
             if current_command != command or current_cwd != desired_cwd:
+                self._mark_runtime_id(row["rmux_session"], row["id"])
                 self.runtime.respawn(row["rmux_session"], desired_cwd, command)
         else:
             self.runtime.create(
-                row["rmux_session"], "hermes", cwd, self.env.name, command
+                row["rmux_session"], "hermes", cwd, self.env.name, command,
+                runtime_id=row["id"],
             )
         now = time.time()
         self.db.execute(
@@ -777,6 +834,12 @@ class RuntimeRegistry:
             {"command_changed": current_command != command},
         )
         return updated, False
+
+    def _mark_runtime_id(self, session: str, runtime_id: str) -> None:
+        """Give a session created before step 3 its runtime id before a respawn."""
+        setter = getattr(self.runtime, "set_environment", None)
+        if setter is not None:
+            setter(session, "AGK_RUNTIME_ID", runtime_id)
 
     def fork(self, row: sqlite3.Row, name: str) -> sqlite3.Row:
         native = row["native_session"]
@@ -2047,7 +2110,7 @@ def main() -> int:
         print(f"AGK-TUI · {env.name.upper()}\nRMUX {run('rmux','-V').stdout.strip()}")
         for row in registry.rows():
             label = " · ".join(filter(None, [row["title"], row["project"]])) or "—"
-            print(f"{row['status']:<12} {row['type']:<9} {row['name']:<26} {label}")
+            print(f"{effective_state(row):<12} {row['type']:<9} {row['name']:<26} {label}")
         return 0
     if args.command == "doctor": return doctor(env, registry)
     if args.command == "new":
@@ -2088,7 +2151,12 @@ def main() -> int:
         if not row: print("No resumable session.", file=sys.stderr); return 1
         os.execvp("rmux", ["rmux", "attach-session", "-t", row["rmux_session"]])
     if args.command == "info":
-        print(json.dumps(dict(require_runtime(registry, args.target)), indent=2, sort_keys=True)); return 0
+        # JSON stays machine-readable; the signal columns ride along, and the
+        # effective state (signal when set, else status) is added for people.
+        row = require_runtime(registry, args.target)
+        print(json.dumps({**dict(row), "effective_state": effective_state(row)},
+                         indent=2, sort_keys=True))
+        return 0
     if args.command == "archive":
         row = registry.archive(require_runtime(registry, args.target)); print(f"Archived {row['name']}"); return 0
     if args.command in {"kill", "close"}:

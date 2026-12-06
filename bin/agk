@@ -45,6 +45,16 @@ case "${1:-}" in
     fi
     exec python3 "$install_root/scripts/client_control.py" "$@"
     ;;
+  signal)
+    # Manual dispatch of the provider hook command (STEP3-SPEC §2.1), e.g.
+    # `agk signal claude --dry-run < payload.json` (--explain writes for real).
+    # Provider configs call the script directly and skip this wrapper.
+    shift
+    if [ -x "$install_root/venv/bin/python" ]; then
+      exec "$install_root/venv/bin/python" -I "$install_root/scripts/agk_signal.py" "$@"
+    fi
+    exec python3 -I "$install_root/scripts/agk_signal.py" "$@"
+    ;;
   provider|composio|hermes|topology|doctor)
     exec agk-terminal "$@"
     ;;
@@ -71,6 +81,7 @@ Sessions:
   agk rename SESSION NAME
   agk fork SESSION NAME
   agk reconcile
+  agk signal {claude|codex|hermes} [--dry-run|--explain] < hook.json
 
 Setup and health:
   agk --version

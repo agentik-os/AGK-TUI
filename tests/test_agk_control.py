@@ -150,7 +150,7 @@ def test_specialist_start_binds_catalog_profile_and_durable_rmux(tmp_path, monke
         def has_session(self, _name):
             return False
 
-        def create(self, name, kind, cwd, environment, command):
+        def create(self, name, kind, cwd, environment, command, runtime_id=None):
             self.created.append((name, kind, cwd, environment, command))
 
     runtime = Runtime()
@@ -947,3 +947,112 @@ def test_has_session_matches_the_name_exactly(monkeypatch):
     monkeypatch.setattr(agk, "run", fake_run)
     assert agk.RmuxRuntime().has_session("zz-probe") is False
     assert calls == [("rmux", "has-session", "-t", "=zz-probe")]
+
+
+# ---------------------------------------------------------------- step 3 signals
+
+
+SIGNAL_COLUMNS = ("signal", "signal_reason", "signal_at", "signal_source", "seen_at",
+                  "signal_session")
+
+
+def _set_signal(registry, row, state="waiting", reason="allow Bash(git push)?", at=None):
+    registry.db.execute(
+        "UPDATE runtime_sessions SET signal=?, signal_reason=?, signal_at=?, signal_source='claude'"
+        " WHERE id=?", (state, reason, at if at is not None else agk.time.time() - 120, row["id"]))
+    registry.db.commit()
+    return registry.get(row["id"])
+
+
+def test_registry_migration_adds_signal_columns(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    columns = [r[1] for r in registry.db.execute("PRAGMA table_info(runtime_sessions)")]
+    assert all(columns.count(name) == 1 for name in SIGNAL_COLUMNS)
+    registry._migrate()
+    registry2, _calls = _registry(tmp_path, monkeypatch)
+    columns = [r[1] for r in registry2.db.execute("PRAGMA table_info(runtime_sessions)")]
+    assert all(columns.count(name) == 1 for name in SIGNAL_COLUMNS)
+
+
+def test_create_and_restart_pass_the_runtime_id_to_rmux(tmp_path, monkeypatch):
+    registry, calls = _registry(tmp_path, monkeypatch)
+    row = registry.create(name="agentik-shell-sig", kind="shell", cwd=tmp_path)
+    create = [call for call in calls if call[1] == "new-session"][-1]
+    assert f"AGK_RUNTIME_ID={row['id']}" in create
+    assert create[create.index(f"AGK_RUNTIME_ID={row['id']}") - 1] == "-e"
+    # Respawn path: the id is set on the session before the pane restarts.
+    registry2, calls2 = _registry(tmp_path, monkeypatch, live=frozenset({row["rmux_session"]}))
+    fake_run = agk.run
+
+    def with_pane(*args, check=True):
+        result = fake_run(*args, check=check)
+        return completed("%7\n") if args[1] == "list-panes" else result
+
+    monkeypatch.setattr(agk, "run", with_pane)
+    registry2.restart_frontend(registry2.get(row["id"]))
+    names = [call[1] for call in calls2]
+    assert "set-environment" in names
+    setenv = calls2[names.index("set-environment")]
+    assert setenv[1:] == ("set-environment", "-t", f"={row['rmux_session']}",
+                          "AGK_RUNTIME_ID", row["id"])
+    assert names.index("set-environment") < names.index("respawn-pane")
+
+
+def test_archive_terminate_restore_and_restart_clear_the_signal(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    command, native = agk.launch_command("claude")
+    row = registry.create(name="agentik-claude-sig", kind="claude", cwd=tmp_path,
+                          command=command, native_session=native)
+    row = registry.restart_frontend(_set_signal(registry, row))
+    assert row["signal"] is None and row["signal_source"] == "agk"
+    row = registry.terminate(_set_signal(registry, row))
+    assert row["signal"] is None
+    row = registry.archive(_set_signal(registry, row))
+    assert row["signal"] is None
+    row = registry.restore(_set_signal(registry, row, state="attention", reason="done"))
+    assert row["signal"] is None and row["signal_reason"] is None
+    # A hook that started later than the clear still wins.
+    later = _set_signal(registry, row, at=agk.time.time() + 60)
+    registry.clear_signal(later)
+    assert registry.get(row["id"])["signal"] == "waiting"
+
+
+def test_reconcile_never_touches_signal_columns(tmp_path, monkeypatch):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    row = registry.create(name="agentik-shell-busy", kind="shell", cwd=tmp_path)
+    row = _set_signal(registry, row)
+    now = agk.time.time()
+    monkeypatch.setattr(registry.runtime, "panes",
+                        lambda: completed(f"{row['rmux_session']}|0|{now}|bash\n"))
+    registry.reconcile()
+    after = registry.get(row["id"])
+    assert after["status"] == "working"
+    assert (after["signal"], after["signal_reason"], after["signal_at"]) == (
+        row["signal"], row["signal_reason"], row["signal_at"])
+    monkeypatch.setattr(registry.runtime, "panes", lambda: completed(""))
+    registry.reconcile()
+    after = registry.get(row["id"])
+    assert after["status"] == "interrupted" and after["signal"] == "waiting"
+
+
+def test_status_and_info_show_the_effective_state(tmp_path, monkeypatch, capsys):
+    registry, _calls = _registry(tmp_path, monkeypatch)
+    row = _set_signal(registry, registry.create(name="agentik-shell-ask", kind="shell", cwd=tmp_path))
+    assert agk.effective_state(row) == "waiting"
+    lines = agk.session_detail_lines(row)
+    signal = next(line for line in lines if line.startswith("Signal"))
+    assert signal == "Signal        waiting · allow Bash(git push)? · 2m"
+    plain = registry.create(name="agentik-shell-calm", kind="shell", cwd=tmp_path)
+    assert agk.effective_state(plain) == "running"
+    assert not any(line.startswith("Signal") for line in agk.session_detail_lines(plain))
+    monkeypatch.setattr(agk.Environment, "current", lambda: registry.env)
+    monkeypatch.setattr(agk, "RuntimeRegistry", lambda _env: registry)
+    monkeypatch.setattr(registry, "reconcile", lambda: (0, []))
+    monkeypatch.setattr(sys, "argv", ["agk", "status"])
+    assert agk.main() == 0
+    out = capsys.readouterr().out
+    assert any(line.startswith("waiting") and "agentik-shell-ask" in line for line in out.splitlines())
+    monkeypatch.setattr(sys, "argv", ["agk", "info", "agentik-shell-ask"])
+    assert agk.main() == 0
+    info = agk.json.loads(capsys.readouterr().out)
+    assert info["signal"] == "waiting" and info["effective_state"] == "waiting"
