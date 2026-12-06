@@ -256,7 +256,9 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
         .find(|runtime| runtime.native_session.as_deref() == Some("discord-main"))
         .unwrap();
     assert!(main_chat.name.starts_with("operator-chat-continue-launch-"));
-    assert_eq!(main_chat.status, "discord · synced");
+    // A plain state word; the channel is the row's source (STEP4-SPEC §2).
+    assert_eq!(main_chat.status, "synced");
+    assert_eq!(main_chat.source, data::Source::HermesChat("discord".into()));
     assert!(!main_chat.managed && !main_chat.live);
     assert_eq!(main_chat.tokens, 120);
 
@@ -272,6 +274,10 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
     );
     assert_eq!(agent_chat.hermes_profile.as_deref(), Some("research"));
     assert_eq!(agent_chat.tokens, 60);
+    assert_eq!(
+        agent_chat.source,
+        data::Source::HermesChat("telegram".into())
+    );
     assert!(
         snapshot
             .runtimes
@@ -288,6 +294,71 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
     assert_eq!(agent.status, "telegram · synced");
     assert!(!agent.live);
     assert_eq!(snapshot.token_total, 180);
+}
+
+/// P0 (STEP4-SPEC §1): one profile store that cannot be read, or that has
+/// no sessions table, never drops the other stores' synced rows.
+#[test]
+fn bad_profile_store_isolated() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let main = gateway_session_db(&paths.hermes_state_db);
+    main.execute(
+        "INSERT INTO sessions(id,source,session_key,title,started_at,last_activity_at,message_count)
+         VALUES ('discord-main','discord','agent:main:discord:dm:1','Continue',10,30,4)",
+        [],
+    )
+    .unwrap();
+    drop(main);
+    let profiles = paths.hermes_state_db.parent().unwrap().join("profiles");
+    // Not a SQLite database at all.
+    write(profiles.join("broken/state.db"), "this is not sqlite");
+    // A database without the sessions table (a profile that never chatted).
+    let empty = profiles.join("empty/state.db");
+    fs::create_dir_all(empty.parent().unwrap()).unwrap();
+    Connection::open(&empty)
+        .unwrap()
+        .execute_batch("CREATE TABLE other(x INTEGER);")
+        .unwrap();
+
+    let client = RegistryClient::new("operator", paths);
+    for _ in 0..2 {
+        // The second load uses the cached failure (same stamp).
+        let snapshot = client.load(&[]);
+        assert!(
+            snapshot
+                .runtimes
+                .iter()
+                .any(|runtime| runtime.native_session.as_deref() == Some("discord-main")),
+            "{:?}",
+            snapshot.warnings
+        );
+        let store_warnings = snapshot
+            .warnings
+            .iter()
+            .filter(|warning| warning.starts_with("Hermes messaging conversations"))
+            .collect::<Vec<_>>();
+        assert_eq!(store_warnings.len(), 1, "{store_warnings:?}");
+        assert!(store_warnings[0].contains("(broken)"), "{store_warnings:?}");
+    }
+}
+
+#[test]
+fn snapshot_rows_without_a_source_read_as_agk() {
+    let json = r#"{"id":"a","name":"a","kind":"claude","environment":"x","client":null,
+        "project":null,"mission":null,"native_session":null,"rmux_session":"a","cwd":"/",
+        "status":"idle","created_at":0.0,"last_activity":0.0,"tokens":0,"managed":true,
+        "live":true}"#;
+    let runtime: data::RuntimeRecord = serde_json::from_str(json).unwrap();
+    assert_eq!(runtime.source, data::Source::Agk);
+    let chat = data::RuntimeRecord {
+        source: data::Source::HermesChat("discord".into()),
+        ..runtime
+    };
+    let text = serde_json::to_string(&chat).unwrap();
+    let back: data::RuntimeRecord = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.source, data::Source::HermesChat("discord".into()));
+    assert_eq!(back.source.word().as_deref(), Some("via discord"));
 }
 
 #[test]
@@ -1826,7 +1897,20 @@ fn live_pane_facts_identify_unmanaged_sessions_and_replace_stale_status() {
     );
     assert_eq!(infer_session_kind("", "-zsh"), "shell");
     assert_eq!(infer_session_kind("htop", "htop"), "htop");
-    assert_eq!(infer_session_kind("/x/run-thing", "2.1.3"), "terminal");
+    // Claude Code's version-number process name: a probable agent, also
+    // under a shell start (STEP4-SPEC §2.3).
+    assert_eq!(infer_session_kind("/x/run-thing", "2.1.3"), "agent");
+    assert_eq!(infer_session_kind("-zsh", "2.1.31"), "agent");
+    assert_eq!(infer_session_kind("/x/run-thing", "@!"), "terminal");
+    // Pi is a provider; pip is not.
+    assert_eq!(infer_session_kind("pi", "pi"), "pi");
+    assert_eq!(
+        infer_session_kind("/usr/local/bin/pi --resume", "node"),
+        "pi"
+    );
+    assert_eq!(infer_session_kind("pip install x", "pip"), "pip");
+    // External sessions say so.
+    assert_eq!(by_name("work").source, data::Source::External);
 }
 
 fn project_names(snapshot: &data::RegistrySnapshot) -> Vec<&str> {

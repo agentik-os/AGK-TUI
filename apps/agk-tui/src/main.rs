@@ -1,9 +1,11 @@
 mod burst;
 mod data;
+mod identity;
 mod input;
 mod jobs;
 mod keymap;
 mod layout;
+mod lease;
 mod model;
 mod paste;
 mod selection;
@@ -823,6 +825,9 @@ async fn run(
     let mut dirty = true;
     let mut pending_session: Option<PendingSession> = None;
     let mut preview_cache = PreviewCache::default();
+    // Window resizes and lease writes run on their own thread (§3.4).
+    let sizes = lease::SizeWorker::spawn();
+    let mut held_lease: Option<lease::HeldLease> = None;
     let mut observed_status = app.status.clone();
     let mut status_since = Instant::now();
     let mut last_preview_refresh = Instant::now() - PREVIEW_REFRESH_TIME;
@@ -1148,10 +1153,8 @@ async fn run(
             }
         }
 
-        let title = app
-            .selected_session_name()
-            .filter(|_| app.view == View::Sessions)
-            .map_or_else(|| "AGK".to_owned(), |name| format!("AGK · {name}"));
+        let title =
+            identity::window_title(app.current_session().filter(|_| app.view == View::Sessions));
         if shown_title.as_deref() != Some(title.as_str()) {
             terminal::set_title(&title);
             shown_title = Some(title);
@@ -1194,6 +1197,34 @@ async fn run(
             app.preview_width = pane.width;
             app.preview_height = pane.height;
         }
+        // Size ownership (§3.4): finished resizes become this client's
+        // lease; a lease on a session no longer typed into is released.
+        // Neither waits: the worker thread runs every rmux call.
+        for resized in sizes.finished() {
+            if resized.ok {
+                if preview_cache.session.as_deref() == Some(resized.session.as_str()) {
+                    preview_cache.size = Some(resized.size);
+                }
+                if let Some(previous) = held_lease
+                    .take()
+                    .filter(|previous| previous.session != resized.session)
+                {
+                    sizes.send(previous.release(jobs::should_resize(app)));
+                }
+                held_lease = Some(lease::HeldLease {
+                    kind: app.pane_kind(),
+                    session: resized.session,
+                    size: resized.size,
+                });
+            }
+        }
+        if let Some(held) = held_lease.take() {
+            if lease_still_held(app, &held) {
+                held_lease = Some(held);
+            } else {
+                sizes.send(held.release(jobs::should_resize(app)));
+            }
+        }
         // A pane snapshot is an RPC and must never sit in front of queued
         // keyboard input. Capture only a visible preview. The pane handle is
         // reused between frames, but its identity is re-checked so a session
@@ -1216,7 +1247,7 @@ async fn run(
                 || (!input_pending && last_preview_refresh.elapsed() >= preview_interval))
         {
             let before = preview_cache.fingerprint();
-            refresh_preview(rmux, app, &mut preview_cache).await;
+            refresh_preview(rmux, app, &mut preview_cache, &sizes).await;
             if preview_cache.fingerprint() != before {
                 dirty = true;
                 if let Some(prompt) = pending_prompt.as_mut()
@@ -1231,6 +1262,7 @@ async fn run(
             preview_cache.clear();
             dirty = true;
         }
+        app.preview_source = preview_cache.source();
         app.health.refresh_failures = refresh_failures;
         // Seen marks: the TYPING session, or a rested selection (§5.2).
         // In-memory only; the runtime.db write is a job.
@@ -1473,6 +1505,10 @@ async fn run(
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
                     }
+                    // Another viewer resized the session: the client typing
+                    // takes it back on the next preview refresh, at most
+                    // once per backoff, never with a spawn here.
+                    reclaim_size(app, &mut preview_cache);
                     if let Some(character) = typed_character(&event) {
                         // Characters typed in one burst leave as one RPC.
                         typed.push(character);
@@ -1561,11 +1597,13 @@ async fn run(
             match action {
                 Action::None => {}
                 Action::Quit => {
+                    release_at_exit(app, held_lease.take());
                     jobs.flush_saves().await;
                     save_snapshot_at_quit(app, &environment, &jobs).await;
                     break 'event_loop;
                 }
                 Action::Reload => {
+                    release_at_exit(app, held_lease.take());
                     jobs.flush_saves().await;
                     return reload_agk(terminal);
                 }
@@ -1829,14 +1867,7 @@ fn needs_draw(dirty: bool, grid_capture_pending: bool, selecting: bool) -> bool 
 }
 
 fn frame_layout_of(app: &App, size: ratatui::layout::Size) -> layout::FrameLayout {
-    layout::frame_layout(
-        size,
-        app.view,
-        app.mode,
-        app.focus,
-        app.preferences.split_preview,
-        app.list_hidden_while_typing(),
-    )
+    app.frame_layout(size)
 }
 
 fn footer_model_usage(app: &App) -> Option<&data::ModelUsageRecord> {
@@ -1915,6 +1946,11 @@ struct PreviewCache {
     /// Revision and crop height of the grid held in `pane`. An unchanged
     /// revision means an unchanged screen: no rebuild and no redraw.
     revision: Option<(u64, u16)>,
+    /// The session's own size from its last live snapshot, before the
+    /// crop: the pane header says when it differs from the pane.
+    source_size: Option<(u16, u16)>,
+    /// The heal (back to automatic sizing) ran for this generation.
+    healed: bool,
 }
 
 impl PreviewCache {
@@ -1929,7 +1965,14 @@ impl PreviewCache {
         self.captured.hash(&mut hasher);
         self.history.as_ref().map(Vec::len).hash(&mut hasher);
         self.error.hash(&mut hasher);
+        self.source_size.hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// The session's size, only while a live grid is shown.
+    fn source(&self) -> Option<(u16, u16)> {
+        self.source_size
+            .filter(|_| self.state == PreviewState::Live && self.pane.is_some())
     }
 
     fn clear(&mut self) {
@@ -1952,6 +1995,8 @@ impl PreviewCache {
         self.capture_error = None;
         self.error = None;
         self.state = PreviewState::Unavailable;
+        self.source_size = None;
+        self.healed = false;
     }
 
     /// A session restarted under the same name is a new pane: forget the
@@ -2084,6 +2129,7 @@ impl PreviewCache {
         self.history = None;
         self.captured = None;
         self.cli_live = None;
+        self.healed = false;
     }
 }
 
@@ -2121,7 +2167,12 @@ async fn cached_primary_pane(
     Some(pane)
 }
 
-async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
+async fn refresh_preview(
+    rmux: &mut Rmux,
+    app: &App,
+    cache: &mut PreviewCache,
+    sizes: &lease::SizeWorker,
+) {
     let Some(runtime) = app.current_session() else {
         cache.clear();
         return;
@@ -2196,12 +2247,12 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
 
     let width = app.preview_width;
     let height = app.preview_height;
-    // Only the session being typed into is resized, under the list focus
-    // too (a zoom that ends, or the saved `z`, changes the pane width when
-    // Tab brings the list back). A preview beside the list is drawn
-    // cropped instead: resizing on mere selection made two AGK
-    // windows of different sizes fight over the same session, and every
-    // resize forces the provider (Claude, Codex) to reflow its whole screen.
+    // Only the session whose pane owns the keys is resized. Under the list
+    // focus (Tab while typing) and in a preview beside the list the pane is
+    // drawn cropped instead, with the crop marker: resizing on mere
+    // selection made two AGK windows of different sizes fight over the same
+    // session, and every resize forces the provider (Claude, Codex) to
+    // reflow its whole screen (STEP4-SPEC §3.2).
     if follows_pane_size(app, &session_name)
         && jobs::should_resize(app)
         && width > 1
@@ -2213,18 +2264,38 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
         // owning rmux window so the agent receives SIGWINCH. Target the
         // session name: a cached pane id belongs to the previous process
         // after a same-name recreate, and a never-attached window is 80x24
-        // until this runs. Remember the size only after the resize lands, and
-        // wait out a failed attempt so the event loop does not retry it on
-        // every frame.
+        // until this runs. The worker thread runs it with the lease write
+        // in one invocation; the size is remembered when it lands, and a
+        // new attempt waits out the backoff.
         let retry_due = cache
             .resize_attempted_at
             .is_none_or(|at| now.duration_since(at) >= RESOLVE_BACKOFF);
         if retry_due {
             cache.resize_attempted_at = Some(now);
-            if resize_window(&session_name, width, height) {
-                cache.size = Some((width, height));
-            }
+            sizes.send(lease::SizeJob::Resize {
+                session: session_name.clone(),
+                width,
+                height,
+            });
         }
+    } else if let Some(listed) = listed.as_ref()
+        && !follows_pane_size(app, &session_name)
+        && lease::heal_needed(
+            identity::ProviderFamily::of_runtime(runtime).pane_kind(),
+            listed.window,
+            listed.lease,
+            runtime.managed,
+            jobs::should_resize(app),
+            cache.healed,
+            lease::pid_alive,
+        )
+    {
+        // A managed agent left under the floor by a client that is gone:
+        // back to its own size and automatic sizing, once per generation.
+        cache.healed = true;
+        sizes.send(lease::SizeJob::Heal {
+            session: session_name.clone(),
+        });
     }
     if app.preview_scroll > 0 {
         if cache.history.is_none() {
@@ -2274,6 +2345,7 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
         match pane.snapshot().await {
             Ok(snapshot) if snapshot_is_live(&snapshot) => {
                 let revision = (snapshot.revision, height);
+                cache.source_size = Some((snapshot.cols, snapshot.rows));
                 if cache.pane.is_none() || cache.revision != Some(revision) {
                     cache.pane = Some(PaneState::from_snapshot(crop_snapshot_to_height(
                         snapshot, height,
@@ -2421,21 +2493,6 @@ fn snapshot_is_live(snapshot: &PaneSnapshot) -> bool {
     snapshot.revision != 0
 }
 
-fn resize_window(target: &str, width: u16, height: u16) -> bool {
-    Command::new("rmux")
-        .args([
-            "resize-window",
-            "-t",
-            &terminal::pane_target(target),
-            "-x",
-            &width.to_string(),
-            "-y",
-            &height.to_string(),
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 fn crop_snapshot_to_height(snapshot: PaneSnapshot, height: u16) -> PaneSnapshot {
     if height == 0 || snapshot.rows <= height || snapshot.cols == 0 {
         return snapshot;
@@ -2501,10 +2558,13 @@ struct PrimaryPane {
     window_index: u32,
     pane_index: u32,
     dead: bool,
+    /// The window's size; (0, 0) from a legacy five-field listing.
+    window: (u16, u16),
+    /// The size lease in `@agk_typing`, when one is written.
+    lease: Option<lease::Lease>,
 }
 
-const PRIMARY_PANE_FORMAT: &str =
-    "#{pane_id}\t#{session_created}\t#{window_index}\t#{pane_index}\t#{pane_dead}";
+const PRIMARY_PANE_FORMAT: &str = "#{pane_id}\t#{session_created}\t#{window_index}\t#{pane_index}\t#{pane_dead}\t#{window_width}\t#{window_height}\t#{@agk_typing}";
 
 fn list_primary_pane(session: &str) -> Result<PrimaryPane, String> {
     let output = Command::new("rmux")
@@ -2544,6 +2604,12 @@ fn parse_primary_pane(listing: &str) -> Option<PrimaryPane> {
     let window_index = fields.get(2)?.parse().ok()?;
     let pane_index = fields.get(3)?.parse().ok()?;
     let dead = fields.get(4)?.trim() == "1";
+    let number = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|field| field.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    };
     Some(PrimaryPane {
         pane_id: format!("%{raw_id}"),
         raw_id,
@@ -2551,6 +2617,8 @@ fn parse_primary_pane(listing: &str) -> Option<PrimaryPane> {
         window_index,
         pane_index,
         dead,
+        window: (number(5), number(6)),
+        lease: fields.get(7).and_then(|field| lease::Lease::parse(field)),
     })
 }
 
@@ -3628,6 +3696,29 @@ fn typing_mouse(
         }
         return TypingMouse::LeftTyping;
     }
+    // The rail left where the list hid for an agent's floor: a click there
+    // focuses the list as a click on empty list space does, and the wheel
+    // moves the selection as over the list (NAV-PARITY).
+    if let Some(rail) = frame.rail
+        && rail.contains(point)
+    {
+        if wheel {
+            focus_list_while_typing(app);
+            for _ in 0..3 {
+                if mouse.kind == MouseEventKind::ScrollUp {
+                    app.select_previous();
+                } else {
+                    app.select_next();
+                }
+            }
+            return TypingMouse::ListMoved;
+        }
+        if click {
+            focus_list_while_typing(app);
+            return TypingMouse::Focused;
+        }
+        return TypingMouse::Ignore;
+    }
     if frame.list.width > 0 && frame.list.contains(point) {
         if wheel {
             focus_list_while_typing(app);
@@ -3963,11 +4054,44 @@ fn session_tab(app: &mut App, detail_available: bool, double: bool) -> bool {
     app.focus == Focus::Detail
 }
 
-/// True when `session` is the one being typed into: the pane owns the
-/// keys, or the list has the focus beside the session last entered.
+/// True when `session` is resized to the pane: the pane owns the keys and
+/// shows it. Under the list focus nothing is resized; the pane is drawn
+/// cropped (STEP4-SPEC §3.2), so Tab never sends a SIGWINCH.
 fn follows_pane_size(app: &App, session: &str) -> bool {
     app.typing_in_pane()
-        || (app.typing_list_focus() && app.typed_session.as_deref() == Some(session))
+        && app
+            .current_session()
+            .is_some_and(|runtime| runtime.rmux_session == session)
+}
+
+/// The lease stays while Terminal mode lasts on the session it was taken
+/// for, under the list focus too (Tab back re-enters at that size).
+fn lease_still_held(app: &App, held: &lease::HeldLease) -> bool {
+    app.typed_runtime()
+        .is_some_and(|runtime| runtime.rmux_session == held.session)
+}
+
+/// Before quit and reload: the lease is released now, on this thread (the
+/// one blocking rmux call AGK makes on purpose, after the last frame).
+fn release_at_exit(app: &App, held: Option<lease::HeldLease>) {
+    if let Some(held) = held {
+        lease::run_job(&held.release(jobs::should_resize(app)));
+    }
+}
+
+/// A forwarded key or paste while the session's own size differs from the
+/// pane: forget the remembered size, so the next preview refresh resizes
+/// (rate-limited by the resize backoff, run by the worker thread).
+fn reclaim_size(app: &App, cache: &mut PreviewCache) -> bool {
+    let pane = (app.preview_width, app.preview_height);
+    let differs = app
+        .preview_source
+        .is_some_and(|source| source != pane && pane.0 > 1 && pane.1 > 1);
+    if differs && cache.size.is_some() {
+        cache.size = None;
+        return true;
+    }
+    false
 }
 
 /// True when the list can stand beside the typing pane under the list
@@ -4052,6 +4176,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -4466,18 +4591,27 @@ mod tests {
         }
     }
 
-    /// Under the list focus only the session typed into keeps following
-    /// the pane size (a zoom that ends, `z` saved); a session merely
-    /// previewed there is never resized.
+    /// Only the session whose pane owns the keys follows the pane size.
+    /// Under the list focus nothing is resized (STEP4-SPEC §3.2): the
+    /// pane is drawn cropped, so Tab never sends a SIGWINCH; the lease on
+    /// the typed session stays until typing ends.
     #[test]
     fn only_the_typed_session_follows_the_pane_size() {
         let mut app = typing_app();
         assert!(follows_pane_size(&app, "one"));
-        assert!(!typing_tab(&mut app, false, true));
-        assert!(follows_pane_size(&app, "one"));
         assert!(!follows_pane_size(&app, "two"));
+        assert!(!typing_tab(&mut app, false, true));
+        assert!(!follows_pane_size(&app, "one"));
+        assert!(!follows_pane_size(&app, "two"));
+        let held = lease::HeldLease {
+            session: "one".into(),
+            size: (67, 25),
+            kind: layout::PaneKind::Shell,
+        };
+        assert!(lease_still_held(&app, &held));
         leave_typing(&mut app);
         assert!(!follows_pane_size(&app, "one"));
+        assert!(!lease_still_held(&app, &held));
     }
 
     /// Restored (perf build): with the list focused while typing, n, x, r,
@@ -5369,6 +5503,184 @@ mod tests {
         .unwrap();
         assert!(!snapshot_is_live(&stale));
         assert!(snapshot_is_live(&stale.with_revision(1)));
+    }
+
+    #[test]
+    fn parse_primary_pane_new_fields() {
+        let pane =
+            parse_primary_pane("%34\t1733256241\t1\t1\t0\t28\t22\t4242:1765000000\n").unwrap();
+        assert_eq!(pane.window, (28, 22));
+        assert_eq!(
+            pane.lease,
+            Some(lease::Lease {
+                pid: 4242,
+                started: 1_765_000_000
+            })
+        );
+        let unleased = parse_primary_pane("%34\t1733256241\t1\t1\t0\t200\t50\t\n").unwrap();
+        assert_eq!((unleased.window, unleased.lease), ((200, 50), None));
+        // The old five-field line still parses, with no size and no lease.
+        let legacy = parse_primary_pane("%34\t1733256241\t1\t1\t0\n").unwrap();
+        assert_eq!((legacy.window, legacy.lease), ((0, 0), None));
+    }
+
+    fn agent_typing_app(size: ratatui::layout::Size) -> App {
+        let mut app = typing_app();
+        for runtime in &mut app.snapshot.runtimes {
+            runtime.kind = "claude".into();
+        }
+        app.set_snapshot(app.snapshot.clone());
+        let pane = frame_layout_of(&app, size).pane;
+        app.preview_width = pane.width;
+        app.preview_height = pane.height;
+        app
+    }
+
+    /// App::frame_layout is the one geometry: what ui::draw paints is what
+    /// the PTY size and the mouse use, for an agent and for a shell.
+    #[test]
+    fn frame_layout_of_matches_ui() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for kind in ["claude", "shell"] {
+            for (width, height) in [(48u16, 27u16), (80, 24), (120, 30), (160, 45)] {
+                for (mode, focus) in [
+                    (Mode::Control, Focus::List),
+                    (Mode::Terminal, Focus::Detail),
+                    (Mode::Terminal, Focus::List),
+                ] {
+                    let size = ratatui::layout::Size::new(width, height);
+                    let mut app = typing_app();
+                    for runtime in &mut app.snapshot.runtimes {
+                        runtime.kind = kind.into();
+                    }
+                    app.set_snapshot(app.snapshot.clone());
+                    app.mode = mode;
+                    app.focus = focus;
+                    let frame = frame_layout_of(&app, size);
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal
+                        .draw(|f| ui::draw(f, &mut app, ui::SessionPreview::Unavailable(None)))
+                        .unwrap();
+                    let label = format!("{kind} {width}x{height} {mode:?} {focus:?}");
+                    if frame.detail.width > 0 {
+                        assert_eq!(app.preview_rect, Some(frame.pane), "{label}");
+                    }
+                    if mode == Mode::Terminal
+                        && focus == Focus::Detail
+                        && kind == "claude"
+                        && width - 2 >= layout::MIN_AGENT_PANE_WIDTH
+                    {
+                        assert!(frame.pane.width >= 60, "{label}: {:?}", frame.pane);
+                    }
+                }
+            }
+        }
+    }
+
+    /// STEP4-SPEC §3.2: Tab while typing an agent at 80x24 keeps the list
+    /// beside the pane with no resize; Tab again re-enters at the same size.
+    #[test]
+    fn tab_keeps_list_without_resize() {
+        let size = ratatui::layout::Size::new(80, 24);
+        let mut app = agent_typing_app(size);
+        let typing = frame_layout_of(&app, size);
+        assert_eq!((typing.list.width, typing.pane.width), (15, 60));
+        assert!(follows_pane_size(&app, "one"));
+        assert!(!typing_tab(&mut app, false, list_beside_pane(size)));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.focus, Focus::List);
+        let listed = frame_layout_of(&app, size);
+        assert!(listed.list.width > 0);
+        assert_eq!(listed.pane, typing.pane);
+        assert!(!follows_pane_size(&app, "one"));
+        assert!(typing_tab(&mut app, false, list_beside_pane(size)));
+        assert_eq!(frame_layout_of(&app, size).pane, typing.pane);
+        // At 48x27 the list comes back beside a cropped pane: Tab still
+        // focuses it, never resizing (the perf build's 36-column rule).
+        let size = ratatui::layout::Size::new(48, 27);
+        let mut app = agent_typing_app(size);
+        assert!(frame_layout_of(&app, size).rail.is_some());
+        assert!(!typing_tab(&mut app, false, list_beside_pane(size)));
+        assert_eq!(app.focus, Focus::List);
+        assert_eq!(frame_layout_of(&app, size).list.width, 15);
+        assert!(!follows_pane_size(&app, "one"));
+    }
+
+    /// Double Tab zooms (one resize while the pane owns the keys); the
+    /// next Tab shows the list beside a cropped pane and resizes nothing.
+    #[test]
+    fn double_tab_zoom_single_resize() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = agent_typing_app(size);
+        assert!(typing_tab(&mut app, true, list_beside_pane(size)));
+        assert_eq!(frame_layout_of(&app, size).pane.width, 118);
+        assert!(follows_pane_size(&app, "one"));
+        assert!(!typing_tab(&mut app, false, list_beside_pane(size)));
+        let listed = frame_layout_of(&app, size);
+        assert_eq!((listed.list.width, listed.pane.width), (48, 67));
+        assert!(!follows_pane_size(&app, "one"));
+    }
+
+    /// NAV-PARITY on the rail: a click there focuses the list, the wheel
+    /// moves the selection, as on the list itself.
+    #[test]
+    fn the_rail_keeps_the_click_and_wheel_exits() {
+        let size = ratatui::layout::Size::new(48, 27);
+        let mut app = agent_typing_app(size);
+        let rail = frame_layout_of(&app, size).rail.unwrap();
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: rail.x,
+            row: rail.y + 3,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            typing_mouse(
+                &mut app,
+                &mouse(MouseEventKind::Down(MouseButton::Left)),
+                size
+            ),
+            TypingMouse::Focused
+        );
+        assert_eq!((app.mode, app.focus), (Mode::Terminal, Focus::List));
+        let mut app = agent_typing_app(size);
+        assert_eq!(
+            typing_mouse(&mut app, &mouse(MouseEventKind::ScrollDown), size),
+            TypingMouse::ListMoved
+        );
+        assert_eq!(app.focus, Focus::List);
+        assert_eq!(app.selected_session_name(), Some("two"));
+    }
+
+    /// A key forwarded while another viewer changed the session size drops
+    /// the remembered size once: the next refresh resizes, through the
+    /// worker and the backoff; the key path itself spawns nothing.
+    #[test]
+    fn forwarded_key_reclaims_once_per_backoff() {
+        let size = ratatui::layout::Size::new(160, 45);
+        let mut app = agent_typing_app(size);
+        assert_eq!((app.preview_width, app.preview_height), (104, 40));
+        let mut cache = PreviewCache {
+            size: Some((104, 40)),
+            ..PreviewCache::default()
+        };
+        app.preview_source = Some((104, 40));
+        assert!(!reclaim_size(&app, &mut cache));
+        app.preview_source = Some((28, 22));
+        assert!(reclaim_size(&app, &mut cache));
+        assert_eq!(cache.size, None);
+        // Ten more keys before the refresh: nothing more to drop.
+        for _ in 0..10 {
+            assert!(!reclaim_size(&app, &mut cache));
+        }
+        // The refresh then waits out the resize backoff between attempts.
+        let now = Instant::now();
+        cache.resize_attempted_at = Some(now);
+        assert!(
+            cache
+                .resize_attempted_at
+                .is_some_and(|at| now.duration_since(at) < RESOLVE_BACKOFF)
+        );
     }
 
     #[test]

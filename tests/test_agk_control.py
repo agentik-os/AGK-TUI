@@ -74,6 +74,40 @@ def test_create_persists_runtime_metadata_and_rmux_marker(tmp_path, monkeypatch)
     assert any(value.startswith("PATH=") for value in create_call)
 
 
+def test_create_sets_rmux_identity_options(tmp_path, monkeypatch):
+    calls = []
+    def fake_run(*args, check=True):
+        calls.append(args)
+        return completed(returncode=1 if args[1:3] == ("has-session", "-t") else 0)
+    monkeypatch.setattr(agk, "run", fake_run)
+    env = agk.Environment("agentik", tmp_path, tmp_path / "workspace" / "projects")
+    registry = agk.RuntimeRegistry(env)
+    row = registry.create(name="agentik-claude-dev", kind="claude", cwd=tmp_path,
+                          command=["claude"])
+    assert ("rmux", "set-option", "-t", "=agentik-claude-dev", "@agk_tag", "CLAUDE") in calls
+    registry.create(name="agentik-unlock-dev", kind="hermes", cwd=tmp_path,
+                    hermes_profile="unlock-agent", command=["hermes"])
+    assert ("rmux", "set-option", "-t", "=agentik-unlock-dev", "@agk_tag", "UNLOCK") in calls
+    calls.clear()
+    registry.set_title(row, "Fix Stripe retries")
+    assert ("rmux", "set-option", "-t", "=agentik-claude-dev", "@agk_title",
+            "Fix Stripe retries") in calls
+    assert ("rmux", "set-option", "-t", "=agentik-claude-dev", "@agk_tag", "CLAUDE") in calls
+    calls.clear()
+    registry.set_title(registry.get(row["id"]), None)
+    assert ("rmux", "set-option", "-u", "-t", "=agentik-claude-dev", "@agk_title") in calls
+
+
+def test_kind_tags_mirror_the_tui_and_fit_six_columns():
+    for kind in agk.TYPES | {"pi", "node", ""}:
+        tag = agk.kind_tag(kind)
+        assert tag and len(tag) <= 6 and tag == tag.upper(), kind
+    assert agk.kind_tag("opencode") == "OPENCD"
+    assert agk.kind_tag("openrouter") == "ROUTER"
+    assert agk.kind_tag("hermes", "unlock-agent") == "UNLOCK"
+    assert agk.kind_tag("workflow") == "AGENT"
+
+
 def test_create_rejects_cwd_outside_linux_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(agk, "run", lambda *args, **kwargs: completed(returncode=1))
     registry = agk.RuntimeRegistry(agk.Environment("private", tmp_path / "private", tmp_path / "private" / "projects"))

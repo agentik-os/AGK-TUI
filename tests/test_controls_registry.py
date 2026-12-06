@@ -1,5 +1,6 @@
 """The control registry (docs/redesign-2026-12/CONTROLS.md) stays honest:
-every control has a home after steps 2 and 3, and every test it names exists."""
+every control has a home after steps 2 and 3, step 4a's controls have their
+own table, and every test it names exists."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ def _tables(text: str) -> dict[str, tuple[list[str], list[list[str]]]]:
     tables: dict[str, tuple[list[str], list[list[str]]]] = {}
     section = None
     for line in text.splitlines():
-        heading = re.match(r"^## ([A-L])\. ", line)
+        heading = re.match(r"^## ([A-M])\. ", line)
         if heading:
             section = heading.group(1)
             continue
@@ -92,6 +93,25 @@ def test_every_control_has_a_step_three_home():
         assert all(row), row
     keys = [row[0] for row in tables["J"][1]]
     assert any(key.startswith("alert ") for key in keys), keys
+
+
+def test_every_step_four_a_control_has_a_row_and_a_test():
+    tables = _tables(CONTROLS.read_text(encoding="utf-8"))
+    header, rows = tables["M"]
+    assert header == ["#", "Control", "After step 4a", "Test", "Clicked (step 4a)"], header
+    assert [int(row[0]) for row in rows] == list(range(156, 175))
+    for row in rows:
+        assert len(row) == len(header), row
+        assert all(row), row
+    # Rows step 4a changes say so in their step-3 cell.
+    for section in "GHI":
+        header, rows = tables[section]
+        column = header.index("After step 3")
+        changed = {row[0] for row in rows if "**Step 4a:**" in row[column]}
+        assert changed, section
+    spec = (DOCS / "STEP4-SPEC.md").read_text(encoding="utf-8")
+    for number in range(156, 175):
+        assert f"#{number}" in spec or str(number) in spec, number
 
 
 def test_controls_registry_names_only_existing_tests():

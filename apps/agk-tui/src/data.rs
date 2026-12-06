@@ -118,6 +118,36 @@ pub struct RuntimeRecord {
     /// Health uses it to say when each provider last reported.
     #[serde(default)]
     pub signal_stamp: Option<(String, f64)>,
+    /// Where the session lives, beside what runs in it (STEP4-SPEC §2).
+    /// Snapshots saved before step 4 have no field and read as AGK.
+    #[serde(default)]
+    pub source: Source,
+}
+
+/// Where a session lives: started by AGK, found running in RMUX, or a
+/// Hermes messaging conversation synced from a channel. The provider (what
+/// runs) is `kind`; this is the other half of a row's identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "channel", rename_all = "snake_case")]
+pub enum Source {
+    #[default]
+    Agk,
+    /// A live RMUX session with no AGK registry row.
+    External,
+    /// A Hermes gateway conversation; the channel is lowercase (`discord`).
+    HermesChat(String),
+}
+
+impl Source {
+    /// The word a row, the pane header and the window title show; `None`
+    /// for a session AGK started.
+    pub fn word(&self) -> Option<String> {
+        match self {
+            Self::Agk => None,
+            Self::External => Some("external".into()),
+            Self::HermesChat(channel) => Some(format!("via {channel}")),
+        }
+    }
 }
 
 /// What a provider hook reported: blocked on a person, or turn ended.
@@ -599,8 +629,8 @@ type ProjectScan = Option<(Instant, Vec<ControlObject>)>;
 /// (session id, source, title, cwd, started_at, last activity).
 type GatewayRow = (String, String, String, String, f64, f64);
 
-/// Cached conversation rows per Hermes state database.
-type GatewayCache = HashMap<PathBuf, (FileStamp, Vec<GatewayRow>)>;
+/// Cached conversation rows (or the read error) per Hermes state database.
+type GatewayCache = HashMap<PathBuf, (FileStamp, std::result::Result<Vec<GatewayRow>, String>)>;
 
 /// How long the MCP inventory is reused before it is read again.
 const MCP_INVENTORY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -692,7 +722,7 @@ impl RegistryClient {
             }
         };
 
-        match self.load_synced_gateway_conversations(&snapshot.runtimes) {
+        match self.load_synced_gateway_conversations(&snapshot.runtimes, &mut snapshot.warnings) {
             Ok(records) => snapshot.runtimes.extend(records),
             Err(error) => warn(
                 &mut snapshot.warnings,
@@ -849,6 +879,7 @@ impl RegistryClient {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                source: Source::Agk,
                 tokens: 0,
                 model_usage: Vec::new(),
                 managed: true,
@@ -1022,6 +1053,7 @@ impl RegistryClient {
                 signal,
                 seen_at,
                 signal_stamp,
+                source: Source::Agk,
             });
         }
 
@@ -1039,9 +1071,12 @@ impl RegistryClient {
     /// Surface active messaging conversations as resumable, read-only rows.
     /// Hermes keeps the transcript authoritative; pressing Enter in the TUI
     /// later creates a normal AGK/RMUX frontend around this exact session ID.
+    /// One store that cannot be read is a warning for that store only: the
+    /// other profiles' conversations still load (STEP4-SPEC §1).
     fn load_synced_gateway_conversations(
         &self,
         runtimes: &[RuntimeRecord],
+        warnings: &mut Vec<String>,
     ) -> Result<Vec<RuntimeRecord>> {
         let mut stores = vec![(None, self.paths.hermes_state_db.clone())];
         if let Some(hermes_root) = self.paths.hermes_state_db.parent()
@@ -1090,12 +1125,24 @@ impl RegistryClient {
         cache.retain(|path, _| stores.iter().any(|(_, database)| database == path));
         for (profile, database) in stores {
             let stamp = FileStamp::of(&database);
-            let rows = match cache.get(&database) {
-                Some((cached, rows)) if *cached == stamp => rows.clone(),
+            // A failure is cached with its stamp too: a broken database is
+            // not reopened on every refresh, only once it changes.
+            let read = match cache.get(&database) {
+                Some((cached, read)) if *cached == stamp => read.clone(),
                 _ => {
-                    let rows = read_gateway_rows(&database)?;
-                    cache.insert(database.clone(), (stamp, rows.clone()));
-                    rows
+                    let read = read_gateway_rows(&database).map_err(|error| format!("{error:#}"));
+                    cache.insert(database.clone(), (stamp, read.clone()));
+                    read
+                }
+            };
+            let rows = match read {
+                Ok(rows) => rows,
+                Err(error) => {
+                    warnings.push(format!(
+                        "Hermes messaging conversations ({}): {error}",
+                        profile.as_deref().unwrap_or("main")
+                    ));
+                    continue;
                 }
             };
             let workspace = hermes_workspace_for_state_db(&database);
@@ -1155,7 +1202,8 @@ impl RegistryClient {
                     } else {
                         cwd
                     },
-                    status: format!("{} · synced", source.to_ascii_lowercase()),
+                    // A plain state word: the channel is the row's source.
+                    status: "synced".into(),
                     created_at,
                     last_activity,
                     tokens: 0,
@@ -1166,6 +1214,7 @@ impl RegistryClient {
                     signal: None,
                     seen_at: None,
                     signal_stamp: None,
+                    source: Source::HermesChat(source.to_ascii_lowercase()),
                 });
             }
         }
@@ -1874,7 +1923,12 @@ pub fn attach_agent_state(agents: &mut [AgentRecord], runtimes: &[RuntimeRecord]
             .count();
         agent.runtime_id = running.map(|record| record.id.clone());
         agent.status = running
-            .map(|record| record.status.clone())
+            .map(|record| match &record.source {
+                // The Library has no source column: the channel stays in
+                // the agent's status word.
+                Source::HermesChat(channel) => format!("{channel} · {}", record.status),
+                _ => record.status.clone(),
+            })
             .unwrap_or_else(|| {
                 if synced > 0 {
                     format!("{synced} synced")
@@ -2082,7 +2136,10 @@ fn read_gateway_rows(database: &Path) -> Result<Vec<GatewayRow>> {
     let Some(connection) = open_read_only(database)? else {
         return Ok(Vec::new());
     };
-    let columns = table_columns(&connection, "sessions")?;
+    // A profile that never chatted may have no sessions table yet.
+    let Some(columns) = optional_table_columns(&connection, "sessions")? else {
+        return Ok(Vec::new());
+    };
     if !["id", "source", "session_key", "started_at"]
         .iter()
         .all(|column| columns.contains(*column))
@@ -2418,6 +2475,7 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
         signal: None,
         seen_at: None,
         signal_stamp: None,
+        source: Source::External,
     }
 }
 
@@ -2525,7 +2583,7 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
             "hermes".into()
         };
     }
-    for provider in ["claude", "codex", "opencode"] {
+    for provider in ["claude", "codex", "opencode", "pi"] {
         if has(provider) {
             return provider.into();
         }
@@ -2537,10 +2595,16 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
         .trim_start_matches('-')
         .to_ascii_lowercase();
     const SHELLS: [&str; 7] = ["zsh", "bash", "fish", "sh", "dash", "nu", "login"];
-    for provider in ["hermes", "claude", "codex", "opencode"] {
+    for provider in ["hermes", "claude", "codex", "opencode", "pi"] {
         if current == provider {
             return provider.into();
         }
+    }
+    // Claude Code names its process after its version (`2.1.31`), also
+    // when it was started by hand in a shell: a probable agent, never
+    // classed by what it prints.
+    if version_like(&current) {
+        return "agent".into();
     }
     if SHELLS.contains(&current.as_str())
         || words.is_empty()
@@ -2553,6 +2617,14 @@ pub fn infer_session_kind(start_command: &str, current_command: &str) -> String 
     } else {
         current
     }
+}
+
+/// `2.1.31`: digits separated by dots, at least one dot.
+fn version_like(command: &str) -> bool {
+    command.contains('.')
+        && command.split('.').all(|part| {
+            !part.is_empty() && part.chars().all(|character| character.is_ascii_digit())
+        })
 }
 
 /// Replaces stored guesses with what RMUX reports right now.

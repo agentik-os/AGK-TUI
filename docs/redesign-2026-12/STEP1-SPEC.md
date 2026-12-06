@@ -193,6 +193,8 @@ Because `panel()` loses its title, every caller loses its uppercase title (" SES
 
 The age is computed from `last_activity` at draw time with `App::now()`. That function is `chrono::Utc::now()`, or the override field `App.clock` in tests. Ages are whole minutes, so they change only when a redraw happens for another reason. No timer is added.
 
+> **Step 4a (STEP4-SPEC §2.2):** line 2 is now `   {TAG}  {source · }{project} · {state}`: the provider tag in a fixed six-column uppercase slot (CLAUDE, CODEX, HERMES, UNLOCK, OPENCD, ROUTER, PI, SHELL, AGENT), muted, never the accent; then `via discord` or `external` when the session does not live in AGK. The lowercase `kind` below is the step-1 form.
+
 **Line 2:** three spaces, then `kind · project · state`, in muted. Each part comes from existing data:
 - **kind:** the lowercase kind (`claude`, `codex`, `hermes`, `opencode`, `openrouter`, `terminal`). A runtime with `hermes_profile == "unlock-agent"` reads `unlock`.
 - **project:** `project`, else `client`, else the basename of `home_relative(cwd)`, else `~`.

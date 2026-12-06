@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::identity::ProviderFamily;
+use crate::layout::{FrameLayout, PaneKind};
 use crate::{
     data::{
         AgentRecord, CapabilityRecord, ControlObject, LibrarySnapshot, McpOutcome, OsPackage,
@@ -757,6 +759,8 @@ pub fn row_state(runtime: &RuntimeRecord) -> RowState {
         "waiting" | "attention" => (StateKind::NeedsYou, "waiting".to_owned()),
         "working" | "running" | "active" | "live" => (StateKind::Working, "working".to_owned()),
         "idle" | "ready" => (StateKind::Idle, "idle".to_owned()),
+        // A Hermes messaging conversation; the channel is its source.
+        "synced" => (StateKind::Idle, "synced".to_owned()),
         "interrupted" => (StateKind::Ended, "interrupted".to_owned()),
         "exited" => (StateKind::Ended, "ended".to_owned()),
         "failed" | "error" => (StateKind::Failed, "failed".to_owned()),
@@ -990,6 +994,10 @@ pub struct App {
     pub status: Option<String>,
     pub footer: FooterSnapshot,
     pub preview_width: u16,
+    /// The previewed session's own size (`cols × rows` of its last
+    /// snapshot, before the crop), when a live grid is held. The pane
+    /// header compares it with the pane (STEP4-SPEC §3.3).
+    pub preview_source: Option<(u16, u16)>,
     pub preview_height: u16,
     /// Lines above the live tail in the selected RMUX pane.
     pub preview_scroll: u16,
@@ -1103,6 +1111,7 @@ impl App {
             status: None,
             footer: FooterSnapshot::default(),
             preview_width: 0,
+            preview_source: None,
             preview_height: 0,
             preview_scroll: 0,
             preview_max_scroll: 0,
@@ -1601,6 +1610,43 @@ impl App {
         self.preferences.hide_list_while_typing || self.expanded
     }
 
+    /// The runtime typed into: the session the last entry typed into,
+    /// while Terminal mode lasts.
+    pub fn typed_runtime(&self) -> Option<&RuntimeRecord> {
+        if self.mode != Mode::Terminal {
+            return None;
+        }
+        let name = self.typed_session.as_deref()?;
+        self.snapshot
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == name)
+    }
+
+    /// What the pane holds, for its width floor. In Terminal mode it is the
+    /// session typed into, so moving the selection under the list focus
+    /// never makes the pane jump; otherwise the selected session.
+    pub fn pane_kind(&self) -> PaneKind {
+        self.typed_runtime()
+            .or_else(|| self.current_session())
+            .map_or(PaneKind::Shell, |runtime| {
+                ProviderFamily::of_runtime(runtime).pane_kind()
+            })
+    }
+
+    /// The one frame for drawing, the PTY size and mouse hits.
+    pub fn frame_layout(&self, size: ratatui::layout::Size) -> FrameLayout {
+        crate::layout::frame_layout_for(
+            size,
+            self.view,
+            self.mode,
+            self.focus,
+            self.preferences.split_preview,
+            self.list_hidden_while_typing(),
+            self.pane_kind(),
+        )
+    }
+
     /// True while a full-screen program (not RMUX) owns scrolling in the
     /// selected pane: less, top, vim. History keys and the wheel are its own.
     pub fn program_owns_screen(&self) -> bool {
@@ -1904,6 +1950,7 @@ impl App {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                source: Default::default(),
                 tokens: 0,
                 model_usage: Vec::new(),
                 managed: false,
@@ -2552,6 +2599,7 @@ fn session_matches(query: &str, item: &RuntimeRecord) -> bool {
     matches_query(
         query,
         &[
+            &crate::identity::identity_terms(item),
             &item.name,
             item.title.as_deref().unwrap_or(""),
             &item.kind,
@@ -2587,6 +2635,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -3050,6 +3099,7 @@ mod session_order_tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,

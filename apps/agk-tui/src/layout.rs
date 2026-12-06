@@ -36,12 +36,43 @@ pub struct FrameLayout {
     /// Row h-1.
     pub hint: Rect,
     pub compact: bool,
+    /// Two columns on the left edge while an agent is typed into on a
+    /// terminal too narrow for any list beside its 60-column pane: a click
+    /// or the wheel there leaves the pane as on the list (NAV-PARITY).
+    pub rail: Option<Rect>,
 }
 
-/// Computes every rect of the frame. `Mode` does not change the geometry
-/// except through `hide_list_typing`, which applies only while the pane
-/// owns the keys: with the focus on the list (Tab while typing) the list
-/// is always shown.
+/// What a pane holds, for its width floor while typing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PaneKind {
+    /// A shell or any other program: today's geometry, 20 columns at least.
+    #[default]
+    Shell,
+    /// An agent TUI (Claude, Codex, Hermes, …): 60 columns at least.
+    Agent,
+}
+
+/// Narrowest typing pane for an agent: below it Claude Code's footer, the
+/// Codex composer hints and the Hermes tables wrap badly.
+pub const MIN_AGENT_PANE_WIDTH: u16 = 60;
+/// Narrowest typing pane for a shell.
+pub const MIN_SHELL_PANE_WIDTH: u16 = 20;
+/// The last list width tried before the list is hidden for the floor.
+pub const FIXED_TYPING_LIST_WIDTH: u16 = 16;
+/// Width of the rail kept when the list is hidden for an agent's floor.
+pub const RAIL_WIDTH: u16 = 2;
+
+impl PaneKind {
+    pub const fn min_width(self) -> u16 {
+        match self {
+            Self::Agent => MIN_AGENT_PANE_WIDTH,
+            Self::Shell => MIN_SHELL_PANE_WIDTH,
+        }
+    }
+}
+
+/// The frame for a shell pane (every caller that has no session kind:
+/// tests, overlays). Production code goes through `App::frame_layout`.
 pub fn frame_layout(
     size: Size,
     view: View,
@@ -49,6 +80,31 @@ pub fn frame_layout(
     focus: Focus,
     split_preview: bool,
     hide_list_typing: bool,
+) -> FrameLayout {
+    frame_layout_for(
+        size,
+        view,
+        mode,
+        focus,
+        split_preview,
+        hide_list_typing,
+        PaneKind::Shell,
+    )
+}
+
+/// Computes every rect of the frame. `Mode` does not change the geometry
+/// except through `hide_list_typing`, which applies only while the pane
+/// owns the keys: with the focus on the list (Tab while typing) the list
+/// is always shown. `kind` sets the typing pane's width floor (STEP4-SPEC
+/// §3): the list beside it narrows, then hides behind a rail for an agent.
+pub fn frame_layout_for(
+    size: Size,
+    view: View,
+    mode: Mode,
+    focus: Focus,
+    split_preview: bool,
+    hide_list_typing: bool,
+    kind: PaneKind,
 ) -> FrameLayout {
     let width = size.width;
     let height = size.height;
@@ -77,7 +133,29 @@ pub fn frame_layout(
         split_preview,
         hide_list_typing,
         compact,
+        kind,
     );
+    // The rail: an agent typed into with no list that leaves its floor.
+    let typing_pane = mode == Mode::Terminal && view == View::Sessions && focus == Focus::Detail;
+    let rail = (typing_pane
+        && kind == PaneKind::Agent
+        && split_preview
+        && !hide_list_typing
+        && list.width == 0
+        && content.width >= RAIL_WIDTH + 8
+        // Never the column that would take the pane under its floor.
+        && (content.width.saturating_sub(RAIL_WIDTH + 1) >= kind.min_width()
+            || content.width.saturating_sub(2) < kind.min_width()))
+    .then(|| Rect::new(content.x, content.y, RAIL_WIDTH, content.height));
+    let detail = match rail {
+        Some(rail) => Rect::new(
+            rail.right(),
+            detail.y,
+            detail.right().saturating_sub(rail.right()),
+            detail.height,
+        ),
+        None => detail,
+    };
     let pane_x = detail.x + u16::from(detail.x == 0 && detail.width > 2);
     let pane_width = detail
         .right()
@@ -103,6 +181,7 @@ pub fn frame_layout(
         bottom_rule,
         hint,
         compact,
+        rail,
     }
 }
 
@@ -117,6 +196,7 @@ pub fn list_width(width: u16) -> u16 {
 pub const HAIRLINE_PAD: u16 = 2;
 
 /// Splits a content rect into list, hairline and right column.
+#[allow(clippy::too_many_arguments)]
 pub fn columns(
     area: Rect,
     view: View,
@@ -125,35 +205,39 @@ pub fn columns(
     split_preview: bool,
     hide_list_typing: bool,
     compact: bool,
+    kind: PaneKind,
 ) -> (Rect, Option<Rect>, Rect) {
     let hidden_list = Rect::new(area.x, area.y, 0, area.height);
     let hidden_detail = Rect::new(area.right(), area.y, 0, area.height);
     let typing = mode == Mode::Terminal && view == View::Sessions;
     if typing && focus == Focus::List {
         // Tab while typing: the list stands beside the pane whenever it
-        // fits, compact and split-off included, as in the perf build.
-        let list_width = typing_list_width(area.width, compact);
-        return if typing_list_fits(area.width, compact) {
-            split_columns(area, list_width)
-        } else {
-            (hidden_list, None, area)
+        // fits, compact and split-off included, as in the perf build. The
+        // pane keeps the typing width when a list fits there; otherwise it
+        // is drawn cropped (never resized) beside the usual list.
+        return match typing_list_width(area.width, compact, kind)
+            .filter(|_| split_preview && !hide_list_typing)
+            .or_else(|| list_focus_list_width(area.width, compact))
+        {
+            Some(list_width) => split_columns(area, list_width),
+            None => (hidden_list, None, area),
         };
     }
     if typing && (!split_preview || hide_list_typing) {
         return (hidden_list, None, area);
     }
-    if typing && compact {
-        // Compact typing keeps the perf build's narrow list beside the
-        // pane, so a click or the wheel on it leaves typing, and Tab
-        // changes the focus without changing the pane size.
-        return if typing_list_fits(area.width, compact) {
-            split_columns(area, typing_list_width(area.width, compact))
-        } else {
-            (hidden_list, None, area)
+    if typing {
+        // The list beside the typing pane: the usual width, then the narrow
+        // one, then 16 columns, the first that leaves the pane its floor.
+        // A click or the wheel on it leaves typing, and Tab changes the
+        // focus without changing the pane size.
+        return match typing_list_width(area.width, compact, kind) {
+            Some(list_width) => split_columns(area, list_width),
+            None => (hidden_list, None, area),
         };
     }
     if compact {
-        return if focus == Focus::Detail || typing {
+        return if focus == Focus::Detail {
             (hidden_list, None, area)
         } else {
             (area, None, hidden_detail)
@@ -188,21 +272,54 @@ fn split_columns(area: Rect, list_width: u16) -> (Rect, Option<Rect>, Rect) {
 /// pane under the list focus (the perf build's 36 columns).
 pub const TYPING_LIST_MIN_WIDTH: u16 = 36;
 
-/// List width beside the typing pane under the list focus: the usual one,
-/// or on a compact terminal the perf build's narrow 35 percent (16..=22).
-fn typing_list_width(width: u16, compact: bool) -> u16 {
-    if compact {
-        (u32::from(width) * 35 / 100).clamp(16, 22) as u16
-    } else {
-        list_width(width)
-    }
+/// The narrow list: 35 percent, clamped to 16..=22 (the perf build's
+/// compact typing list).
+fn narrow_list_width(width: u16) -> u16 {
+    (u32::from(width) * 35 / 100).clamp(16, 22) as u16
 }
 
-/// True when the list fits beside the typing pane at this width: one Tab
-/// while typing then focuses it and keeps the terminal view.
+/// The mirror width beside a list of `list_width` columns: the list, the
+/// hairline, its padding and the pane's right gutter.
+pub fn split_pane_width(width: u16, list_width: u16) -> u16 {
+    width.saturating_sub(list_width + 1 + HAIRLINE_PAD + 1)
+}
+
+/// The list beside the typing pane while the pane owns the keys: the usual
+/// width (the narrow one when compact), then the narrow one, then 16
+/// columns; the first that leaves the pane `kind`'s floor. `None` when
+/// none does: the list hides (a rail stays for an agent).
+pub fn typing_list_width(width: u16, compact: bool, kind: PaneKind) -> Option<u16> {
+    if width < TYPING_LIST_MIN_WIDTH {
+        return None;
+    }
+    let preferred = if compact {
+        narrow_list_width(width)
+    } else {
+        list_width(width)
+    };
+    [preferred, narrow_list_width(width), FIXED_TYPING_LIST_WIDTH]
+        .into_iter()
+        .find(|&list| split_pane_width(width, list) >= kind.min_width())
+}
+
+/// The list under the list focus when none fits beside the typing pane:
+/// the usual one (narrow when compact) beside a cropped pane, on every
+/// terminal at least 36 columns wide.
+fn list_focus_list_width(width: u16, compact: bool) -> Option<u16> {
+    let list = if compact {
+        narrow_list_width(width)
+    } else {
+        list_width(width)
+    };
+    (width >= TYPING_LIST_MIN_WIDTH && width >= list + 1 + HAIRLINE_PAD + 4).then_some(list)
+}
+
+/// True when the list can take the focus beside the typing pane at this
+/// width (one Tab while typing then focuses it and keeps the terminal
+/// view). It never depends on the session kind: under the list focus the
+/// pane is cropped, not resized.
 pub fn typing_list_fits(width: u16, compact: bool) -> bool {
-    width >= TYPING_LIST_MIN_WIDTH
-        && width >= typing_list_width(width, compact) + 1 + HAIRLINE_PAD + 4
+    list_focus_list_width(width, compact).is_some()
 }
 
 const HEADER_PREFIX: u16 = 4; // " agk"
@@ -467,6 +584,121 @@ mod tests {
         assert_eq!(narrow.list.width, 0);
         assert!(!typing_list_fits(30, true));
         assert!(typing_list_fits(36, true));
+    }
+
+    fn agent(width: u16, height: u16, focus: Focus, split: bool, hide: bool) -> FrameLayout {
+        frame_layout_for(
+            Size::new(width, height),
+            View::Sessions,
+            Mode::Terminal,
+            focus,
+            split,
+            hide,
+            PaneKind::Agent,
+        )
+    }
+
+    /// STEP4-SPEC §3.1: an agent's typing pane keeps 60 columns whenever
+    /// the terminal can give them; the list beside it narrows (35 percent,
+    /// then 16 columns) before it hides behind the rail.
+    #[test]
+    fn agent_typing_pane_floor() {
+        for ((width, height), (list, pane)) in [
+            ((80, 24), (15, 60)),
+            ((86, 24), (21, 60)),
+            ((100, 30), (21, 74)),
+            ((107, 30), (42, 60)),
+            ((120, 30), (48, 67)),
+            ((160, 45), (51, 104)),
+        ] {
+            let frame = agent(width, height, Focus::Detail, true, false);
+            assert_eq!(
+                (frame.list.width, frame.pane.width),
+                (list, pane),
+                "{width}x{height}"
+            );
+            assert_eq!(frame.rail, None, "{width}x{height}");
+        }
+        for width in 36..=200u16 {
+            let frame = agent(width, 30, Focus::Detail, true, false);
+            if width - 2 >= MIN_AGENT_PANE_WIDTH {
+                assert!(
+                    frame.pane.width >= MIN_AGENT_PANE_WIDTH,
+                    "{width}: {}",
+                    frame.pane.width
+                );
+            }
+        }
+        // No list leaves 60 columns: the rail keeps the line on the left.
+        for (width, pane) in [(48u16, 45u16), (70, 67), (79, 76)] {
+            let frame = agent(width, 27, Focus::Detail, true, false);
+            assert_eq!(frame.list.width, 0, "{width}");
+            assert_eq!(frame.rail, Some(Rect::new(0, 2, RAIL_WIDTH, 23)), "{width}");
+            assert_eq!((frame.pane.x, frame.pane.width), (2, pane), "{width}");
+            assert_eq!(frame.pane_header.x, 2);
+        }
+        // A zoom, `z` or split-off hides the list on purpose: no rail.
+        assert_eq!(agent(48, 27, Focus::Detail, true, true).rail, None);
+        assert_eq!(agent(48, 27, Focus::Detail, false, false).rail, None);
+        assert_eq!(agent(48, 27, Focus::Detail, true, true).pane.width, 46);
+        // Preview (LIST) never changes for the kind.
+        let preview = |kind| {
+            frame_layout_for(
+                Size::new(100, 30),
+                View::Sessions,
+                Mode::Control,
+                Focus::List,
+                true,
+                false,
+                kind,
+            )
+        };
+        assert_eq!(preview(PaneKind::Agent), preview(PaneKind::Shell));
+    }
+
+    /// Shells keep today's numbers (20-column floor).
+    #[test]
+    fn shell_typing_unchanged() {
+        let shell = at(48, 27, View::Sessions, Mode::Terminal, false);
+        assert_eq!((shell.list.width, shell.pane.width), (15, 28));
+        assert_eq!(shell.rail, None);
+        for width in [72u16, 80, 100, 120, 160] {
+            let typing = at(width, 30, View::Sessions, Mode::Terminal, false);
+            let preview = at(width, 30, View::Sessions, Mode::Control, false);
+            assert_eq!(typing.pane, preview.pane, "{width}");
+        }
+        // 36 columns: a 16-column pane is under the shell floor, so the
+        // list hides while the pane owns the keys (deliberate change) and
+        // still comes back under the list focus.
+        assert_eq!(typing_list_width(36, true, PaneKind::Shell), None);
+        assert_eq!(
+            at(36, 20, View::Sessions, Mode::Terminal, false).list.width,
+            0
+        );
+        assert!(typing_list_fits(36, true));
+        assert_eq!(typing_list_width(40, true, PaneKind::Shell), Some(16));
+    }
+
+    /// STEP4-SPEC §3.2: under the list focus the list always comes back
+    /// (every width >= 36); the pane keeps the typing width when a list
+    /// fits beside it, else it is drawn cropped beside the usual list.
+    #[test]
+    fn agent_list_focus_keeps_the_list_without_a_new_pane_size() {
+        for width in [80u16, 86, 100, 120, 160] {
+            let typing = agent(width, 30, Focus::Detail, true, false);
+            let listed = agent(width, 30, Focus::List, true, false);
+            assert_eq!(listed.pane, typing.pane, "{width}");
+            assert_eq!(listed.list, typing.list, "{width}");
+        }
+        // 48 columns: the narrow list comes back; the pane is cropped.
+        let listed = agent(48, 27, Focus::List, true, false);
+        assert_eq!((listed.list.width, listed.pane.width), (15, 28));
+        assert_eq!(listed.rail, None);
+        // After a zoom (hidden list), the usual list beside a cropped pane.
+        let zoomed = agent(120, 30, Focus::List, true, true);
+        assert_eq!((zoomed.list.width, zoomed.pane.width), (48, 67));
+        // Under 36 columns there is no list to focus.
+        assert_eq!(agent(30, 27, Focus::List, true, false).list.width, 0);
     }
 
     /// V1 and V2 at 160x45: hairlines on rows 1 and 43; two blank columns

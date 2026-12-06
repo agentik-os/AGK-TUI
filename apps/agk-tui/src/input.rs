@@ -464,6 +464,7 @@ fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
         .chain(app.snapshot.runtimes.iter())
         .filter(|runtime| {
             matches(&[
+                &crate::identity::identity_terms(runtime),
                 runtime.display_name(),
                 &runtime.name,
                 &runtime.kind,
@@ -478,8 +479,11 @@ fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
                 group: "Sessions".to_owned(),
                 label: format!("{} {}", state.glyph(), runtime.display_name()),
                 hint: format!(
-                    "{} · {}   {}",
-                    crate::ui::kind_word(runtime),
+                    "{}{} · {}   {}",
+                    crate::identity::provider_tag(runtime),
+                    crate::identity::source_word(runtime)
+                        .map(|source| format!(" {source}"))
+                        .unwrap_or_default(),
                     state.word,
                     crate::ui::age(now, runtime.last_activity)
                 ),
@@ -2107,6 +2111,7 @@ mod tests {
                 signal: None,
                 seen_at: None,
                 signal_stamp: None,
+                source: Default::default(),
                 id: "runtime-moon".into(),
                 name: "moon".into(),
                 title: None,
@@ -2129,6 +2134,61 @@ mod tests {
             }],
             ..RegistrySnapshot::default()
         });
+    }
+
+    /// STEP4-SPEC §2: the palette and the list filter find a session by
+    /// what its row shows: tag, label and source.
+    #[test]
+    fn palette_matches_identity() {
+        let mut app = app();
+        add_session(&mut app);
+        let base = app.snapshot.runtimes[0].clone();
+        let mut unlock = base.clone();
+        unlock.id = "u".into();
+        unlock.name = "u-local".into();
+        unlock.hermes_profile = Some("unlock-agent".into());
+        let mut synced = base.clone();
+        synced.id = "s".into();
+        synced.name = "x-chat-launch".into();
+        synced.status = "synced".into();
+        synced.source = crate::data::Source::HermesChat("discord".into());
+        let mut external = base.clone();
+        external.id = "e".into();
+        external.name = "zz-probe".into();
+        external.kind = "shell".into();
+        external.source = crate::data::Source::External;
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes = vec![base, unlock, synced, external];
+        app.set_snapshot(snapshot);
+        let sessions = |query: &str| {
+            palette_items(&app, query)
+                .iter()
+                .filter(|item| item.group == "Sessions")
+                .map(|item| item.label.clone())
+                .collect::<Vec<_>>()
+        };
+        for (query, name) in [
+            ("unlock", "u-local"),
+            ("discord", "x-chat-launch"),
+            ("external", "zz-probe"),
+            ("shell", "zz-probe"),
+        ] {
+            let found = sessions(query);
+            assert!(
+                found.iter().any(|label| label.ends_with(name)),
+                "{query}: {found:?}"
+            );
+        }
+        let hint = palette_items(&app, "discord")
+            .iter()
+            .find(|item| item.label.ends_with("x-chat-launch"))
+            .unwrap()
+            .hint
+            .clone();
+        assert!(hint.starts_with("HERMES via discord · synced"), "{hint}");
+        // The list filter matches the same words.
+        app.query = "external".into();
+        assert_eq!(app.filtered_sessions().count(), 1);
     }
 
     fn add_os_agent(app: &mut App) {
@@ -2857,6 +2917,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            source: Default::default(),
             id: "runtime-weekly".into(),
             name: "operator-research-agent-weekly".into(),
             title: None,

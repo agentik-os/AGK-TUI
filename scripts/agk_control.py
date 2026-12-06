@@ -30,6 +30,22 @@ CANONICAL_USERS = {
     "private": ("private", Path("/home/private"), Path("/home/private/workspace/projects")),
 }
 TYPES = {"hermes", "claude", "codex", "openrouter", "opencode", "shell", "agent", "workflow", "monitor"}
+# The provider tag AGK shows for each runtime type (mirrors ProviderFamily in
+# apps/agk-tui/src/identity.rs): six uppercase columns at most.
+KIND_TAGS = {
+    "hermes": "HERMES", "claude": "CLAUDE", "codex": "CODEX", "openrouter": "ROUTER",
+    "opencode": "OPENCD", "shell": "SHELL", "agent": "AGENT", "workflow": "AGENT",
+    "monitor": "AGENT", "pi": "PI",
+}
+
+
+def kind_tag(kind: str, hermes_profile: str | None = None) -> str:
+    """The provider tag of a runtime; Unlock Agent is Hermes on its profile."""
+    if hermes_profile == "unlock-agent":
+        return "UNLOCK"
+    return KIND_TAGS.get(kind, "".join(ch for ch in kind.upper() if ch.isalnum())[:6] or "SHELL")
+
+
 STATES = {"running", "working", "idle", "waiting", "attention", "failed", "complete", "interrupted", "archived"}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,79}$")
 VIEWS = ("sessions", "projects", "agents", "os", "mcp", "skills", "rules", "settings")
@@ -477,6 +493,17 @@ class RmuxRuntime:
     def set_environment(self, session: str, key: str, value: str) -> None:
         run("rmux", "set-environment", "-t", f"={session}", key, value, check=False)
 
+    def set_identity(self, session: str, tag: str, title: str | None) -> None:
+        """Session options @agk_tag and @agk_title, read by the repo's
+        rmux.conf set-titles-string (`CLAUDE · Fix Stripe retries`). Never
+        fails a create or a title: they are presentation only."""
+        target = f"={session}"
+        run("rmux", "set-option", "-t", target, "@agk_tag", tag, check=False)
+        if title:
+            run("rmux", "set-option", "-t", target, "@agk_title", title, check=False)
+        else:
+            run("rmux", "set-option", "-u", "-t", target, "@agk_title", check=False)
+
     def primary_pane(self, session: str) -> str:
         # "=name:" is the exact session; a bare name is a prefix match.
         result = run("rmux", "list-panes", "-t", f"={session}:", "-F", "#{pane_id}", check=False)
@@ -627,6 +654,7 @@ class RuntimeRegistry:
         launch = command or [os.environ.get("SHELL", "/bin/bash"), "-l"]
         runtime_id = "RT-" + uuid.uuid4().hex[:12].upper()
         self.runtime.create(name, kind, cwd, self.env.name, launch, runtime_id=runtime_id)
+        self._set_identity(name, kind_tag(kind, hermes_profile), None)
         now = time.time()
         self.db.execute("""
             INSERT INTO runtime_sessions(
@@ -685,6 +713,12 @@ class RuntimeRegistry:
         """, (self.env.name, view, selected, query, time.time()))
         self.db.commit()
 
+    def _set_identity(self, session: str, tag: str, title: str | None) -> None:
+        # Runtime adapters other than RMUX (tests, remote) may not have it.
+        set_identity = getattr(self.runtime, "set_identity", None)
+        if callable(set_identity):
+            set_identity(session, tag, title)
+
     def set_title(self, row: sqlite3.Row, title: str | None, source: str = "manual", *,
                   keep_manual: bool = False, context_hash: str | None = None) -> sqlite3.Row | None:
         """Set (or clear, with an empty title) the display title of a runtime.
@@ -709,6 +743,12 @@ class RuntimeRegistry:
         if not cursor.rowcount:
             return None
         updated = self.get(row["id"])
+        if updated is not None:
+            self._set_identity(
+                updated["rmux_session"],
+                kind_tag(updated["type"], updated["hermes_profile"]),
+                text or None,
+            )
         self.event(updated, "runtime.titled",  # type: ignore[arg-type]
                    {"title": text or None, "source": source, "previous": row["title"]})
         return updated  # type: ignore[return-value]

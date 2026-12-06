@@ -100,3 +100,8 @@ V3. **Typing view polish.**
 - (f) Status messages are stuck onto the end of the hint line ("? keys This session is running AGK…"). Right-align them or put a "·" separator in front.
 
 Working copies of the old and new sources from both commits are in /private/tmp/claude-501/-Users-x-Projects-AGK-TUI/92f28563-c06c-4ff2-9b62-7661d77a28ce/scratchpad/old/ and /private/tmp/claude-501/-Users-x-Projects-AGK-TUI/92f28563-c06c-4ff2-9b62-7661d77a28ce/scratchpad/new/.
+
+## Step 4a note (STEP4-SPEC §3)
+
+- Tab while typing still gives the list the focus at every width >= 36. Under the list focus the pane is no longer resized: it keeps the typing size when a list fits beside it, else it is drawn cropped with a `›` marker. A zoom then Tab sends no second SIGWINCH.
+- An agent typed into keeps a 60-column pane. When no list (usual, 35 percent, 16 columns) leaves it that, the list hides while the pane owns the keys, and a 2-column rail stays on the left: a click there focuses the list (as on empty list space) and the wheel moves the selection by 3 (as over the list). Tab, Ctrl-g, a header click and double Tab are unchanged.

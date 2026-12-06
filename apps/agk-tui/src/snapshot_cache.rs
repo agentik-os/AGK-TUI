@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::RegistrySnapshot;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// A snapshot older than this is not shown.
 pub const MAX_AGE: f64 = 24.0 * 3_600.0;
 /// Snapshot saves are at most this often, plus one when AGK quits.
@@ -126,4 +126,25 @@ pub fn save_due(
     now: std::time::Instant,
 ) -> bool {
     changed && last_save.is_none_or(|at| now.duration_since(at) >= SAVE_INTERVAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Step 4 bumped the version: a step-3 cache (rows with `discord ·
+    /// synced` statuses and no source) is discarded, never drawn.
+    #[test]
+    fn a_version_1_cache_is_discarded() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("snapshot.json");
+        let mut cached =
+            CachedSnapshot::new(&RegistrySnapshot::default(), "x", "OLED", None, 100.0);
+        save(&path, &cached).unwrap();
+        assert!(load(&path, "x", 110.0).unwrap().is_some());
+        assert_eq!(VERSION, 2);
+        cached.version = 1;
+        save(&path, &cached).unwrap();
+        assert!(load(&path, "x", 110.0).unwrap().is_none());
+    }
 }

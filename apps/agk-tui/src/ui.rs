@@ -15,6 +15,7 @@ use ratatui_rmux::{PaneState, PaneWidget};
 
 use crate::{
     data::{ControlObject, DETECTED_STATUS, RuntimeRecord},
+    identity,
     input::{LAUNCHER_LETTERS, palette_items},
     keymap,
     layout::{self, FrameLayout},
@@ -96,14 +97,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
         Block::default().style(Style::default().bg(colors.background)),
         area,
     );
-    let frame_layout = layout::frame_layout(
-        Size::new(area.width, area.height),
-        app.view,
-        app.mode,
-        app.focus,
-        app.preferences.split_preview,
-        app.list_hidden_while_typing(),
-    );
+    let frame_layout = app.frame_layout(Size::new(area.width, area.height));
     draw_header(frame, app, &frame_layout, colors);
     draw_frame_rules(frame, &frame_layout, colors);
     if let Some(hairline) = frame_layout.hairline
@@ -120,6 +114,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
         draw_hairline(frame, hairline, color);
         // The joints take the line's colour, accent included.
         draw_joints(frame, &frame_layout, hairline, color);
+    }
+    if let Some(rail) = frame_layout.rail {
+        // The list hidden for an agent's 60-column floor leaves its line:
+        // a click or the wheel there leaves the pane as on the list.
+        let line = Rect::new(rail.x, rail.y, 1, rail.height);
+        let color = if app.typing_in_pane() {
+            colors.accent
+        } else {
+            colors.hairline
+        };
+        draw_hairline(frame, line, color);
+        draw_joints(frame, &frame_layout, line, color);
     }
     let size = if frame_layout.compact {
         Density::Compact
@@ -463,8 +469,9 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
     };
     let left_width = spans_width(&spans);
     let kind = app
-        .current_session()
-        .map(|runtime| kind_word(runtime).to_owned())
+        .typed_runtime()
+        .or_else(|| app.current_session())
+        .map(identity::provider_label)
         .unwrap_or_else(|| "the agent".into());
     let settings_row = match &app.overlay {
         Overlay::Settings(state) => Some(state.row),
@@ -780,13 +787,12 @@ fn dim_unfocused(buffer: &mut Buffer, rect: Rect, colors: Palette) {
     }
 }
 
-/// The lowercase kind shown on a row; an Unlock session reads `unlock`.
-pub fn kind_word(runtime: &RuntimeRecord) -> String {
-    if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
-        "unlock".into()
-    } else {
-        runtime.kind.to_ascii_lowercase()
-    }
+/// `{source · }{project} · `: the facts after the tag, before the state.
+fn row_lead(runtime: &RuntimeRecord) -> String {
+    let source = identity::source_word(runtime)
+        .map(|source| format!("{source} · "))
+        .unwrap_or_default();
+    format!("{source}{} · ", row_project(runtime))
 }
 
 fn row_project(runtime: &RuntimeRecord) -> String {
@@ -878,19 +884,25 @@ fn session_item(
         Span::styled(age.clone(), faint(colors)),
         Span::raw(" "),
     ]);
-    let prefix = format!("   {} · {} · ", kind_word(runtime), row_project(runtime));
-    let mut detail = format!("{prefix}{}", state.word);
+    // Line 2: `   {TAG}  {source · }{project} · {state}`. The tag sits in a
+    // fixed six-column slot in the muted role (never the accent), so the
+    // provider reads as a label, not as one of the facts (STEP4-SPEC §2).
+    let tag = identity::padded_tag(runtime);
+    let lead = row_lead(runtime);
+    let mut facts = format!("{lead}{}", state.word);
     if state.kind == StateKind::Ended && runtime.resumable() {
-        detail.push_str(" · ⏎ resumes");
+        facts.push_str(" · ⏎ resumes");
     }
     if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
-        detail.push_str(" · local, no cloud");
+        facts.push_str(" · local, no cloud");
     }
+    let tag_style = if dimmed { faint(colors) } else { muted(colors) };
     if app.preferences.row_lines == crate::theme::RowLines::One {
-        // ` {glyph} {display name}  {kind · project · state}` with the age
-        // right-aligned.
-        let room = width.saturating_sub(3 + age.chars().count() + 2);
-        // A row that needs you says why: the word comes first, kind and
+        // ` {glyph} {TAG} {display name}  {source · project · state}` with
+        // the age right-aligned. The tag is always drawn, a row that needs
+        // you included.
+        let room = width.saturating_sub(3 + identity::TAG_WIDTH + 1 + age.chars().count() + 2);
+        // A row that needs you says why: the word comes first, source and
         // project give way before it, and the name yields up to half the
         // room so the word (`asks: …`, `done, unread`) is never cut away.
         let (name, facts, lead) = if needs_you {
@@ -903,20 +915,20 @@ fn session_item(
                 .min(name_len);
             let name = abbreviate_end(runtime.display_name(), name_room);
             let facts_room = room.saturating_sub(name.chars().count() + 2);
-            let project = format!("{} · ", row_project(runtime));
-            if project.chars().count() + word_len <= facts_room {
-                let lead = project.chars().count() + 2;
-                (name, format!("{project}{word}"), lead)
+            if lead.chars().count() + word_len <= facts_room {
+                let head = lead.chars().count() + 2;
+                (name, format!("{lead}{word}"), head)
             } else {
                 (name, abbreviate_end(word, facts_room), 2)
             }
         } else {
-            let facts = detail.trim_start().to_owned();
             let name = abbreviate_end(runtime.display_name(), room);
             let facts_room = room.saturating_sub(name.chars().count() + 2);
             (name, abbreviate_end(&facts, facts_room), 0)
         };
         let used = 3
+            + identity::TAG_WIDTH
+            + 1
             + name.chars().count()
             + if facts.is_empty() {
                 0
@@ -931,12 +943,14 @@ fn session_item(
                 Style::default().fg(state_color(state.kind, colors)),
             ),
             Span::raw(" "),
+            Span::styled(tag.clone(), tag_style),
+            Span::raw(" "),
             Span::styled(name, name_style),
         ];
         if !facts.is_empty() {
             let facts = format!("  {facts}");
             if needs_you {
-                // `  {project} · ` muted when it fits, the word in warn.
+                // `  {source · project} · ` muted when it fits, the word in warn.
                 let (head, tail) = split_chars(&facts, lead);
                 spans.push(Span::styled(head, facts_style));
                 spans.push(Span::styled(tail, warn));
@@ -951,19 +965,24 @@ fn session_item(
         ]);
         return ListItem::new(Line::from(spans));
     }
-    let detail = abbreviate_end(&detail, width.saturating_sub(1));
-    let second = if needs_you {
-        let (head, tail) = split_chars(&detail, prefix.chars().count());
-        let pad = width.saturating_sub(detail.chars().count());
-        Line::from(vec![
-            Span::styled(head, facts_style),
-            Span::styled(tail, warn),
-            Span::styled(" ".repeat(pad), facts_style),
-        ])
+    // `abbreviate_end` cuts from the end: the tag and the source stay.
+    let head_width = 3 + identity::TAG_WIDTH + 2;
+    let facts = abbreviate_end(&facts, width.saturating_sub(1 + head_width));
+    let pad = width.saturating_sub(head_width + facts.chars().count());
+    let mut second = vec![
+        Span::raw("   "),
+        Span::styled(tag, tag_style),
+        Span::raw("  "),
+    ];
+    if needs_you {
+        let (head, tail) = split_chars(&facts, lead.chars().count());
+        second.push(Span::styled(head, facts_style));
+        second.push(Span::styled(tail, warn));
     } else {
-        Line::styled(format!("{detail:<width$}", width = width), facts_style)
-    };
-    ListItem::new(vec![first, second])
+        second.push(Span::styled(facts, facts_style));
+    }
+    second.push(Span::styled(" ".repeat(pad), facts_style));
+    ListItem::new(vec![first, Line::from(second)])
 }
 
 /// Splits `text` after `count` characters.
@@ -1057,14 +1076,23 @@ fn draw_sessions(
     app.preview_rect = Some(pane);
     draw_pane_header(frame, app, frame_layout.pane_header, colors);
     match preview {
-        SessionPreview::Live(state) => frame.render_widget(PaneWidget::new(state), pane),
+        SessionPreview::Live(state) => {
+            frame.render_widget(PaneWidget::new(state), pane);
+            let cropped = cropped_rows(&state.snapshot, pane.width);
+            mark_cropped_columns(frame, pane, &cropped, colors);
+        }
         SessionPreview::Captured(lines) => {
             let visible = usize::from(pane.height.max(1));
             let start = lines.len().saturating_sub(visible);
+            let cropped = lines[start..]
+                .iter()
+                .map(|line| line.trim_end().chars().count() > usize::from(pane.width))
+                .collect::<Vec<_>>();
             let rows = lines[start..]
                 .iter()
                 .map(|line| Line::styled(line.clone(), text(colors)));
             frame.render_widget(Paragraph::new(Text::from_iter(rows)), pane);
+            mark_cropped_columns(frame, pane, &cropped, colors);
         }
         SessionPreview::History(_) => {
             let rows = history_window
@@ -1097,6 +1125,64 @@ fn draw_sessions(
             pane,
         ),
     }
+}
+
+/// The pane header's size, truthful about the session behind the pane
+/// (STEP4-SPEC §3.3): `44×19` plus ` of 200×50` (warn) when the session is
+/// larger and the view is cropped, `28×22 · small` when the session is
+/// smaller than the pane, `46×22 · narrow` for an agent pane under its
+/// 60-column floor.
+pub fn pane_size_words(app: &App) -> (String, Option<String>) {
+    let pane = (app.preview_width, app.preview_height);
+    let size = |(width, height): (u16, u16)| format!("{width}×{height}");
+    match app.preview_source {
+        Some(source) if source.0 > pane.0 || source.1 > pane.1 => {
+            (size(pane), Some(format!(" of {}", size(source))))
+        }
+        Some(source) if source != pane && source.0 > 0 && source.1 > 0 => {
+            (format!("{} · small", size(source)), None)
+        }
+        _ if app.pane_kind() == layout::PaneKind::Agent
+            && pane.0 < layout::MIN_AGENT_PANE_WIDTH =>
+        {
+            (format!("{} · narrow", size(pane)), None)
+        }
+        _ => (size(pane), None),
+    }
+}
+
+/// Paints a faint `›` in the pane's last column on each row where the
+/// session has content past the pane's right edge.
+fn mark_cropped_columns(frame: &mut Frame, pane: Rect, rows: &[bool], colors: Palette) {
+    if pane.width == 0 {
+        return;
+    }
+    let x = pane.right() - 1;
+    let buffer = frame.buffer_mut();
+    for (row, cropped) in rows.iter().enumerate().take(usize::from(pane.height)) {
+        if *cropped {
+            buffer[(x, pane.y + row as u16)]
+                .set_symbol("›")
+                .set_style(faint(colors));
+        }
+    }
+}
+
+/// Rows of a live grid with a visible cell at or past `width`.
+fn cropped_rows(snapshot: &rmux_sdk::PaneSnapshot, width: u16) -> Vec<bool> {
+    if snapshot.cols <= width {
+        return Vec::new();
+    }
+    (0..snapshot.rows)
+        .map(|row| {
+            snapshot.row_cells(row).is_some_and(|cells| {
+                cells.iter().skip(usize::from(width)).any(|cell| {
+                    let text = ratatui_rmux::theme::glyph_symbol(&cell.glyph);
+                    !text.trim().is_empty()
+                })
+            })
+        })
+        .collect()
 }
 
 /// The one line shown when a pane cannot be mirrored. Before the first
@@ -1159,25 +1245,30 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         );
         return;
     };
-    let size = format!("{}×{}", app.preview_width, app.preview_height);
+    let (size, size_warn) = pane_size_words(app);
+    let size_spans = |lead: &str| {
+        let mut spans = vec![Span::styled(format!("{lead}{size}"), faint(colors))];
+        if let Some(warn) = size_warn.clone() {
+            spans.push(Span::styled(warn, Style::default().fg(colors.warning)));
+        }
+        spans
+    };
     let mut right = if app.preview_scroll > 0 {
         vec![Span::styled(
             format!("history -{}", app.preview_scroll),
             muted(colors),
         )]
     } else if app.typing_in_pane() {
-        vec![
-            Span::styled("● typing", Style::default().fg(colors.accent)),
-            Span::styled(format!(" · {size}"), faint(colors)),
-        ]
+        let mut spans = vec![Span::styled("● typing", Style::default().fg(colors.accent))];
+        spans.extend(size_spans(" · "));
+        spans
     } else if app.mode == Mode::Terminal {
         // Tab while typing: the list has the focus, the pane stays live.
-        vec![
-            Span::styled("live", Style::default().fg(colors.success)),
-            Span::styled(format!(" · {size}"), faint(colors)),
-        ]
+        let mut spans = vec![Span::styled("live", Style::default().fg(colors.success))];
+        spans.extend(size_spans(" · "));
+        spans
     } else {
-        vec![Span::styled(format!("preview · {size}"), faint(colors))]
+        size_spans("preview · ")
     };
     // The name once (the title when there is one), then, by priority while
     // they fit whole: the RMUX name of a titled session, the kind as a
@@ -1194,28 +1285,36 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
     let gap = || Span::raw("  ");
     // (display order, priority, spans)
     let mut parts: Vec<(u8, u8, Vec<Span<'static>>)> = Vec::new();
+    // The provider tag first and always (muted, never the accent), then
+    // the source, then the RMUX name of a titled session.
+    parts.push((
+        1,
+        0,
+        vec![
+            gap(),
+            Span::styled(identity::provider_tag(runtime), muted(colors)),
+        ],
+    ));
+    if let Some(source) = identity::source_word(runtime) {
+        parts.push((2, 1, vec![gap(), Span::styled(source, faint(colors))]));
+    }
     if runtime.display_name() != runtime.name {
         parts.push((
-            1,
-            1,
+            3,
+            2,
             vec![gap(), Span::styled(runtime.name.clone(), muted(colors))],
         ));
     }
-    parts.push((
-        2,
-        2,
-        vec![gap(), Span::styled(kind_word(runtime), faint(colors))],
-    ));
     match branch {
         Some(branch) => {
             parts.push((
-                3,
+                4,
                 3,
                 vec![gap(), Span::styled(branch.to_owned(), muted(colors))],
             ));
             if has_folder {
                 parts.push((
-                    5,
+                    6,
                     6,
                     vec![Span::styled(format!("   {folder}"), faint(colors))],
                 ));
@@ -1223,7 +1322,7 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         }
         None if has_folder => {
             parts.push((
-                3,
+                4,
                 5,
                 vec![gap(), Span::styled(folder.clone(), muted(colors))],
             ));
@@ -1236,7 +1335,7 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         .filter(|usage| usage.io_tokens() > 0)
     {
         parts.push((
-            4,
+            5,
             4,
             vec![Span::styled(
                 format!(
@@ -1248,6 +1347,9 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
             )],
         ));
     }
+    // The typing form is reserved, so entering a session whose size the
+    // pane already has never reflows the left part; a crop suffix (` of
+    // 200×50`) takes its own room while it lasts.
     let widest_right = spans_width(&right).max(format!("● typing · {size}").chars().count());
     let room = usize::from(rect.width).saturating_sub(widest_right + 3);
     let mut used = spans_width(&name);
@@ -2105,9 +2207,9 @@ fn archive_item(
         "⏎ reopens"
     };
     let facts = format!(
-        "{} · {} · {action}",
-        kind_word(runtime),
-        row_project(runtime)
+        "{}  {}{action}",
+        identity::padded_tag(runtime),
+        row_lead(runtime)
     );
     if app.preferences.row_lines == crate::theme::RowLines::One {
         let facts_room = room.saturating_sub(name.chars().count() + 2);
@@ -2183,7 +2285,12 @@ fn draw_archive(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors
                 Line::raw(""),
                 field("Session id", &runtime.rmux_session, colors),
                 field("Registry id", &runtime.id, colors),
-                field("Kind", &kind_word(runtime), colors),
+                field("Provider", &identity::provider_label(runtime), colors),
+                field(
+                    "Source",
+                    &identity::source_word(runtime).unwrap_or_else(|| "AGK".into()),
+                    colors,
+                ),
                 field("Folder", &home_relative(&runtime.cwd), colors),
                 field("Project", runtime.project.as_deref().unwrap_or("—"), colors),
                 field("Created", &local_date_time(runtime.created_at), colors),
@@ -3796,6 +3903,7 @@ fn panes(app: &App, area: Rect, size: Density) -> (Rect, Rect) {
         app.preferences.split_preview,
         app.list_hidden_while_typing(),
         size == Density::Compact,
+        app.pane_kind(),
     );
     (list, detail)
 }
@@ -4007,6 +4115,10 @@ fn abbreviate_end(value: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROVIDER_TAGS: [&str; 9] = [
+        "CLAUDE", "CODEX", "HERMES", "UNLOCK", "OPENCD", "ROUTER", "SHELL", "AGENT", "PI",
+    ];
     use crate::data::{
         AgentRecord, CapabilityRecord, CapabilityToolkitRecord, LibrarySnapshot, ModelUsageRecord,
         ProviderRecord, RegistrySnapshot, RuleRecord, RuntimeRecord, SkillEntry,
@@ -4044,6 +4156,7 @@ mod tests {
             signal: None,
             seen_at: None,
             signal_stamp: None,
+            source: Default::default(),
             id: format!("runtime-{name}"),
             name: name.into(),
             title: title.map(str::to_owned),
@@ -4750,7 +4863,7 @@ mod tests {
             assert!(list.trim_end().ends_with("2m"), "{list}");
             let asks = column_of(&buffer, dusty + 1, "asks: allow Bash(git push)?").unwrap();
             assert_eq!(buffer[(asks, dusty + 1)].fg, colors.warning);
-            let provider = column_of(&buffer, dusty + 1, "claude").unwrap();
+            let provider = column_of(&buffer, dusty + 1, "CLAUDE").unwrap();
             assert_ne!(buffer[(provider, dusty + 1)].fg, colors.warning);
 
             // One-line rows keep the glyph, the age and the warn reason.
@@ -5038,14 +5151,7 @@ mod tests {
             chip.starts_with("LIST ") || chip.starts_with("TYPING "),
             "{label}: {hint}"
         );
-        let frame_layout = layout::frame_layout(
-            Size::new(width, height),
-            app.view,
-            app.mode,
-            app.focus,
-            app.preferences.split_preview,
-            app.list_hidden_while_typing(),
-        );
+        let frame_layout = app.frame_layout(Size::new(width, height));
         let pane = (app.view == View::Sessions && frame_layout.detail.width > 0)
             .then_some(frame_layout.pane);
         let overlay = overlay_rect(buffer);
@@ -5053,7 +5159,11 @@ mod tests {
             pane.is_some_and(|pane| pane.contains((x, y).into()))
                 || overlay.is_some_and(|rect| rect.contains((x, y).into()))
         };
-        let hairline_x = frame_layout.hairline.map(|rect| rect.x);
+        // The vertical line: the list's hairline, or the rail's line.
+        let hairline_x = frame_layout
+            .hairline
+            .or(frame_layout.rail)
+            .map(|rect| rect.x);
         // An overlay box keeps one blank row off both rules.
         if let Some(rect) = overlay {
             assert!(
@@ -5120,7 +5230,9 @@ mod tests {
                 let shouting = word.len() >= 4 && word.chars().all(|c| c.is_ascii_uppercase());
                 if shouting {
                     assert!(
-                        ["LIST", "TYPING", "RMUX", "OLED", "SKILL"].contains(&word),
+                        ["LIST", "TYPING", "RMUX", "OLED", "SKILL"].contains(&word)
+                            // Provider tags: small fixed labels (STEP4-SPEC §2).
+                            || PROVIDER_TAGS.contains(&word),
                         "{label}: uppercase {word:?} on row {y}"
                     );
                 }
@@ -5148,7 +5260,8 @@ mod tests {
                 assert!(needs_you, "{label}: ◆ at {x},{y} with nobody waiting");
                 // The palette's `Needs you` rows follow the same rule; the
                 // screen behind an overlay is dimmed and not checked.
-                let in_palette = palette_left.is_some_and(|left| x >= left && y > 0);
+                let in_palette = palette_left.is_some_and(|left| x >= left && y > 0)
+                    && overlay.is_none_or(|rect| rect.contains((x, y).into()));
                 if app.overlay == Overlay::None || in_palette {
                     let cell = &buffer[(x, y)];
                     assert!(
@@ -5419,7 +5532,7 @@ mod tests {
                             .ends_with("2m")
                     );
                     assert!(
-                        row(buffer, 5).contains("claude · dusty · asks: allow Bash(git push)?"),
+                        row(buffer, 5).contains("CLAUDE  dusty · asks: allow Bash(git push)?"),
                         "{all}"
                     );
                     assert!(
@@ -5463,10 +5576,10 @@ mod tests {
                     row(buffer, 2)
                 );
                 assert!(row(buffer, 6).contains("AGK-TUI input thread rewrite"));
-                assert!(row(buffer, 3).contains("claude · mbc-api · working"));
-                assert!(all.contains("unlock · ~ · idle · local, no cloud"), "{all}");
+                assert!(row(buffer, 3).contains("CLAUDE  mbc-api · working"));
+                assert!(all.contains("UNLOCK  ~ · idle · local, no cloud"), "{all}");
                 assert!(
-                    all.contains("claude · raycast · interrupted · ⏎ resumes"),
+                    all.contains("CLAUDE  raycast · interrupted · ⏎ resumes"),
                     "{all}"
                 );
                 // The Sessions footer row names the archive.
@@ -5484,7 +5597,7 @@ mod tests {
                 }
                 let hint = row(buffer, hint_y);
                 assert!(hint.contains("ctrl-g"), "{hint}");
-                assert!(hint.contains("keys go to claude"), "{hint}");
+                assert!(hint.contains("keys go to Claude"), "{hint}");
                 let pane_header = row(buffer, 2);
                 assert!(pane_header.contains("● typing · 67×25"), "{pane_header}");
                 // V3a: the name once, never repeated.
@@ -5503,7 +5616,7 @@ mod tests {
                 // Screen 2: typing into Fix Stripe, whose turn end is read.
                 assert_eq!(buffer[(1, 2)].symbol(), "○");
                 assert!(
-                    row(buffer, 3).contains("claude · mbc-api · your turn"),
+                    row(buffer, 3).contains("CLAUDE  mbc-api · your turn"),
                     "{all}"
                 );
                 assert_eq!(buffer[(10, 2)].bg, colors.selection_bg);
@@ -5787,7 +5900,7 @@ mod tests {
                 assert_eq!(buffer[(1, 2)].symbol(), "◆");
                 assert_eq!(buffer[(1, 2)].fg, colors.warning);
                 assert!(
-                    row(buffer, 3).contains("claude · mbc-api · done, unread"),
+                    row(buffer, 3).contains("CLAUDE  mbc-api · done, unread"),
                     "{all}"
                 );
                 assert!(
@@ -5860,23 +5973,42 @@ mod tests {
         assert!(hint.chars().count() <= 48);
         let mut typing = screen_app(Screen::Typing, theme);
         let buffer = render_buffer(&mut typing, 48, 27, SessionPreview::Captured(text));
-        // The perf build's narrow list stays beside the typing pane.
+        // An agent typed into on a phone width: no list leaves its 60-column
+        // floor, so the list hides behind the 2-column rail and the pane
+        // takes the rest (STEP4-SPEC §3.1).
         assert_eq!(
             typing.preview_rect.map(|rect| (rect.x, rect.width)),
-            Some((19, 28))
+            Some((2, 45))
         );
         let hint = row(&buffer, 26);
         assert!(hint.contains("TYPING"), "{hint}");
         // Ctrl-g always keeps its hint on a phone width.
         assert!(hint.contains("ctrl-g back to list"), "{hint}");
-        // The full-width pane header and the mirror share the 1-column
-        // margin on each side (V3d).
-        assert_eq!(buffer[(0, 2)].symbol(), " ");
-        assert_ne!(buffer[(1, 2)].symbol(), " ");
-        for y in 3..25 {
-            assert_eq!(buffer[(0, y)].symbol(), " ", "left margin {y}");
+        assert!(
+            row(&buffer, 2).contains("45×22 · narrow"),
+            "{}",
+            row(&buffer, 2)
+        );
+        // The rail: the line in the accent at column 0, joined to the rules,
+        // one blank column, then the pane; one blank column on the right.
+        assert_eq!(buffer[(0, 1)].symbol(), "┬");
+        assert_eq!(buffer[(0, 25)].symbol(), "┴");
+        for y in 2..25 {
+            assert_eq!(buffer[(0, y)].symbol(), "│", "rail {y}");
+            assert_eq!(buffer[(0, y)].fg, colors.accent, "rail {y}");
+            assert_eq!(buffer[(1, y)].symbol(), " ", "rail gap {y}");
             assert_eq!(buffer[(47, y)].symbol(), " ", "right margin {y}");
         }
+        // A shell keeps the perf build's narrow list beside the pane.
+        let mut shell = screen_app(Screen::Typing, theme);
+        for runtime in &mut shell.snapshot.runtimes {
+            runtime.kind = "shell".into();
+        }
+        render_buffer(&mut shell, 48, 27, SessionPreview::Captured(text));
+        assert_eq!(
+            shell.preview_rect.map(|rect| (rect.x, rect.width)),
+            Some((19, 28))
+        );
     }
 
     #[test]
@@ -6080,7 +6212,7 @@ mod tests {
         // The name once, then the RMUX name of the titled session and the
         // branch (V3a); at 120 columns the kind label gives way.
         assert!(
-            output.contains("Ship Dusty 1.2 release notes  dusty-release  dev"),
+            output.contains("Ship Dusty 1.2 release notes  CLAUDE  dev"),
             "{output}"
         );
     }
@@ -6335,7 +6467,7 @@ mod tests {
         app.focus = Focus::Detail;
         let output = render(app, 100, 28);
         assert!(
-            output.contains("Ship Dusty 1.2 release notes  dusty-release"),
+            output.contains("Ship Dusty 1.2 release notes  CLAUDE  dusty-release"),
             "{output}"
         );
         assert!(!output.contains("Fix Stripe webhook retries"));
@@ -6710,7 +6842,7 @@ mod tests {
         let pane_header = row(&buffer, 2);
         let left = pane_header.split("preview").next().unwrap();
         assert!(
-            left.contains("Ship Dusty 1.2 release notes  dusty-release"),
+            left.contains("Ship Dusty 1.2 release notes  CLAUDE"),
             "{pane_header}"
         );
         assert!(!left.contains("· ·") && !left.contains("·  ") && !left.trim_end().ends_with('·'));
@@ -6732,7 +6864,7 @@ mod tests {
         });
         let buffer = render_buffer(&mut app, 160, 30, SessionPreview::Unavailable(None));
         assert!(
-            row(&buffer, 2).contains("dusty-release  claude  release/1.2"),
+            row(&buffer, 2).contains("CLAUDE  dusty-release  release/1.2"),
             "{}",
             row(&buffer, 2)
         );
@@ -6745,7 +6877,7 @@ mod tests {
         let pane_header = row(&buffer, 2);
         assert!(!pane_header.contains("tokens"), "{pane_header}");
         assert!(
-            pane_header.contains("dusty-release  claude  /work/dusty-release"),
+            pane_header.contains("CLAUDE  dusty-release  /work/dusty-release"),
             "{pane_header}"
         );
         // When it does not fit whole, the cwd is left out, never cut.
@@ -6812,7 +6944,7 @@ mod tests {
         );
         for buffer in [&preview_buffer, &typing_buffer] {
             assert!(
-                row(buffer, 2).contains("│  Ship Dusty 1.2 release notes  dusty-release"),
+                row(buffer, 2).contains("│  Ship Dusty 1.2 release notes  CLAUDE"),
                 "{}",
                 row(buffer, 2)
             );
@@ -7152,7 +7284,7 @@ mod tests {
         let header: String = (55..159).map(|x| buffer[(x, 2)].symbol()).collect();
         // Once as the name; the folder after the kind may contain it.
         assert!(!header.contains(&format!("{name}  {name}")), "{header}");
-        assert!(header.starts_with(&format!("{name}  claude  ")), "{header}");
+        assert!(header.starts_with(&format!("{name}  CLAUDE  ")), "{header}");
         assert!(header.trim_end().ends_with("● typing · 104×40"), "{header}");
     }
 
@@ -7315,5 +7447,179 @@ mod tests {
         let hint = row(&buffer, 26);
         assert!(hint.contains("ctrl-g back to list"), "{hint}");
         assert!(hint.ends_with("· Theme saved"), "{hint}");
+    }
+
+    fn identity_app(theme: Theme) -> App {
+        let mut app = test_app_redesign(theme, Mode::Control);
+        let mut snapshot = app.snapshot.clone();
+        let mut synced = runtime(
+            "x-chat-launch-1a2b",
+            Some("Continue launch"),
+            "hermes",
+            Some("altreality"),
+            "synced",
+            30.0,
+            0.5,
+            false,
+        );
+        synced.managed = false;
+        synced.source = crate::data::Source::HermesChat("discord".into());
+        let mut external = runtime(
+            "zz-probe",
+            None,
+            "shell",
+            Some("AGK-TUI"),
+            "working",
+            15.0,
+            0.7,
+            true,
+        );
+        external.managed = false;
+        external.source = crate::data::Source::External;
+        snapshot.runtimes.insert(0, synced);
+        snapshot.runtimes.insert(1, external);
+        app.set_snapshot(snapshot);
+        app
+    }
+
+    /// STEP4-SPEC §2: line 2 starts with the tag in a fixed six-column
+    /// slot (columns 3..9), in the muted role and never the accent; the
+    /// source (`via discord`, `external`) follows it.
+    #[test]
+    fn row_tag_fixed_column() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            for depth in [ColorDepth::TrueColor, ColorDepth::Ansi16] {
+                for (width, height) in [(48u16, 27u16), (120, 30)] {
+                    let mut app = identity_app(theme);
+                    app.terminal.depth = depth;
+                    let colors = app.palette();
+                    let buffer =
+                        render_buffer(&mut app, width, height, SessionPreview::Unavailable(None));
+                    let label = format!("{theme:?} {depth:?} {width}x{height}");
+                    let mut tags = 0;
+                    for y in 2..height - 2 {
+                        let line = row(&buffer, y);
+                        let slot = line.chars().skip(3).take(6).collect::<String>();
+                        let tag = slot.trim_end();
+                        if !PROVIDER_TAGS.contains(&tag) || !line.starts_with("   ") {
+                            continue;
+                        }
+                        tags += 1;
+                        assert_eq!(line.chars().nth(9), Some(' '), "{label}: {line}");
+                        assert_eq!(line.chars().nth(10), Some(' '), "{label}: {line}");
+                        for x in 3..3 + tag.len() as u16 {
+                            assert_ne!(buffer[(x, y)].fg, colors.accent, "{label}: {line}");
+                        }
+                    }
+                    assert!(tags >= 4, "{label}: {tags} tags\n{}", screen(&buffer));
+                    let all = screen(&buffer);
+                    assert!(all.contains("HERMES  via discord · "), "{label}\n{all}");
+                    assert!(all.contains("SHELL   external · AGK-TUI"), "{label}\n{all}");
+                    assert!(all.contains("CLAUDE  dusty · asks"), "{label}\n{all}");
+                }
+            }
+        }
+    }
+
+    /// One-line rows put the tag between the glyph and the name, a row
+    /// that needs you included.
+    #[test]
+    fn one_line_needs_you_row_keeps_the_tag() {
+        for width in [48u16, 120] {
+            let mut app = identity_app(Theme::AgentikDark);
+            app.preferences.row_lines = crate::theme::RowLines::One;
+            let colors = app.palette();
+            let buffer = render_buffer(&mut app, width, 30, SessionPreview::Unavailable(None));
+            let dusty = (2..28)
+                .find(|y| row(&buffer, *y).starts_with(" ◆ "))
+                .unwrap();
+            let line = row(&buffer, dusty);
+            assert!(line.starts_with(" ◆ CLAUDE Ship Dusty"), "{line}");
+            assert_ne!(buffer[(3, dusty)].fg, colors.accent);
+            assert!(
+                (2..28).any(|y| row(&buffer, y).starts_with(" ○ HERMES Continue")),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_rows_and_detail_name_the_provider() {
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.view = View::Archive;
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
+        assert!(all.contains("CLAUDE  raycast · ⏎ resumes"), "{all}");
+        assert!(all.contains("SHELL   "), "{all}");
+        assert!(all.contains("Provider"), "{all}");
+        assert!(all.contains("Source"), "{all}");
+    }
+
+    /// STEP4-SPEC §3.3: the header says the session's real size.
+    #[test]
+    fn header_size_forms() {
+        let header = |source: Option<(u16, u16)>, width: u16, height: u16| {
+            let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+            app.preview_source = source;
+            let colors = app.palette();
+            let buffer = render_buffer(&mut app, width, height, SessionPreview::Unavailable(None));
+            let line = row(&buffer, 2);
+            let warn = column_of(&buffer, 2, " of ").map(|x| buffer[(x + 1, 2)].fg);
+            (line, warn, colors.warning)
+        };
+        let (line, warn, color) = header(Some((200, 50)), 120, 30);
+        assert!(line.ends_with("preview · 67×25 of 200×50"), "{line}");
+        assert_eq!(warn, Some(color));
+        let (line, _, _) = header(Some((28, 22)), 120, 30);
+        assert!(line.ends_with("preview · 28×22 · small"), "{line}");
+        let (line, _, _) = header(Some((67, 25)), 120, 30);
+        assert!(line.ends_with("preview · 67×25"), "{line}");
+        // An agent previewed beside the list under its floor says narrow.
+        let (line, _, _) = header(None, 100, 30);
+        assert!(line.ends_with("preview · 55×25 · narrow"), "{line}");
+    }
+
+    /// STEP4-SPEC §3.3: a faint `›` in the pane's last column on each row
+    /// with content past the pane's right edge, and nowhere else.
+    #[test]
+    fn crop_marker() {
+        use rmux_sdk::{PaneCell, PaneCursor, PaneGlyph, PaneSnapshot};
+        let (cols, rows) = (200u16, 25u16);
+        let mut cells = vec![PaneCell::blank(); usize::from(cols) * usize::from(rows)];
+        for row_index in 22..25usize {
+            cells[row_index * usize::from(cols) + 150] =
+                PaneCell::new(PaneGlyph::new("X".to_string(), 1));
+        }
+        cells[0] = PaneCell::new(PaneGlyph::new("a".to_string(), 1));
+        let snapshot = PaneSnapshot::new(cols, rows, cells, PaneCursor::new(0, 0, false, 0))
+            .unwrap()
+            .with_revision(3);
+        let state = PaneState::from_snapshot(snapshot);
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.preview_source = Some((cols, 50));
+        let colors = app.palette();
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Live(&state));
+        let pane = app.preview_rect.unwrap();
+        let x = pane.right() - 1;
+        assert_eq!(x, 118);
+        for y in pane.y..pane.bottom() {
+            let marked = (pane.y + 22..pane.y + 25).contains(&y);
+            assert_eq!(buffer[(x, y)].symbol() == "›", marked, "row {y}");
+            if marked {
+                assert_eq!(buffer[(x, y)].fg, colors.faint);
+            }
+        }
+        // A snapshot that fits has no marker.
+        let fits = PaneSnapshot::new(
+            60,
+            2,
+            vec![PaneCell::new(PaneGlyph::new("b".to_string(), 1)); 120],
+            PaneCursor::new(0, 0, false, 0),
+        )
+        .unwrap()
+        .with_revision(4);
+        let state = PaneState::from_snapshot(fits);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Live(&state));
+        assert!((3..28).all(|y| buffer[(118, y)].symbol() != "›"));
     }
 }

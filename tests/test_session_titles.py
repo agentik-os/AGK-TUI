@@ -66,7 +66,10 @@ def test_manual_title_persists_through_rename_without_touching_rmux(tmp_path, mo
     assert (row["title"], row["title_source"]) == ("Ship the AGK release", "manual")
     assert row["rmux_session"] == "claude-x-152603"
     assert row["last_activity"] == activity
-    assert len(calls) == before  # titling never talks to RMUX
+    # Titling never renames or touches the RMUX session: it only sets the
+    # presentation options @agk_tag / @agk_title (STEP4-SPEC §2.6).
+    for call in calls[before:]:
+        assert call[1] == "set-option" and any(part in ("@agk_tag", "@agk_title") for part in call), call
 
     row = registry.rename(row, "agk-release")
     assert row["title"] == "Ship the AGK release"
