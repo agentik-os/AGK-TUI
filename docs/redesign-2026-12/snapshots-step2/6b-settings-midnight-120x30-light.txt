@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                      ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
+   claude · m│                                                                                            │
+ ○ Ship Dusty│  Settings                                                 saved to ~/.config/agk/tui.conf  │
+   claude · d│  Appearance                                                                                │
+ ● AGK-TUI in│    Theme            Auto  Dark  Light  Custom…  Midnight                                   │
+   codex · AG│                     Deep blue control room with cool el… · 14 older themes stay in ctrl-p  │
+ ● Nova episo│    Rows             Two lines  One line                                                    │
+   hermes · a│    Colour depth     Auto  24-bit  256  16                                                  │
+ ○ Sort Agent│                                                                                            │
+   claude · e│  Sessions                                                                                  │
+ ● video-ops │    List order       Fixed  By activity                                                     │
+   codex · vi│    Preview          Beside the list  Off                                                   │
+ ○ Wave 3 che│    While typing     Keep the list  Hide the list                                           │
+   hermes · A│    Resize session   Only while I type  Never                                               │
+ ○ unlock-not│                                                                                            │
+   unlock · ~│  Agents                                                                                    │
+ ⊘ Raycast au│    Agents           Hermes ready  Codex ready  Claude ready  OpenCode not installed        │
+   claude · r│                     OpenRouter setup required  Terminal login shell                        │
+             │                     Unlock Agent local Qwen · no cloud                          ⏎ sets up  │
+             │                                                                                            │
+             │  Health                                                                                    │
+             │    Host      CPU —   RAM —   disk —   read only while this page is open                    │
+             │    Library   read 2m ago · 141 items · 0 warnings                                          │
+             │    Tokens    no attributed usage yet                                                       │
+             │                                                                                            │
+ 14 archived ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

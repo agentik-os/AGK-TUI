@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ ● gamma-shel╭────────────────────────────────────────────────────────────────────────────────────────────╮eview · 69×25
+   shell · al│                                                                                            │
+ ● alpha     │  Settings                                                 saved to ~/.config/agk/tui.conf  │
+   shell · al│  Appearance                                                                                │
+ ● tui       │    Theme            Auto  Dark  Light  Custom…                                             │
+   agk-tui · │                     Follows the terminal background: th… · 14 older themes stay in ctrl-p  │
+ ● Beta work │    Rows             Two lines  One line                                                    │
+   shell · al│    Colour depth     Auto  24-bit  256  16                                                  │
+ ● alpha-shel│                                                                                            │
+   shell · al│  Sessions                                                                                  │
+             │    List order       Fixed  By activity                                                     │
+             │    Preview          Beside the list  Off                                                   │
+             │    While typing     Keep the list  Hide the list                                           │
+             │    Resize session   Only while I type  Never                                               │
+             │                                                                                            │
+             │  Agents                                                                                    │
+             │    Agents           Hermes setup required  Codex not installed  Claude setup required      │
+             │                     OpenCode not installed                                                 │
+             │                     OpenRouter setup required  Terminal login shell                        │
+             │                     Unlock Agent setup required                                 ⏎ sets up  │
+             │                                                                                            │
+             │  Health                                                                                    │
+             │    Host      CPU 19%   RAM 78%   disk 29%   read only while this page is open              │
+             │    Library   read just now · 4 items · 0 warnings                                          │
+             │                                                                                            │
+ 2 archived  ╰────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

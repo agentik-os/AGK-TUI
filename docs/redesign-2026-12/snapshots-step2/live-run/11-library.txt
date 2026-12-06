@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ Agents 1   OS 0   MCP 1   Skills 0   Rules 0
+
+ ○ Master OS Builder                             │ Master OS Builder  agent
+   hermes · not-started                          │
+                                                 │ Version       1.0.1
+                                                 │ Status        not-started
+                                                 │ Runtime       hermes
+                                                 │ Profile       default
+                                                 │ OS            —
+                                                 │ Session       agentik-master-os-builder
+                                                 │ Scope         operator, agentik, mission, private
+                                                 │
+                                                 │ Designs, researches, builds, validates, packages, and evolves
+                                                 │ Agentik Operative Systems.
+                                                 │
+                                                 │ Enter lists this agent's synced conversations.
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+ LIST  tab section   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands               library read just now

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 5 working   ○ 0 idle   altreality
+
+ Agents 1   OS 0   MCP 1   Skills 2   Rules 0
+
+ · demo-skill               C S                  │ demo-skill  skill
+ · other-skill              X                    │
+                                                 │ Sources       claude · shared
+                                                 │ Paths         ~/.claude/skills/demo-skill/SKILL.md
+                                                 │               ~/.agents/skills/demo-skill/SKILL.md
+                                                 │
+                                                 │ About         A dummy skill for the live check
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ C Claude · X Codex · H Hermes · S shared        │
+
+ LIST  tab section   ↑↓ move   / filter   y copy name   F5 rescan   ctrl-p commands   RMUX and MCP registries refreshed

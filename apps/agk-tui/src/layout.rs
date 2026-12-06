@@ -8,9 +8,6 @@ use ratatui::layout::{Rect, Size};
 
 use crate::model::{Density, Focus, Mode, TopView, View, density};
 
-/// Width of the Settings section list.
-pub const SETTINGS_LIST_WIDTH: u16 = 24;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameLayout {
     /// Row 0.
@@ -125,11 +122,7 @@ pub fn columns(
             (area, None, hidden_detail)
         };
     }
-    let list_width = if view == View::Settings {
-        SETTINGS_LIST_WIDTH
-    } else {
-        list_width(area.width)
-    };
+    let list_width = list_width(area.width);
     if area.width < list_width + 3 {
         return (area, None, hidden_detail);
     }
@@ -149,7 +142,6 @@ pub fn header_hits(width: u16, view: View, compact: bool) -> Vec<(Range<u16>, To
     let mut hits = Vec::new();
     let mut column = HEADER_PREFIX + HEADER_GAP;
     if compact {
-        // Settings is not a header view; its compact header has no target.
         let Some(top) = view.top() else {
             return hits;
         };
@@ -168,6 +160,39 @@ pub fn header_hits(width: u16, view: View, compact: bool) -> Vec<(Range<u16>, To
         column = end + HEADER_GAP;
     }
     hits
+}
+
+/// Column ranges of the Library section names (`Agents 1`, …) on the
+/// section row. Separators are 3 spaces, 2 when compact or when 3 do not
+/// fit; an empty result means only the current section is drawn.
+pub fn section_hits(
+    width: u16,
+    compact: bool,
+    counts: Option<[usize; 5]>,
+) -> Vec<(Range<u16>, View)> {
+    let gaps: &[u16] = if compact { &[2] } else { &[3, 2] };
+    for gap in gaps {
+        let mut hits = Vec::new();
+        let mut column = 1u16;
+        let mut fits = true;
+        for (index, section) in View::LIBRARY.iter().enumerate() {
+            let label = match counts {
+                Some(counts) => format!("{} {}", section.label(), counts[index]),
+                None => format!("{} ·", section.label()),
+            };
+            let end = column + label.chars().count() as u16;
+            if end > width {
+                fits = false;
+                break;
+            }
+            hits.push((column..end, *section));
+            column = end + gap;
+        }
+        if fits {
+            return hits;
+        }
+    }
+    Vec::new()
 }
 
 /// The list index under a click: `list_offset + (y - list.y) / row_height`.
@@ -253,10 +278,10 @@ mod tests {
 
     #[test]
     fn mouse_focus_uses_the_same_board_gutters_and_settings_gap() {
-        let settings = at(120, 30, View::Settings, Mode::Control, false);
-        assert_eq!(settings.list.width, SETTINGS_LIST_WIDTH);
-        assert_eq!(settings.hairline.map(|rect| rect.x), Some(24));
-        assert_eq!(settings.detail.x, 26);
+        // The Archive keeps the Sessions frame: hairline at column 49.
+        let archive = at(120, 30, View::Archive, Mode::Control, false);
+        assert_eq!(archive.list.width, 49);
+        assert_eq!(archive.hairline.map(|rect| rect.x), Some(49));
         let hits = header_hits(120, View::Sessions, false);
         assert_eq!(
             hits,
@@ -314,6 +339,28 @@ mod tests {
             header_hits(48, View::Mcp, true),
             vec![(7..14, TopView::Library)]
         );
-        assert!(header_hits(48, View::Settings, true).is_empty());
+        // The Archive belongs to the Sessions tab.
+        assert_eq!(
+            header_hits(48, View::Archive, true),
+            vec![(7..15, TopView::Sessions)]
+        );
+    }
+
+    #[test]
+    fn library_section_hits_follow_the_drawn_names() {
+        let counts = Some([1, 0, 32, 104, 4]);
+        let wide = section_hits(120, false, counts);
+        assert_eq!(wide[0], (1..9, View::Agents));
+        assert_eq!(wide[1], (12..16, View::Os));
+        assert_eq!(wide.last().map(|hit| hit.1), Some(View::Rules));
+        // 48 columns: two-space separators still fit.
+        let compact = section_hits(48, true, counts);
+        assert_eq!(compact.len(), 5);
+        assert_eq!(compact[1], (11..15, View::Os));
+        assert!(compact.last().unwrap().0.end <= 48);
+        // Too narrow: only the current section is drawn, nothing to hit.
+        assert!(section_hits(30, true, counts).is_empty());
+        // Before the first read the counts are dots.
+        assert_eq!(section_hits(120, false, None)[0], (1..9, View::Agents));
     }
 }

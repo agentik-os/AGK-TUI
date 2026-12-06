@@ -1,6 +1,7 @@
 mod burst;
 mod data;
 mod input;
+mod jobs;
 mod keymap;
 mod layout;
 mod model;
@@ -40,9 +41,8 @@ use crossterm::{
 };
 use data::RegistryClient;
 use input::Action;
-use model::{
-    App, Density, Focus, Mode, Overlay, SessionKind, SessionOrigin, SessionTarget, View, density,
-};
+use jobs::{JobKind, JobOutcome, Jobs, PendingPrompt, PromptDue};
+use model::{App, Density, Focus, Mode, Overlay, SessionKind, SessionTarget, View, density};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratatui_rmux::PaneState;
 use rmux_sdk::{Pane, PaneCursor, PaneId, PaneSnapshot, Rmux};
@@ -85,8 +85,12 @@ static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 struct PendingSession {
     name: String,
+    /// When the `agk` job succeeded; the start timeout counts from here, so
+    /// a slow `agk new` cannot time out a session that is still starting.
     started_at: Instant,
     enter_terminal: bool,
+    /// The launcher's first prompt and the agent it is for.
+    prompt: Option<(SessionKind, String)>,
 }
 
 impl PendingSession {
@@ -95,6 +99,7 @@ impl PendingSession {
             name,
             started_at: Instant::now(),
             enter_terminal: true,
+            prompt: None,
         }
     }
 
@@ -103,7 +108,236 @@ impl PendingSession {
             name,
             started_at: Instant::now(),
             enter_terminal: false,
+            prompt: None,
         }
+    }
+}
+
+/// What a finished job asks the event loop to do.
+#[derive(Debug, Default)]
+struct JobEffects {
+    pending: Option<PendingSession>,
+    refresh: bool,
+    clear_preview: bool,
+}
+
+/// The status of a failed `agk restore`; an older agk has no such command.
+fn restore_error(error: &str) -> String {
+    if error.contains("invalid choice: 'restore'") {
+        "This Mac's agk is older than AGK-TUI; update the repo to restore sessions".into()
+    } else {
+        // `agk restore` already names the failure; say it once.
+        let reason = error
+            .trim()
+            .trim_start_matches("Restore failed:")
+            .trim_start();
+        format!("Restore failed: {reason}")
+    }
+}
+
+/// Applies a finished job to the app. Pure apart from `app`, so the state
+/// machine is tested without subprocesses.
+fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
+    let mut effects = JobEffects::default();
+    match (kind, outcome) {
+        (JobKind::LoadLibrary, JobOutcome::Library(library)) => app.set_library(*library),
+        (JobKind::LoadArchive { .. }, JobOutcome::Archive(result)) => {
+            match result {
+                Ok(rows) => app.set_archived(rows),
+                Err(error) => {
+                    app.set_archived(Vec::new());
+                    app.status = Some(format!("The archive could not be read: {error}"));
+                }
+            }
+            if let Overlay::Launcher(mut state) = std::mem::replace(&mut app.overlay, Overlay::None)
+            {
+                app.refresh_launcher_name(&mut state);
+                app.overlay = Overlay::Launcher(state);
+            }
+        }
+        (JobKind::SavePreferences { .. }, JobOutcome::Saved(result)) => match result {
+            Ok(()) => {
+                if app.status.is_none() {
+                    app.status = Some("Preferences saved".into());
+                }
+            }
+            Err(error) => app.status = Some(format!("Could not save preferences: {error}")),
+        },
+        (
+            JobKind::Create {
+                kind,
+                name,
+                folder,
+                project,
+                prompt,
+            },
+            JobOutcome::Done(result),
+        ) => match result {
+            Ok(message) => {
+                app.status = Some(format!("{message} · opening provider terminal…"));
+                app.mark_pending(&name, "starting");
+                let mut pending = PendingSession::created(name);
+                pending.prompt = prompt.map(|text| (kind, text));
+                effects.pending = Some(pending);
+                effects.refresh = true;
+            }
+            Err(error) => {
+                app.remove_launch_placeholder(&name);
+                app.pending_marks.remove(&name);
+                app.status = Some(format!("Session creation failed: {error}"));
+                if !app.overlay.is_open() {
+                    let mut state = app.launcher_with(
+                        kind,
+                        &name,
+                        &folder,
+                        project.as_deref(),
+                        prompt.as_deref(),
+                        &error,
+                    );
+                    if error.contains("already registered") {
+                        // The cached archive missed this name; read it again
+                        // and never suggest the refused name meanwhile.
+                        app.refused_names.insert(name.clone());
+                        app.archived = None;
+                        state.name_edited = false;
+                        app.refresh_launcher_name(&mut state);
+                    }
+                    app.overlay = Overlay::Launcher(Box::new(state));
+                }
+            }
+        },
+        (JobKind::Resume { target }, JobOutcome::Done(result)) => match result {
+            Ok(message) => {
+                app.status = Some(format!("{message} · opening synced conversation…"));
+                effects.pending = Some(PendingSession::created(target.name));
+                effects.refresh = true;
+            }
+            Err(error) => {
+                app.pending_marks.remove(&target.name);
+                app.status = Some(format!("Conversation resume failed: {error}"));
+            }
+        },
+        (JobKind::Restore { target }, JobOutcome::Done(result)) => match result {
+            Ok(_) => {
+                app.set_view(View::Sessions);
+                app.status = Some(format!("Restored {} · opening it…", target.name));
+                app.archived = None;
+                effects.pending = Some(PendingSession::created(target.name));
+                effects.refresh = true;
+            }
+            Err(error) => {
+                app.pending_marks.remove(&target.name);
+                app.status = Some(restore_error(&error));
+            }
+        },
+        (JobKind::OpenAgent { session, .. }, JobOutcome::Done(result)) => match result {
+            Ok(message) => {
+                app.status = Some(format!("{message} · opening agent terminal…"));
+                effects.pending = Some(PendingSession::created(session));
+                effects.refresh = true;
+            }
+            Err(error) => {
+                app.pending_marks.remove(&session);
+                app.status = Some(format!("Agent launch failed: {error}"));
+            }
+        },
+        (JobKind::Close { target }, JobOutcome::Done(result)) => match result {
+            Ok(message) => {
+                // The closed session is archived now: the launcher's taken
+                // names must read the archive again.
+                app.archived = None;
+                app.status = Some(message);
+                effects.refresh = true;
+                effects.clear_preview = true;
+            }
+            Err(error) => {
+                app.pending_marks.remove(&target.name);
+                app.status = Some(format!("Session close failed: {error}"));
+            }
+        },
+        (JobKind::Rename { target, name }, JobOutcome::Done(result)) => match result {
+            Ok(message) => {
+                if app.current_rmux_session.as_deref() == Some(target.rmux_session.as_str()) {
+                    app.current_rmux_session = Some(name.clone());
+                }
+                app.status = Some(message);
+                effects.pending = Some(PendingSession::renamed(name));
+                effects.refresh = true;
+                effects.clear_preview = true;
+            }
+            Err(error) => app.status = Some(format!("Session rename failed: {error}")),
+        },
+        (JobKind::Title { .. }, JobOutcome::Done(result)) => match result {
+            Ok(message) => {
+                app.status = Some(message);
+                effects.refresh = true;
+            }
+            Err(error) => app.status = Some(format!("Session title failed: {error}")),
+        },
+        (JobKind::SendPrompt { name, .. }, JobOutcome::Done(result)) => {
+            app.status = Some(match result {
+                Ok(_) => format!("Sent the first prompt to {name}"),
+                Err(error) => format!("First prompt not sent: {error}"),
+            });
+        }
+        (kind, outcome) => {
+            app.status = Some(format!(
+                "{} {}: unexpected result {outcome:?}",
+                kind.verb(),
+                kind.subject()
+            ));
+        }
+    }
+    effects
+}
+
+/// Queues the job of an action. The input loop never waits on it.
+fn queue_action_job(app: &mut App, jobs: &mut Jobs, registry: &Arc<RegistryClient>, kind: JobKind) {
+    let job = kind.clone();
+    match &kind {
+        JobKind::LoadLibrary => app.library_loading = true,
+        JobKind::LoadArchive { .. } => app.archive_loading = true,
+        _ => {}
+    }
+    let registry = Arc::clone(registry);
+    jobs.spawn(app, kind, move || run_job(&job, &registry));
+}
+
+/// The blocking work of a job, on tokio's blocking pool.
+fn run_job(kind: &JobKind, registry: &RegistryClient) -> JobOutcome {
+    let done =
+        |result: Result<String>| JobOutcome::Done(result.map_err(|error| format!("{error:#}")));
+    match kind {
+        JobKind::Create {
+            kind,
+            name,
+            folder,
+            project,
+            ..
+        } => done(create_session(*kind, name, folder, project.as_deref())),
+        JobKind::Resume { target } => done(resume_conversation(target)),
+        JobKind::Restore { target } => done(restore_session(target)),
+        JobKind::OpenAgent { id, session } => done(open_agent(id, session)),
+        JobKind::Close { target } => done(close_session(target)),
+        JobKind::Rename { target, name } => done(rename_session(target, name)),
+        JobKind::Title { target, title } => done(set_session_title(target, title)),
+        JobKind::SendPrompt { target, text, .. } => {
+            let sent =
+                terminal::paste_into_pane(target, text) && send_cli_keys(target, false, &["Enter"]);
+            JobOutcome::Done(if sent {
+                Ok(String::new())
+            } else {
+                Err("the pane did not accept the paste".into())
+            })
+        }
+        JobKind::LoadLibrary => JobOutcome::Library(Box::new(registry.load_library())),
+        JobKind::LoadArchive { .. } => JobOutcome::Archive(
+            registry
+                .load_archived()
+                .map_err(|error| format!("{error:#}")),
+        ),
+        // Saves run through `Jobs::save`.
+        JobKind::SavePreferences { .. } => JobOutcome::Saved(Ok(())),
     }
 }
 
@@ -467,8 +701,100 @@ async fn run(
     // Row ages are whole minutes; one redraw when the minute turns keeps
     // them true on an idle screen without drawing on every tick.
     let mut drawn_minute = age_minute(unix_now());
+    let mut jobs = Jobs::default();
+    let mut pending_prompt: Option<PendingPrompt> = None;
+    let mut previous_view = app.view;
+    let mut library_forced = false;
 
     'event_loop: loop {
+        // Jobs: abandon the stale, apply the finished. Neither waits.
+        for kind in jobs.abandon_stale(app, Instant::now()) {
+            app.status = Some(format!(
+                "{} {} did not finish in 60 s",
+                kind.verb(),
+                kind.subject()
+            ));
+            dirty = true;
+        }
+        if !jobs.is_empty() {
+            for (kind, outcome) in jobs.take_finished(app).await {
+                dirty = true;
+                let effects = apply_job(app, kind, outcome);
+                if let Some(pending) = effects.pending {
+                    replace_pending_session(app, &mut pending_session, Some(pending));
+                }
+                refresh_requested |= effects.refresh;
+                if effects.clear_preview {
+                    preview_cache.clear();
+                    preview_refresh_requested = true;
+                }
+            }
+        }
+        // Background reads, only for the screen that shows them.
+        if jobs::library_request(app, previous_view, library_forced) {
+            queue_action_job(app, &mut jobs, registry, JobKind::LoadLibrary);
+            dirty = true;
+        }
+        library_forced = false;
+        // Entering the Archive, or showing it after a close dropped the cache.
+        let archive_entered =
+            app.view == View::Archive && (previous_view != View::Archive || app.archived.is_none());
+        let launcher_needs_names =
+            matches!(app.overlay, Overlay::Launcher(_)) && app.archived.is_none();
+        if !app.archive_loading && (archive_entered || launcher_needs_names) {
+            queue_action_job(
+                app,
+                &mut jobs,
+                registry,
+                JobKind::LoadArchive {
+                    names_only: !archive_entered,
+                },
+            );
+            dirty = true;
+        }
+        previous_view = app.view;
+        if let Some(prompt) = pending_prompt.as_ref() {
+            let runs_shell = app
+                .pane_facts
+                .get(&prompt.name)
+                .is_none_or(data::PaneFacts::runs_shell);
+            match jobs::prompt_due(
+                prompt.kind,
+                runs_shell,
+                prompt.live_at,
+                prompt.last_change,
+                Instant::now(),
+            ) {
+                PromptDue::Wait => {}
+                PromptDue::Send => {
+                    let prompt = pending_prompt.take().expect("checked above");
+                    let target = app
+                        .snapshot
+                        .runtimes
+                        .iter()
+                        .find(|runtime| runtime.name == prompt.name)
+                        .map_or_else(
+                            || prompt.name.clone(),
+                            |runtime| runtime.rmux_session.clone(),
+                        );
+                    queue_action_job(
+                        app,
+                        &mut jobs,
+                        registry,
+                        JobKind::SendPrompt {
+                            name: prompt.name,
+                            target,
+                            text: prompt.text,
+                        },
+                    );
+                }
+                PromptDue::GiveUp => {
+                    let prompt = pending_prompt.take().expect("checked above");
+                    give_up_prompt(app, &prompt);
+                    dirty = true;
+                }
+            }
+        }
         if app.status != observed_status {
             observed_status.clone_from(&app.status);
             status_since = Instant::now();
@@ -558,6 +884,20 @@ async fn run(
                             name,
                             enter_terminal,
                         }) => {
+                            if let Some((kind, text)) =
+                                pending_session.take().and_then(|pending| pending.prompt)
+                            {
+                                let now = Instant::now();
+                                if let Some(old) = pending_prompt.replace(PendingPrompt {
+                                    name: name.clone(),
+                                    kind,
+                                    text,
+                                    live_at: now,
+                                    last_change: now,
+                                }) {
+                                    give_up_prompt(app, &old);
+                                }
+                            }
                             pending_session = None;
                             dirty = true;
                             if enter_terminal {
@@ -573,14 +913,17 @@ async fn run(
                             }
                         }
                         Some(PendingResolution::TimedOut { name, registered }) => {
-                            pending_session = None;
-                            app.status = Some(if registered {
-                                format!(
-                                    "Session {name} was created but its provider terminal did not stay live"
-                                )
+                            let why = if registered {
+                                "was created but its provider terminal did not stay live"
                             } else {
-                                format!("Session {name} did not appear in RMUX after creation")
-                            });
+                                "did not appear in RMUX after creation"
+                            };
+                            app.status = Some(format!("Session {name} {why}"));
+                            if let Some((kind, text)) =
+                                pending_session.take().and_then(|pending| pending.prompt)
+                            {
+                                give_up_text(app, kind, &text, &format!("session {name} {why}"));
+                            }
                         }
                         Some(PendingResolution::Waiting) | None => {}
                     }
@@ -641,7 +984,7 @@ async fn run(
 
         // Entering or leaving Settings is sent at once; context changes
         // inside Settings are throttled.
-        let settings_toggled = footer_context.is_some() != (app.view == View::Settings);
+        let settings_toggled = footer_context.is_some() != app.settings_open();
         if settings_toggled || last_footer_refresh.elapsed() >= FOOTER_CONTEXT_REFRESH_TIME {
             if let Some(request) = footer_request(app, footer_context.as_ref()) {
                 let _ = footer.context.send(request.clone());
@@ -705,6 +1048,11 @@ async fn run(
             refresh_preview(rmux, app, &mut preview_cache).await;
             if preview_cache.fingerprint() != before {
                 dirty = true;
+                if let Some(prompt) = pending_prompt.as_mut()
+                    && app.selected_session_name() == Some(prompt.name.as_str())
+                {
+                    prompt.last_change = Instant::now();
+                }
             }
             last_preview_refresh = Instant::now();
             preview_refresh_requested = false;
@@ -715,11 +1063,13 @@ async fn run(
         let minute = age_minute(unix_now());
         if minute != drawn_minute {
             drawn_minute = minute;
-            if app.view == View::Sessions {
+            // Row ages and the Library read age are whole minutes.
+            if matches!(app.view, View::Sessions | View::Archive) || app.view.is_library() {
                 dirty = true;
             }
         }
         if needs_draw(dirty, grid_capture_pending, app.selecting()) {
+            input::settle_palette(app);
             let frame = terminal.draw(|frame| ui::draw(frame, app, preview_cache.view()))?;
             if grid_capture_pending || app.selecting() {
                 app.preview_grid = app
@@ -827,6 +1177,14 @@ async fn run(
                 // Every other key, Tab and ctrl-r included, goes to the
                 // provider. Ctrl-g is the only key AGK keeps while typing.
                 {
+                    // AGK never interleaves its paste with the user's keys.
+                    if pending_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| typed_first(app, prompt, &event))
+                    {
+                        pending_prompt = None;
+                        app.status = Some("First prompt not sent: you typed first".into());
+                    }
                     if app.preview_scroll > 0 {
                         app.scroll_preview_live();
                         preview_refresh_requested = true;
@@ -909,24 +1267,22 @@ async fn run(
             }
             match action {
                 Action::None => {}
-                Action::Quit => break 'event_loop,
-                Action::Reload => return reload_agk(terminal),
+                Action::Quit => {
+                    jobs.flush_saves().await;
+                    break 'event_loop;
+                }
+                Action::Reload => {
+                    jobs.flush_saves().await;
+                    return reload_agk(terminal);
+                }
                 Action::Refresh => {
                     registry.forget_detected_projects();
                     refresh_requested = true;
+                    library_forced = app.view.is_library();
                     preview_cache.clear();
                     preview_refresh_requested = true;
                 }
-                Action::PersistPreferences => match app.preferences.save() {
-                    Ok(()) => {
-                        if app.status.is_none() {
-                            app.status = Some("Preferences saved".into());
-                        }
-                    }
-                    Err(error) => {
-                        app.status = Some(format!("Could not save preferences: {error}"));
-                    }
-                },
+                Action::PersistPreferences => jobs.save(app),
                 Action::InstallProvider { id } => match install_provider(terminal, &id) {
                     Ok(true) => {
                         app.status = Some(format!("Provider {id} installed and verified"));
@@ -952,66 +1308,9 @@ async fn run(
                         preview_refresh_requested = true;
                     }
                 }
-                Action::CreateSession { kind, name } => {
-                    match create_session(kind, &name, app.session_origin.as_ref()) {
-                        Ok(message) => {
-                            app.session_origin = None;
-                            app.status = Some(format!("{message} · opening provider terminal…"));
-                            app.mark_pending(&name, "starting");
-                            pending_session = Some(PendingSession::created(name));
-                            refresh_requested = true;
-                        }
-                        Err(error) => {
-                            app.status = Some(format!("Session creation failed: {error:#}"));
-                            app.overlay = Overlay::NewName { kind, value: name };
-                        }
-                    }
+                Action::Copy { text } => {
+                    copy_to_clipboard(app, &text, &format!("Copied {text}"));
                 }
-                Action::OpenAgent { id, session } => match open_agent(&id, &session) {
-                    Ok(message) => {
-                        app.status = Some(format!("{message} · opening agent terminal…"));
-                        pending_session = Some(PendingSession::created(session));
-                        refresh_requested = true;
-                    }
-                    Err(error) => {
-                        app.status = Some(format!("Agent launch failed: {error:#}"));
-                    }
-                },
-                Action::ResumeConversation { target } => match resume_conversation(&target) {
-                    Ok(message) => {
-                        app.status = Some(format!("{message} · opening synced conversation…"));
-                        pending_session = Some(PendingSession::created(target.name));
-                        refresh_requested = true;
-                    }
-                    Err(error) => {
-                        app.status = Some(format!("Conversation resume failed: {error:#}"));
-                    }
-                },
-                Action::RenameSession { target, name } => match rename_session(&target, &name) {
-                    Ok(message) => {
-                        if app.current_rmux_session.as_deref() == Some(target.rmux_session.as_str())
-                        {
-                            app.current_rmux_session = Some(name.clone());
-                        }
-                        app.status = Some(message);
-                        pending_session = Some(PendingSession::renamed(name));
-                        refresh_requested = true;
-                        preview_cache.clear();
-                        preview_refresh_requested = true;
-                    }
-                    Err(error) => {
-                        app.status = Some(format!("Session rename failed: {error:#}"));
-                    }
-                },
-                Action::SetTitle { target, title } => match set_session_title(&target, &title) {
-                    Ok(message) => {
-                        app.status = Some(message);
-                        refresh_requested = true;
-                    }
-                    Err(error) => {
-                        app.status = Some(format!("Session title failed: {error:#}"));
-                    }
-                },
                 Action::AutoTitle { target } => match spawn_auto_title(&target) {
                     Ok(()) => {
                         app.mark_pending(&target.name, "titling");
@@ -1024,24 +1323,9 @@ async fn run(
                         app.status = Some(format!("Auto-title failed: {error:#}"));
                     }
                 },
-                Action::CloseSession { target } => {
-                    if app.current_rmux_session.as_deref() == Some(target.rmux_session.as_str()) {
-                        app.status = Some(
-                            "AGK cannot close the RMUX session that is running this interface"
-                                .into(),
-                        );
-                    } else {
-                        match close_session(&target) {
-                            Ok(message) => {
-                                app.status = Some(message);
-                                refresh_requested = true;
-                                preview_cache.clear();
-                                preview_refresh_requested = true;
-                            }
-                            Err(error) => {
-                                app.status = Some(format!("Session close failed: {error:#}"));
-                            }
-                        }
+                other => {
+                    if let Some(kind) = action_job(app, &mut jobs, other) {
+                        queue_action_job(app, &mut jobs, registry, kind);
                     }
                 }
             }
@@ -1051,6 +1335,143 @@ async fn run(
         }
     }
     Ok(())
+}
+
+/// True when the user types into the session that still waits for its
+/// first prompt: AGK then drops the prompt instead of mixing it in.
+fn typed_first(app: &App, prompt: &PendingPrompt, event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Paste(_))
+        && app.selected_session_name() == Some(prompt.name.as_str())
+}
+
+/// The clipboard fallback of a first prompt that never found a ready pane.
+fn give_up_prompt(app: &mut App, prompt: &PendingPrompt) {
+    give_up_text(app, prompt.kind, &prompt.text, "was not ready after 20 s");
+}
+
+/// Puts a first prompt AGK will not send on the clipboard, and says so only
+/// when the copy worked. A failed copy keeps the text in the status line.
+fn give_up_text(app: &mut App, kind: SessionKind, text: &str, why: &str) {
+    let label = kind.label();
+    if copy_to_clipboard(app, text, "First prompt") {
+        app.status = Some(format!(
+            "{label} {why}; the first prompt is in the clipboard"
+        ));
+    } else {
+        let failure = app.status.take().unwrap_or_default();
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        app.status = Some(format!(
+            "{label} {why}; {failure}, so the first prompt was not kept: {flat}"
+        ));
+    }
+}
+
+/// Replaces the single pending-session slot; a prompt the old one still
+/// carried goes to the clipboard instead of being dropped.
+fn replace_pending_session(
+    app: &mut App,
+    slot: &mut Option<PendingSession>,
+    next: Option<PendingSession>,
+) {
+    if let Some(PendingSession {
+        prompt: Some((kind, text)),
+        name,
+        ..
+    }) = std::mem::replace(slot, next)
+    {
+        give_up_text(
+            app,
+            kind,
+            &text,
+            &format!("session {name} was replaced before it was live"),
+        );
+    }
+}
+
+/// The session name an action's job will hold.
+fn action_session(action: &Action) -> Option<&str> {
+    match action {
+        Action::CreateSession { name, .. } => Some(name),
+        Action::OpenAgent { session, .. } => Some(session),
+        Action::ResumeConversation { target }
+        | Action::RestoreSession { target }
+        | Action::RenameSession { target, .. }
+        | Action::SetTitle { target, .. }
+        | Action::CloseSession { target } => Some(&target.name),
+        _ => None,
+    }
+}
+
+/// Turns an action into its job: status, pending word and placeholder now,
+/// the subprocess later. Returns `None` when the action is refused.
+fn action_job(app: &mut App, jobs: &mut Jobs, action: Action) -> Option<JobKind> {
+    // A busy row is refused before any mark, placeholder or preference
+    // change (§1.1): nothing is queued and nothing on the row changes.
+    if let Some(name) = action_session(&action)
+        && jobs.busy(name)
+    {
+        app.status = Some(format!(
+            "{name} is still {}",
+            app.busy_word(name).unwrap_or("busy")
+        ));
+        return None;
+    }
+    let kind = match action {
+        Action::CreateSession {
+            kind,
+            name,
+            folder,
+            project,
+            prompt,
+        } => {
+            app.preferences.last_agent = Some(kind.pref_key().to_owned());
+            jobs.save(app);
+            app.add_launch_placeholder(kind, &name, &folder, project.as_deref());
+            app.status = Some(format!("Creating {name}…"));
+            JobKind::Create {
+                kind,
+                name,
+                folder,
+                project,
+                prompt,
+            }
+        }
+        Action::OpenAgent { id, session } => {
+            app.mark_pending(&session, "starting");
+            app.status = Some(format!("Opening {session}…"));
+            JobKind::OpenAgent { id, session }
+        }
+        Action::ResumeConversation { target } => {
+            app.mark_pending(&target.name, "starting");
+            app.status = Some(format!("Resuming {}…", target.name));
+            JobKind::Resume { target }
+        }
+        Action::RestoreSession { target } => {
+            app.mark_pending(&target.name, "starting");
+            app.status = Some(format!("Restoring {}…", target.name));
+            JobKind::Restore { target }
+        }
+        Action::RenameSession { target, name } => {
+            app.status = Some(format!("Renaming {}…", target.name));
+            JobKind::Rename { target, name }
+        }
+        Action::SetTitle { target, title } => {
+            app.status = Some(format!("Titling {}…", target.name));
+            JobKind::Title { target, title }
+        }
+        Action::CloseSession { target } => {
+            if app.current_rmux_session.as_deref() == Some(target.rmux_session.as_str()) {
+                app.status =
+                    Some("AGK cannot close the RMUX session that is running this interface".into());
+                return None;
+            }
+            app.mark_pending(&target.name, "closing");
+            app.status = Some(format!("Closing {}…", target.name));
+            JobKind::Close { target }
+        }
+        _ => return None,
+    };
+    Some(kind)
 }
 
 fn reload_agk(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -1093,7 +1514,7 @@ fn footer_context_of(app: &App) -> FooterContext {
 /// What to send the footer worker, if anything: the context while Settings
 /// is open, `None` (pause) once it closes.
 fn footer_request(app: &App, previous: Option<&FooterContext>) -> Option<Option<FooterContext>> {
-    if app.view == View::Settings {
+    if app.settings_open() {
         let context = footer_context_of(app);
         (previous != Some(&context)).then_some(Some(context))
     } else {
@@ -1485,7 +1906,11 @@ async fn refresh_preview(rmux: &mut Rmux, app: &App, cache: &mut PreviewCache) {
     // list is drawn cropped instead: resizing on mere selection made two AGK
     // windows of different sizes fight over the same session, and every
     // resize forces the provider (Claude, Codex) to reflow its whole screen.
-    if app.mode == Mode::Terminal && width > 1 && height > 1 && cache.size != Some((width, height))
+    if app.mode == Mode::Terminal
+        && jobs::should_resize(app)
+        && width > 1
+        && height > 1
+        && cache.size != Some((width, height))
     {
         // A pane cannot grow beyond its window. The SDK's pane.resize() is
         // therefore a no-op for the usual one-pane AGK sessions; resize the
@@ -1855,9 +2280,14 @@ async fn resolve_primary_pane(
         .ok_or_else(|| "RMUX SDK did not return a pane".to_owned())
 }
 
-fn create_session(kind: SessionKind, name: &str, origin: Option<&SessionOrigin>) -> Result<String> {
+fn create_session(
+    kind: SessionKind,
+    name: &str,
+    folder: &str,
+    project: Option<&str>,
+) -> Result<String> {
     let output = Command::new("agk")
-        .args(create_session_arguments(kind, name, origin))
+        .args(create_session_arguments(kind, name, folder, project))
         .output()
         .context("run `agk new`")?;
     if !output.status.success() {
@@ -1876,24 +2306,40 @@ fn create_session(kind: SessionKind, name: &str, origin: Option<&SessionOrigin>)
     })
 }
 
+/// `agk new {slug} {name} --cwd {folder} [--project {slug}] [--profile …]`.
+/// The folder is always passed; `agk new` refuses one that does not exist.
 fn create_session_arguments(
     kind: SessionKind,
     name: &str,
-    origin: Option<&SessionOrigin>,
+    folder: &str,
+    project: Option<&str>,
 ) -> Vec<String> {
     let mut arguments = vec!["new".to_owned(), kind.slug().to_owned(), name.to_owned()];
     if let Some(profile) = kind.hermes_profile() {
         arguments.extend(["--profile".to_owned(), profile.to_owned()]);
     }
-    if let Some(origin) = origin {
-        arguments.extend([
-            "--cwd".to_owned(),
-            origin.cwd.clone(),
-            "--project".to_owned(),
-            origin.project.clone(),
-        ]);
+    arguments.extend(["--cwd".to_owned(), folder.to_owned()]);
+    if let Some(project) = project {
+        arguments.extend(["--project".to_owned(), project.to_owned()]);
     }
     arguments
+}
+
+/// `agk restore {id}`: unarchive, then restart the same conversation.
+fn restore_session(target: &SessionTarget) -> Result<String> {
+    let output = Command::new("agk")
+        .args(["restore", target.id.as_str()])
+        .output()
+        .context("run `agk restore`")?;
+    if !output.status.success() {
+        anyhow::bail!(command_error(&output));
+    }
+    let message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok(if message.is_empty() {
+        format!("Restored {}", target.name)
+    } else {
+        message
+    })
 }
 
 fn open_agent(id: &str, session: &str) -> Result<String> {
@@ -1988,7 +2434,13 @@ fn rename_session(target: &SessionTarget, name: &str) -> Result<String> {
         command
     } else {
         let mut command = Command::new("rmux");
-        command.args(["rename-session", "-t", &target.rmux_session, name]);
+        // "=name" is exact; a bare name is a prefix match in RMUX.
+        command.args([
+            "rename-session",
+            "-t",
+            &format!("={}", target.rmux_session),
+            name,
+        ]);
         command
     };
     let output = command.output().context("rename selected session")?;
@@ -2043,7 +2495,9 @@ fn close_session(target: &SessionTarget) -> Result<String> {
         command
     } else {
         let mut command = Command::new("rmux");
-        command.args(["kill-session", "-t", &target.rmux_session]);
+        // "=name" is exact: a session that already ended must not take a
+        // live one whose name starts the same way with it.
+        command.args(["kill-session", "-t", &format!("={}", target.rmux_session)]);
         command
     };
     let output = command.output().context("close selected session")?;
@@ -2058,7 +2512,7 @@ fn close_session(target: &SessionTarget) -> Result<String> {
 
 fn rmux_session_exists(name: &str) -> bool {
     Command::new("rmux")
-        .args(["has-session", "-t", name])
+        .args(["has-session", "-t", &format!("={name}")])
         .output()
         .is_ok_and(|output| output.status.success())
 }
@@ -2486,14 +2940,18 @@ fn select_with_mouse(
     }
 }
 
-fn copy_to_clipboard(app: &mut App, text: &str, verb: &str) {
+/// Copies `text` and reports it in the status. Returns false when the copy
+/// failed (the status then says why).
+fn copy_to_clipboard(app: &mut App, text: &str, verb: &str) -> bool {
     let lines = text.lines().count().max(1);
     let size = if lines > 1 {
         format!("{lines} lines")
     } else {
         format!("{} characters", text.chars().count())
     };
-    app.status = Some(match terminal::copy(text) {
+    let copied = terminal::copy(text);
+    let ok = copied.is_ok();
+    app.status = Some(match copied {
         Ok(terminal::CopyRoute::Native) => format!("{verb} · {size} on your clipboard"),
         // Over SSH only the terminal itself can reach the clipboard, and it
         // does not confirm: say what was done, not what cannot be known.
@@ -2502,6 +2960,7 @@ fn copy_to_clipboard(app: &mut App, text: &str, verb: &str) {
         }
         Err(error) => format!("Copy failed: {error}"),
     });
+    ok
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2535,22 +2994,32 @@ fn handle_mouse(
     }
     let point = ratatui::layout::Position::new(mouse.column, mouse.row);
     if app.overlay.is_open() {
-        if click {
-            let area = ratatui::layout::Rect::new(0, 0, terminal_size.width, terminal_size.height);
-            if let Some((_, index)) = ui::overlay_rows(area, app)
-                .into_iter()
-                .find(|(rect, _)| rect.contains(point))
-            {
-                if ui::overlay_selected(app) == Some(index) {
-                    outcome.key = Some(enter_key());
-                } else {
-                    ui::set_overlay_selected(app, index);
-                }
-            }
-        }
+        overlay_mouse(app, mouse, terminal_size, &mut outcome);
         return outcome;
     }
     let frame = frame_layout_of(app, terminal_size);
+    if click && app.view.is_library() && frame.sections.height > 0 && mouse.row == frame.sections.y
+    {
+        let hit = layout::section_hits(
+            frame.sections.width,
+            frame.sections.width < 72,
+            ui::library_counts(app),
+        )
+        .into_iter()
+        .find(|(range, _)| range.contains(&mouse.column));
+        if let Some((_, section)) = hit {
+            app.set_view(section);
+        }
+        return outcome;
+    }
+    if click
+        && let Some(footer) = ui::list_footer(app, frame.list)
+        && app.view == View::Sessions
+        && footer.contains(point)
+    {
+        app.set_view(View::Archive);
+        return outcome;
+    }
     if mouse.row == frame.header.y {
         if click {
             let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
@@ -2579,11 +3048,7 @@ fn handle_mouse(
             }
             _ => {
                 let rows = ui::list_rows(app, frame.list);
-                let (len, current) = if app.view == View::Settings {
-                    (model::SettingsSection::ALL.len(), app.settings_section)
-                } else {
-                    (app.visible_len(), app.selected)
-                };
+                let (len, current) = (app.visible_len(), app.selected);
                 if let Some(index) = layout::row_at(
                     rows,
                     mouse.row,
@@ -2622,6 +3087,99 @@ fn handle_mouse(
         }
     }
     outcome
+}
+
+/// Mouse over an open overlay (§9): a row selects, a second click acts;
+/// a Settings choice is set live; a click outside is the overlay's Esc;
+/// the wheel moves the selection or scrolls Settings.
+fn overlay_mouse(
+    app: &mut App,
+    mouse: MouseEvent,
+    terminal_size: ratatui::layout::Size,
+    outcome: &mut MouseOutcome,
+) {
+    let area = ratatui::layout::Rect::new(0, 0, terminal_size.width, terminal_size.height);
+    let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+    let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
+        let key = KeyEvent::new(
+            if up { KeyCode::Up } else { KeyCode::Down },
+            KeyModifiers::NONE,
+        );
+        match &mut app.overlay {
+            Overlay::Settings(state) => {
+                let scroll = app.settings_scroll.get();
+                state.scroll = if up {
+                    scroll.saturating_sub(3)
+                } else {
+                    scroll.saturating_add(3)
+                };
+            }
+            Overlay::Palette { .. } | Overlay::Launcher(_) | Overlay::KeySheet { .. } => {
+                if matches!(&app.overlay, Overlay::Launcher(state) if state.field != model::LauncherField::Agent)
+                {
+                    return;
+                }
+                for _ in 0..3 {
+                    input::handle_key_for_layout(app, key, false, false);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return;
+    }
+    if !ui::overlay_outer(area, app).is_some_and(|outer| outer.contains(point)) {
+        outcome.key = Some(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        return;
+    }
+    if let Some((_, row, index)) = ui::settings_choice_hits(area, app)
+        .into_iter()
+        .find(|(rect, _, _)| rect.contains(point))
+    {
+        if let Overlay::Settings(mut state) = std::mem::replace(&mut app.overlay, Overlay::None) {
+            let second = state.row == row
+                && row == model::SettingsRow::Agents
+                && app.settings_value(&state, row) == index;
+            state.row = row;
+            app.settings_set(&mut state, row, index);
+            app.overlay = Overlay::Settings(state);
+            if second {
+                outcome.key = Some(enter_key());
+            }
+        }
+        return;
+    }
+    if let Some(field) = ui::launcher_field_hits(area, app)
+        .into_iter()
+        .find(|(rect, _)| rect.contains(point))
+        .map(|(_, field)| field)
+    {
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.field = field;
+        }
+        return;
+    }
+    if let Some((_, index)) = ui::overlay_rows(area, app)
+        .into_iter()
+        .find(|(rect, _)| rect.contains(point))
+    {
+        let settings = matches!(app.overlay, Overlay::Settings(_));
+        let launcher_on_agent = matches!(&app.overlay, Overlay::Launcher(state) if state.field == model::LauncherField::Agent);
+        if ui::overlay_selected(app) == Some(index)
+            && !settings
+            && (launcher_on_agent || !matches!(app.overlay, Overlay::Launcher(_)))
+        {
+            outcome.key = Some(enter_key());
+        } else {
+            ui::set_overlay_selected(app, index);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2862,7 +3420,7 @@ fn detail_available(app: &App) -> bool {
         View::Mcp => app.current_mcp().is_some(),
         View::Skills => app.current_skill().is_some(),
         View::Rules => app.current_rule().is_some(),
-        View::Settings => true,
+        View::Archive => app.current_archived().is_some(),
     }
 }
 
@@ -2874,6 +3432,7 @@ mod tests {
 
     fn runtime(name: &str, live: bool) -> RuntimeRecord {
         RuntimeRecord {
+            archived_at: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -3124,7 +3683,7 @@ mod tests {
             );
         }
         for (character, expected) in [
-            ('n', "NewKind"),
+            ('n', "Launcher"),
             ('x', "ConfirmClose"),
             ('r', "TitleSession"),
             ('R', "RenameSession"),
@@ -3245,7 +3804,7 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
         let size = ratatui::layout::Size::new(120, 30);
         let mut app = App::new(Preferences::default());
-        app.set_snapshot(RegistrySnapshot {
+        app.set_library(data::LibrarySnapshot {
             mcp_servers: (0..32)
                 .map(|index| data::CapabilityRecord {
                     name: format!("server-{index:02}"),
@@ -3253,9 +3812,11 @@ mod tests {
                     transport: "stdio".into(),
                     status: "configured".into(),
                     toolkits: Vec::new(),
+                    configs: Vec::new(),
                 })
                 .collect(),
-            ..RegistrySnapshot::default()
+            read_at: app.now(),
+            ..data::LibrarySnapshot::default()
         });
         app.set_view(View::Mcp);
         app.query = "server-1".into();
@@ -3386,12 +3947,18 @@ mod tests {
     fn host_metrics_are_read_only_while_settings_is_open() {
         let mut app = App::new(Preferences::default());
         assert_eq!(footer_request(&app, None), None);
-        app.set_view(View::Settings);
+        input::open_settings(&mut app, model::SettingsRow::Theme, false);
         let Some(Some(context)) = footer_request(&app, None) else {
-            panic!("entering Settings sends the context at once");
+            panic!("opening Settings sends the context at once");
         };
         assert_eq!(footer_request(&app, Some(&context)), None);
-        app.close_settings();
+        // The custom editor opened from Settings keeps the metrics.
+        let Overlay::Settings(state) = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            panic!("Settings is open");
+        };
+        input::open_custom_theme_editor(&mut app, Some(state));
+        assert!(app.settings_open());
+        app.overlay = Overlay::None;
         assert_eq!(footer_request(&app, Some(&context)), Some(None));
         assert_eq!(footer_request(&app, None), None);
     }
@@ -3446,6 +4013,7 @@ mod tests {
             name: "fresh-hermes".into(),
             started_at,
             enter_terminal: true,
+            prompt: None,
         };
 
         assert_eq!(
@@ -3486,6 +4054,7 @@ mod tests {
             name: "dead-provider".into(),
             started_at,
             enter_terminal: true,
+            prompt: None,
         };
 
         assert_eq!(
@@ -3574,13 +4143,14 @@ mod tests {
     }
 
     #[test]
-    fn a_session_opened_from_a_project_starts_inside_it() {
-        let origin = SessionOrigin {
-            project: "AGK-TUI".into(),
-            cwd: "/home/a/projects/AGK-TUI".into(),
-        };
+    fn a_project_prefills_the_launcher_folder() {
         assert_eq!(
-            create_session_arguments(SessionKind::Claude, "fix-copy", Some(&origin)),
+            create_session_arguments(
+                SessionKind::Claude,
+                "fix-copy",
+                "/home/a/projects/AGK-TUI",
+                Some("AGK-TUI")
+            ),
             [
                 "new",
                 "claude",
@@ -3591,26 +4161,54 @@ mod tests {
                 "AGK-TUI"
             ]
         );
+        // The folder is always passed, so `agk new` can check it.
         assert_eq!(
-            create_session_arguments(SessionKind::Hermes, "anywhere", None),
-            ["new", "hermes", "anywhere"]
+            create_session_arguments(SessionKind::Hermes, "anywhere", "/home/a", None),
+            ["new", "hermes", "anywhere", "--cwd", "/home/a"]
         );
         // Unlock Agent is a Hermes session pinned to the local unlock profile.
         assert_eq!(
-            create_session_arguments(SessionKind::Unlock, "uncensored", None),
-            ["new", "hermes", "uncensored", "--profile", "unlock-agent"]
+            create_session_arguments(SessionKind::Unlock, "uncensored", "/home/a", None),
+            [
+                "new",
+                "hermes",
+                "uncensored",
+                "--profile",
+                "unlock-agent",
+                "--cwd",
+                "/home/a"
+            ]
         );
 
-        // The name field starts with a free name derived from the project.
+        // `n` on a project row opens the launcher on that project's folder,
+        // with a free name derived from it.
         let mut app = App::new(Preferences::default());
-        assert_eq!(app.suggested_session_name(), "");
-        app.session_origin = Some(origin);
-        assert_eq!(app.suggested_session_name(), "agk-tui");
+        app.home = "/home/a".into();
         app.set_snapshot(RegistrySnapshot {
-            runtimes: vec![runtime("agk-tui", true), runtime("agk-tui-2", false)],
+            runtimes: vec![runtime("agk-tui-claude", true)],
+            objects: vec![data::ControlObject {
+                id: "project-agk".into(),
+                environment: "operator".into(),
+                kind: "project".into(),
+                slug: "AGK-TUI".into(),
+                name: "AGK-TUI".into(),
+                parent_id: None,
+                status: "active".into(),
+                path: Some("/home/a/projects/AGK-TUI".into()),
+                metadata: serde_json::json!({}),
+                created_at: 0.0,
+                updated_at: 0.0,
+            }],
             ..RegistrySnapshot::default()
         });
-        assert_eq!(app.suggested_session_name(), "agk-tui-3");
+        app.set_view(View::Projects);
+        let state = app.new_launcher();
+        let folder = state.chosen_folder(&app.home).unwrap();
+        assert_eq!(folder.path, "/home/a/projects/AGK-TUI");
+        assert_eq!(folder.project.as_deref(), Some("AGK-TUI"));
+        assert_eq!(folder.label, "~/projects/AGK-TUI");
+        assert!(!state.name.is_empty());
+        assert_ne!(state.name, "agk-tui-claude", "the suggestion is free");
     }
 
     #[test]
@@ -3966,5 +4564,536 @@ mod tests {
         snapshot.rows = 9;
         let cropped = crop_snapshot_to_height(snapshot, 2);
         assert_eq!(cropped.cells.len(), 4);
+    }
+
+    fn test_jobs() -> Jobs {
+        Jobs::with_saver(Arc::new(|_: &Preferences| Ok(())))
+    }
+
+    /// Waits (in test time) until every queued job has finished.
+    async fn finish(app: &mut App, jobs: &mut Jobs) -> Vec<(JobKind, JobOutcome)> {
+        let mut done = Vec::new();
+        for _ in 0..400 {
+            done.extend(jobs.take_finished(app).await);
+            if jobs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        done
+    }
+
+    fn create_action(name: &str) -> input::Action {
+        input::Action::CreateSession {
+            kind: SessionKind::Shell,
+            name: name.into(),
+            folder: "/tmp".into(),
+            project: None,
+            prompt: Some("echo hi".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creating_a_session_never_blocks_the_input_loop() {
+        let mut app = App::new(Preferences::default());
+        let mut jobs = test_jobs();
+        let started = Instant::now();
+        let kind = action_job(&mut app, &mut jobs, create_action("zz-probe")).expect("queued");
+        // A fake `agk new` that takes a while.
+        jobs.spawn(&mut app, kind, || {
+            std::thread::sleep(Duration::from_millis(150));
+            JobOutcome::Done(Ok("Created zz-probe".into()))
+        });
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the loop waited"
+        );
+        assert_eq!(app.status.as_deref(), Some("Creating zz-probe…"));
+        assert_eq!(app.preferences.last_agent.as_deref(), Some("terminal"));
+        assert_eq!(app.selected_session_name(), Some("zz-probe"));
+        assert_eq!(app.busy_word("zz-probe"), Some("starting"));
+        let row = app.current_session().unwrap();
+        assert_eq!(app.row_state_of(row).word, "starting");
+        // A second action on the same name is refused while it runs.
+        assert_eq!(
+            action_job(&mut app, &mut jobs, create_action("zz-probe")),
+            None
+        );
+        assert_eq!(app.status.as_deref(), Some("zz-probe is still starting"));
+        for (kind, outcome) in finish(&mut app, &mut jobs).await {
+            let effects = apply_job(&mut app, kind, outcome);
+            if let Some(pending) = effects.pending {
+                assert!(pending.enter_terminal);
+                assert_eq!(pending.prompt, Some((SessionKind::Shell, "echo hi".into())));
+                assert!(effects.refresh);
+            }
+        }
+        // The job mark is gone; the row keeps `starting` until the pane is live.
+        assert!(!app.busy.contains_key("zz-probe"));
+        assert_eq!(app.busy_word("zz-probe"), Some("starting"));
+    }
+
+    #[test]
+    fn failed_creation_reopens_the_launcher_with_its_values() {
+        let mut app = App::new(Preferences::default());
+        app.home = "/home/a".into();
+        app.add_launch_placeholder(SessionKind::Codex, "zz-fail", "/nope", None);
+        let effects = apply_job(
+            &mut app,
+            JobKind::Create {
+                kind: SessionKind::Codex,
+                name: "zz-fail".into(),
+                folder: "/nope".into(),
+                project: None,
+                prompt: Some("fix it".into()),
+            },
+            JobOutcome::Done(Err("folder does not exist: /nope".into())),
+        );
+        assert!(effects.pending.is_none());
+        assert!(app.launching.is_empty(), "the placeholder leaves");
+        let Overlay::Launcher(state) = &app.overlay else {
+            panic!("the launcher reopens");
+        };
+        assert_eq!(state.session_kind(), SessionKind::Codex);
+        assert_eq!(state.chosen_folder(&app.home).unwrap().path, "/nope");
+        assert_eq!(state.name, "zz-fail");
+        assert_eq!(state.prompt, "fix it");
+        assert_eq!(state.field, model::LauncherField::Folder);
+        assert_eq!(state.error.as_deref(), Some("folder does not exist: /nope"));
+        // A taken name gets a fresh suggestion.
+        app.overlay = Overlay::None;
+        apply_job(
+            &mut app,
+            JobKind::Create {
+                kind: SessionKind::Codex,
+                name: "zz-fail".into(),
+                folder: "/home/a".into(),
+                project: None,
+                prompt: None,
+            },
+            JobOutcome::Done(Err("session zz-fail is already registered".into())),
+        );
+        let Overlay::Launcher(state) = &app.overlay else {
+            panic!("the launcher reopens");
+        };
+        assert!(!state.name_edited);
+        assert_ne!(state.name, "zz-fail");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preferences_are_saved_off_the_input_loop_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tui.conf");
+        let target = path.clone();
+        // The first save is slow; the second must still land last.
+        let mut jobs = Jobs::with_saver(Arc::new(move |preferences: &Preferences| {
+            if preferences.theme == theme::Theme::AgentikLight {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            preferences
+                .save_to(&target)
+                .map_err(|error| error.to_string())
+        }));
+        let mut app = App::new(Preferences::default());
+        let started = Instant::now();
+        app.preferences.theme = theme::Theme::AgentikLight;
+        jobs.save(&mut app);
+        app.preferences.theme = theme::Theme::AgentikDark;
+        jobs.save(&mut app);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the loop waited"
+        );
+        let done = finish(&mut app, &mut jobs).await;
+        assert!(!done.is_empty());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("theme=agentik-dark"), "{written}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_that_never_ends_is_abandoned_after_a_minute() {
+        let mut app = App::new(Preferences::default());
+        let mut jobs = test_jobs();
+        app.add_launch_placeholder(SessionKind::Claude, "zz-stuck", "/tmp", None);
+        app.mark_pending("zz-stuck", "starting");
+        jobs.spawn(
+            &mut app,
+            JobKind::Create {
+                kind: SessionKind::Claude,
+                name: "zz-stuck".into(),
+                folder: "/tmp".into(),
+                project: None,
+                prompt: None,
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(50));
+                JobOutcome::Done(Ok(String::new()))
+            },
+        );
+        assert!(jobs.abandon_stale(&mut app, Instant::now()).is_empty());
+        jobs.age_all(jobs::JOB_WATCHDOG);
+        let stale = jobs.abandon_stale(&mut app, Instant::now());
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            format!(
+                "{} {} did not finish in 60 s",
+                stale[0].verb(),
+                stale[0].subject()
+            ),
+            "Creating zz-stuck did not finish in 60 s"
+        );
+        assert!(jobs.is_empty());
+        assert_eq!(app.busy_word("zz-stuck"), None);
+        assert!(app.launching.is_empty());
+        assert!(!app.pending_marks.contains_key("zz-stuck"));
+    }
+
+    #[test]
+    fn first_prompt_waits_for_a_quiet_provider_pane_then_arrives_whole() {
+        let live = Instant::now();
+        let at = |millis| live + Duration::from_millis(millis);
+        // A terminal is ready after 300 ms of quiet.
+        assert_eq!(
+            jobs::prompt_due(SessionKind::Shell, true, live, at(0), at(200)),
+            PromptDue::Wait
+        );
+        assert_eq!(
+            jobs::prompt_due(SessionKind::Shell, true, live, at(0), at(300)),
+            PromptDue::Send
+        );
+        // An agent waits while the shell still owns the pane.
+        assert_eq!(
+            jobs::prompt_due(SessionKind::Claude, true, live, at(0), at(5_000)),
+            PromptDue::Wait
+        );
+        // Then for 800 ms of quiet.
+        assert_eq!(
+            jobs::prompt_due(SessionKind::Claude, false, live, at(4_500), at(5_000)),
+            PromptDue::Wait
+        );
+        assert_eq!(
+            jobs::prompt_due(SessionKind::Claude, false, live, at(4_000), at(5_000)),
+            PromptDue::Send
+        );
+        // The whole text is pasted in one job, then Enter.
+        let job = JobKind::SendPrompt {
+            name: "zz".into(),
+            target: "zz".into(),
+            text: "line one\nline two".into(),
+        };
+        assert_eq!(job.session(), Some("zz"));
+    }
+
+    #[test]
+    fn first_prompt_falls_back_to_the_clipboard_after_twenty_seconds() {
+        let live = Instant::now();
+        assert_eq!(
+            jobs::prompt_due(
+                SessionKind::Claude,
+                true,
+                live,
+                live,
+                live + Duration::from_secs(20)
+            ),
+            PromptDue::GiveUp
+        );
+        // Typing into that session first cancels the prompt.
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("zz", true)],
+            ..RegistrySnapshot::default()
+        });
+        let prompt = PendingPrompt {
+            name: "zz".into(),
+            kind: SessionKind::Claude,
+            text: "hi".into(),
+            live_at: live,
+            last_change: live,
+        };
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(typed_first(&app, &prompt, &key));
+        assert!(typed_first(&app, &prompt, &Event::Paste("x".into())));
+        assert!(!typed_first(&app, &prompt, &Event::FocusGained));
+        let other = PendingPrompt {
+            name: "elsewhere".into(),
+            ..prompt
+        };
+        assert!(!typed_first(&app, &other, &key));
+    }
+
+    #[test]
+    fn palette_reads_the_library_once_when_a_query_needs_it() {
+        let mut app = App::new(Preferences::default());
+        app.overlay = Overlay::Palette {
+            query: String::new(),
+            selected: 0,
+        };
+        assert!(!jobs::library_request(&app, View::Sessions, false));
+        app.overlay = Overlay::Palette {
+            query: "moon".into(),
+            selected: 0,
+        };
+        assert!(jobs::library_request(&app, View::Sessions, false));
+        app.library_loading = true;
+        assert!(!jobs::library_request(&app, View::Sessions, false), "once");
+        app.library_loading = false;
+        app.set_library(data::LibrarySnapshot {
+            read_at: app.now(),
+            ..data::LibrarySnapshot::default()
+        });
+        assert!(!jobs::library_request(&app, View::Sessions, false));
+    }
+
+    #[test]
+    fn library_is_read_on_open_and_never_by_the_background_refresh() {
+        let mut app = App::new(Preferences::default());
+        app.clock = Some(1_000.0);
+        // Never outside the Library.
+        assert!(!jobs::library_request(&app, View::Sessions, false));
+        assert!(!jobs::library_request(&app, View::Sessions, true));
+        // Entering a Library section with nothing read.
+        app.set_view(View::Mcp);
+        assert!(jobs::library_request(&app, View::Sessions, false));
+        // Staying inside the Library never reads again by itself.
+        assert!(!jobs::library_request(&app, View::Agents, false));
+        app.set_library(data::LibrarySnapshot {
+            read_at: 1_000.0 - 10.0,
+            ..data::LibrarySnapshot::default()
+        });
+        assert!(!jobs::library_request(&app, View::Sessions, false), "fresh");
+        // F5 in the Library reads now.
+        assert!(jobs::library_request(&app, View::Mcp, true));
+        // A read older than the TTL is refreshed on entry.
+        app.clock = Some(1_000.0 + model::LIBRARY_TTL);
+        assert!(jobs::library_request(&app, View::Projects, false));
+        // Never while a read runs.
+        app.library_loading = true;
+        assert!(!jobs::library_request(&app, View::Projects, true));
+    }
+
+    #[test]
+    fn resize_policy_never_leaves_the_session_size_alone() {
+        let mut app = App::new(Preferences::default());
+        assert!(jobs::should_resize(&app));
+        app.preferences.resize_session = theme::ResizePolicy::Never;
+        assert!(!jobs::should_resize(&app));
+    }
+
+    #[test]
+    fn one_line_rows_keep_click_mapping() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.preferences.row_lines = theme::RowLines::One;
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: (0..20)
+                .map(|index| runtime(&format!("s{index:02}"), true))
+                .collect(),
+            ..RegistrySnapshot::default()
+        });
+        assert_eq!(ui::list_row_height(&app), 1);
+        handle_mouse(&mut app, click(5, 2 + 7), size);
+        assert_eq!(app.selected, 7);
+        app.list_offset.set(3);
+        handle_mouse(&mut app, click(5, 2 + 2), size);
+        assert_eq!(app.selected, 5);
+        let outcome = handle_mouse(&mut app, click(5, 2 + 2), size);
+        assert_eq!(outcome.key, Some(enter_key()));
+    }
+
+    #[test]
+    fn archive_enter_restores_then_opens_the_session() {
+        let mut app = App::new(Preferences::default());
+        let mut archived = runtime("zz-old", false);
+        archived.archived_at = Some(1.0);
+        app.set_archived(vec![archived.clone()]);
+        app.set_view(View::Archive);
+        let target = SessionTarget::from(&archived);
+        let mut jobs = test_jobs();
+        let kind = action_job(
+            &mut app,
+            &mut jobs,
+            input::Action::RestoreSession {
+                target: target.clone(),
+            },
+        )
+        .expect("queued");
+        assert_eq!(app.status.as_deref(), Some("Restoring zz-old…"));
+        let effects = apply_job(&mut app, kind.clone(), JobOutcome::Done(Ok(String::new())));
+        assert_eq!(app.view, View::Sessions);
+        let pending = effects.pending.expect("pending");
+        assert!(pending.enter_terminal);
+        assert_eq!(pending.name, "zz-old");
+        assert!(effects.refresh);
+        assert!(app.archived.is_none(), "the archive is read again");
+        // An older agk has no restore command.
+        apply_job(
+            &mut app,
+            kind.clone(),
+            JobOutcome::Done(Err("agk: error: invalid choice: 'restore'".into())),
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This Mac's agk is older than AGK-TUI; update the repo to restore sessions")
+        );
+        apply_job(
+            &mut app,
+            kind.clone(),
+            JobOutcome::Done(Err("RMUX name taken".into())),
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Restore failed: RMUX name taken")
+        );
+        // agk's own "Restore failed:" is not repeated.
+        apply_job(
+            &mut app,
+            kind,
+            JobOutcome::Done(Err("Restore failed: RMUX name taken".into())),
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Restore failed: RMUX name taken")
+        );
+    }
+
+    #[test]
+    fn library_section_names_are_clickable() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        app.set_library(data::LibrarySnapshot::default());
+        app.set_view(View::Mcp);
+        let frame = frame_layout_of(&app, size);
+        let hits = layout::section_hits(frame.sections.width, false, ui::library_counts(&app));
+        for (range, section) in hits {
+            app.set_view(View::Mcp);
+            handle_mouse(&mut app, click(range.start, frame.sections.y), size);
+            assert_eq!(app.view, section);
+        }
+        // The archived footer row opens the Archive.
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("one", true)],
+            archived_count: 3,
+            ..RegistrySnapshot::default()
+        });
+        let frame = frame_layout_of(&app, size);
+        let footer = ui::list_footer(&app, frame.list).unwrap();
+        handle_mouse(&mut app, click(footer.x + 2, footer.y), size);
+        assert_eq!(app.view, View::Archive);
+    }
+
+    #[test]
+    fn a_click_outside_an_overlay_is_its_esc() {
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut app = App::new(Preferences::default());
+        input::open_settings(&mut app, model::SettingsRow::Theme, false);
+        let outcome = handle_mouse(&mut app, click(0, 5), size);
+        assert_eq!(
+            outcome.key,
+            Some(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        );
+        // A Settings choice is set by a click.
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let (rect, row, index) = ui::settings_choice_hits(area, &app)
+            .into_iter()
+            .find(|(_, row, index)| *row == model::SettingsRow::Rows && *index == 1)
+            .expect("the One line choice");
+        assert_eq!(row, model::SettingsRow::Rows);
+        handle_mouse(&mut app, click(rect.x, rect.y), size);
+        assert_eq!(app.preferences.row_lines, theme::RowLines::One);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn a_close_drops_the_cached_archive_and_a_refused_name_is_never_suggested_again() {
+        let mut app = App::new(Preferences::default());
+        app.home = "/home/a".into();
+        app.set_archived(Vec::new());
+        let target = SessionTarget::from(&runtime("agk-tui", true));
+        apply_job(
+            &mut app,
+            JobKind::Close { target },
+            JobOutcome::Done(Ok("Closed agk-tui".into())),
+        );
+        assert!(
+            app.archived.is_none(),
+            "the launcher reads the archive again"
+        );
+        // agk refuses a name the stale cache missed: never suggest it again.
+        app.set_archived(Vec::new());
+        apply_job(
+            &mut app,
+            JobKind::Create {
+                kind: SessionKind::Shell,
+                name: "a".into(),
+                folder: "/home/a".into(),
+                project: None,
+                prompt: None,
+            },
+            JobOutcome::Done(Err("session already registered: terminal".into())),
+        );
+        assert!(app.archived.is_none());
+        let Overlay::Launcher(state) = &app.overlay else {
+            panic!("the launcher reopens");
+        };
+        assert!(app.refused_names.contains("a"));
+        assert_ne!(state.name, "a");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_row_is_refused_before_any_mark_or_placeholder() {
+        let mut app = App::new(Preferences::default());
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("zz-busy", true)],
+            ..RegistrySnapshot::default()
+        });
+        let mut jobs = test_jobs();
+        let target = SessionTarget::from(&runtime("zz-busy", true));
+        jobs.spawn(
+            &mut app,
+            JobKind::Title {
+                target: target.clone(),
+                title: "x".into(),
+            },
+            || {
+                std::thread::sleep(Duration::from_millis(30));
+                JobOutcome::Done(Ok(String::new()))
+            },
+        );
+        let marks = app.pending_marks.clone();
+        let refused = action_job(&mut app, &mut jobs, input::Action::CloseSession { target });
+        assert_eq!(refused, None);
+        assert_eq!(app.pending_marks, marks, "no closing mark");
+        assert_eq!(app.busy_word("zz-busy"), Some("titling"));
+        let saves = jobs.save_seq;
+        assert_eq!(
+            action_job(&mut app, &mut jobs, create_action("zz-busy")),
+            None
+        );
+        assert_eq!(jobs.save_seq, saves, "no preference save queued");
+        assert!(app.launching.is_empty(), "no placeholder");
+        finish(&mut app, &mut jobs).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_save_is_written_before_quit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tui.conf");
+        let target = path.clone();
+        let mut jobs = Jobs::with_saver(Arc::new(move |preferences: &Preferences| {
+            std::thread::sleep(Duration::from_millis(40));
+            preferences
+                .save_to(&target)
+                .map_err(|error| error.to_string())
+        }));
+        let mut app = App::new(Preferences::default());
+        app.preferences.theme = theme::Theme::AgentikLight;
+        jobs.save(&mut app);
+        app.preferences.theme = theme::Theme::AgentikDark;
+        jobs.save(&mut app);
+        // Quit right away: the second save waited behind the first.
+        jobs.flush_saves().await;
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("theme=agentik-dark"), "{written}");
     }
 }

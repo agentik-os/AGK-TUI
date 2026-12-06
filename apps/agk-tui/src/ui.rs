@@ -18,9 +18,12 @@ use crate::{
     input::{LAUNCHER_LETTERS, palette_items},
     keymap,
     layout::{self, FrameLayout},
-    model::{App, Density, Focus, Mode, Overlay, SessionKind, SettingsSection, StateKind, View},
+    model::{
+        App, Density, Focus, LauncherField, LauncherState, Mode, Overlay, SessionKind, SettingsRow,
+        SettingsState, StateKind, View, mcp_display,
+    },
     selection::PreviewGrid,
-    system_info::{UNKNOWN, format_percent, format_token_total},
+    system_info::{format_percent, format_token_total},
     theme::{CustomColors, Palette, Theme},
 };
 
@@ -145,7 +148,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, preview: SessionPreview<'_>) {
             draw_sections(frame, app, frame_layout.sections, colors);
             draw_rules(frame, app, content, size, colors);
         }
-        View::Settings => draw_settings(frame, app, content, size, colors),
+        View::Archive => draw_archive(frame, app, &frame_layout, colors),
     }
     draw_hint_line(frame, app, frame_layout.hint, frame_layout.compact, colors);
     draw_selection(frame, app, colors);
@@ -259,11 +262,7 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
     }
     let typing = app.mode == Mode::Terminal;
     let compact = frame_layout.compact;
-    let active = if app.view == View::Settings {
-        None
-    } else {
-        app.view.top()
-    };
+    let active = app.view.top();
     let mut left = vec![Span::styled(" agk", text(colors))];
     let mut column = 4u16;
     for (range, top) in layout::header_hits(rect.width, app.view, compact) {
@@ -276,20 +275,8 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
         left.push(Span::styled(top.label(), style));
         column = range.end;
     }
-    if compact && app.view == View::Settings {
-        left.push(Span::raw("   "));
-        let style = if typing {
-            muted(colors)
-        } else {
-            Style::default().fg(colors.accent)
-        };
-        left.push(Span::styled("Settings", style));
+    if compact {
         left.push(Span::styled(" ›", faint(colors)));
-    } else if compact {
-        left.push(Span::styled(" ›", faint(colors)));
-    } else if app.view == View::Settings {
-        left.push(Span::raw("   "));
-        left.push(Span::styled("Settings", Style::default().fg(colors.accent)));
     }
     let left_width = spans_width(&left);
     let room = usize::from(rect.width).saturating_sub(left_width + 3 + 1);
@@ -373,12 +360,12 @@ pub fn hint_context(app: &App) -> u16 {
         Overlay::None => {}
         Overlay::Search { .. } => return keymap::SEARCH,
         Overlay::Palette { .. } => return keymap::PALETTE,
-        Overlay::NewKind { .. } => return keymap::PICKER,
+        Overlay::Launcher(_) => return keymap::LAUNCHER,
+        Overlay::Settings(_) => return keymap::SETTINGS,
         Overlay::ConfirmClose { .. } | Overlay::ConfirmQuit => return keymap::CONFIRM,
         Overlay::KeySheet { .. } => return keymap::KEYSHEET,
         Overlay::CustomTheme { .. } => return keymap::EDITOR,
-        Overlay::NewName { .. }
-        | Overlay::NewAgentConversation { .. }
+        Overlay::NewAgentConversation { .. }
         | Overlay::RenameSession { .. }
         | Overlay::TitleSession { .. } => return keymap::FIELD,
     }
@@ -388,8 +375,7 @@ pub fn hint_context(app: &App) -> u16 {
     match app.view {
         View::Sessions => keymap::SESSIONS,
         View::Projects => keymap::PROJECTS,
-        View::Settings if app.focus == Focus::List => keymap::SETTINGS_NAV,
-        View::Settings => keymap::SETTINGS,
+        View::Archive => keymap::ARCHIVE,
         _ => keymap::LIBRARY,
     }
 }
@@ -410,23 +396,30 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
     } else {
         vec![Span::styled(" LIST", muted(colors)), Span::raw("  ")]
     };
-    let status = app
-        .status
-        .as_deref()
-        .map(|status| abbreviate(status, width / 2))
-        .unwrap_or_default();
-    let status_width = status.chars().count();
-    let budget = width.saturating_sub(spans_width(&spans) + status_width + 2);
+    // The transient status wins; otherwise the context's faint note.
+    let (note, status_faint) = match app.status.as_deref() {
+        Some(status) => (status.to_owned(), false),
+        None => (hint_note(app, compact), true),
+    };
+    let left_width = spans_width(&spans);
     let kind = app
         .current_session()
         .map(|runtime| kind_word(runtime).to_owned())
         .unwrap_or_else(|| "the agent".into());
-    let section = app.settings_section();
+    let settings_row = match &app.overlay {
+        Overlay::Settings(state) => Some(state.row),
+        _ => None,
+    };
+    let launcher_field = match &app.overlay {
+        Overlay::Launcher(state) => Some(state.field),
+        _ => None,
+    };
     let bindings = keymap::hints(context, compact)
         .filter(|binding| {
-            context != keymap::SETTINGS
-                || (keymap::in_settings_section(binding.cmd, section)
-                    && (binding.cmd != keymap::Cmd::ThemeEdit || app.theme == Theme::Custom))
+            settings_row.is_none_or(|row| {
+                keymap::in_settings_row(binding.cmd, row)
+                    && (binding.cmd != keymap::Cmd::ThemeEdit || app.theme == Theme::Custom)
+            }) && launcher_field.is_none_or(|field| keymap::in_launcher_field(binding, field))
         })
         .collect::<Vec<_>>();
     let hint_spans = |binding: &keymap::Binding| {
@@ -451,63 +444,143 @@ fn draw_hint_line(frame: &mut Frame, app: &App, rect: Rect, compact: bool, color
         .iter()
         .find(|binding| binding.cmd == keymap::Cmd::LeaveTyping)
         .map(|binding| (binding.rank, spans_width(&hint_spans(binding)) + 3));
-    let mut used = 0usize;
-    let mut first = true;
-    for binding in bindings {
-        let hint = hint_spans(binding);
-        let separator = if first { 0 } else { 3 };
-        let hint_width = spans_width(&hint) + separator;
-        let reserve = match keep {
-            Some((rank, width)) if binding.rank < rank => width,
-            _ => 0,
-        };
-        if used + hint_width + reserve > budget {
-            if reserve > 0 {
-                continue;
+    let fill = |budget: usize| {
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        let mut first = true;
+        for binding in &bindings {
+            let hint = hint_spans(binding);
+            let separator = if first { 0 } else { 3 };
+            let hint_width = spans_width(&hint) + separator;
+            let reserve = match keep {
+                Some((rank, width)) if binding.rank < rank => width,
+                _ => 0,
+            };
+            if used + hint_width + reserve > budget {
+                if reserve > 0 {
+                    continue;
+                }
+                break;
             }
-            break;
+            if !first {
+                out.push(Span::raw("   "));
+            }
+            out.extend(hint);
+            used += hint_width;
+            first = false;
         }
-        if !first {
-            spans.push(Span::raw("   "));
-        }
-        spans.extend(hint);
-        used += hint_width;
-        first = false;
+        (out, used)
+    };
+    // The right side takes the room the hints leave; only when the two do
+    // not fit together is it cut to half the line. An empty right side
+    // reserves no gap.
+    let reserve = |status: &str| {
+        let count = status.chars().count();
+        if count == 0 { 0 } else { count + 2 }
+    };
+    let (mut hints, used) = fill(width.saturating_sub(left_width));
+    let mut status = note.clone();
+    if left_width + used + reserve(&status) > width {
+        status = if status_faint {
+            abbreviate_end(&note, width / 2)
+        } else {
+            abbreviate(&note, width / 2)
+        };
+        hints = fill(width.saturating_sub(left_width + reserve(&status))).0;
     }
+    spans.extend(hints);
     let right = if status.is_empty() {
         Vec::new()
+    } else if status_faint {
+        vec![Span::styled(status, faint(colors)), Span::raw(" ")]
     } else {
         vec![Span::styled(status, muted(colors)), Span::raw(" ")]
     };
     draw_split_row(frame, rect, spans, right, Style::default());
 }
 
-// -------------------------------------------------------------- sessions
-
-/// The rows of a list below the inline filter row, when one is shown.
-pub fn list_rows(app: &App, list: Rect) -> Rect {
-    if filter_row_shown(app) && list.height > 0 {
-        Rect::new(list.x, list.y + 1, list.width, list.height - 1)
-    } else {
-        list
+/// The faint right side of the hint line when no status is shown: the
+/// Library read age, the palette's search scope, the launcher's repeat
+/// hint. Dropped on a compact terminal except the Library age.
+fn hint_note(app: &App, compact: bool) -> String {
+    match &app.overlay {
+        Overlay::Palette { .. } if !compact => {
+            let library = match &app.library {
+                Some(library) => format!(
+                    "{} library items",
+                    library.agents.len()
+                        + library.os_packages.len()
+                        + library.mcp_servers.len()
+                        + library.skills.len()
+                        + library.rules.len()
+                ),
+                None => "library not read yet".to_owned(),
+            };
+            let projects = app.snapshot.objects.len();
+            format!(
+                "searches {} sessions · {projects} project{} · {library} · settings",
+                app.snapshot.runtimes.len() + app.launching.len(),
+                if projects == 1 { "" } else { "s" }
+            )
+        }
+        Overlay::Launcher(state) if !compact && state.field == LauncherField::Agent => {
+            "n ⏎ ⏎ repeats the last agent".to_owned()
+        }
+        Overlay::None if app.view.is_library() && app.mode == Mode::Control => match &app.library {
+            Some(library) => format!("library read {}", age_ago(app.now(), library.read_at)),
+            None => String::new(),
+        },
+        _ => String::new(),
     }
 }
 
+// -------------------------------------------------------------- sessions
+
+/// The rows of a list between its title and filter rows and its footer
+/// row. Drawing and click mapping both use it.
+pub fn list_rows(app: &App, list: Rect) -> Rect {
+    let top = u16::from(app.view == View::Archive) + u16::from(filter_row_shown(app));
+    let top = top.min(list.height);
+    let bottom = list_footer(app, list)
+        .map_or(0, |_| 1)
+        .min(list.height - top);
+    Rect::new(list.x, list.y + top, list.width, list.height - top - bottom)
+}
+
+/// The footer row of a list: ` N archived   A` in Sessions, the source
+/// legend in MCP and Skills.
+pub fn list_footer(app: &App, list: Rect) -> Option<Rect> {
+    let shown = match app.view {
+        View::Sessions => app.snapshot.archived_count > 0,
+        View::Mcp | View::Skills => app.library.is_some(),
+        _ => false,
+    };
+    (shown && list.height >= 3 && list.width > 0)
+        .then(|| Rect::new(list.x, list.bottom() - 1, list.width.saturating_sub(1), 1))
+}
+
 fn filter_row_shown(app: &App) -> bool {
-    app.view != View::Settings
-        && (!app.query.is_empty() || matches!(app.overlay, Overlay::Search { .. }))
+    !app.query.is_empty() || matches!(app.overlay, Overlay::Search { .. })
+}
+
+/// The filter row sits under the Archive title row.
+fn filter_row_rect(app: &App, list: Rect) -> Rect {
+    let skip = u16::from(app.view == View::Archive).min(list.height);
+    Rect::new(list.x, list.y + skip, list.width, list.height - skip)
 }
 
 /// Lines per list item in the current view; click mapping uses it.
 pub fn list_row_height(app: &App) -> u16 {
     match app.view {
-        View::Mcp | View::Skills | View::Settings => 1,
+        View::Mcp | View::Skills => 1,
+        View::Sessions | View::Archive => app.preferences.row_lines.height(),
         _ => 2,
     }
 }
 
 /// The inline filter: `/value▌` while editing, `/query` while kept.
 fn draw_filter_row(frame: &mut Frame, app: &App, list: Rect, count: usize, colors: Palette) {
+    let list = filter_row_rect(app, list);
     if !filter_row_shown(app) || list.height == 0 {
         return;
     }
@@ -537,10 +610,29 @@ fn draw_list(
 ) {
     draw_filter_row(frame, app, list_area, items.len(), colors);
     let rows = list_rows(app, list_area);
-    selectable(frame, &app.list_offset, rows, items, app.selected, colors);
+    if app.view.is_library() && app.library.is_none() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(" Reading the library…", muted(colors)))
+                .block(panel(colors)),
+            rows,
+        );
+    } else {
+        selectable(frame, &app.list_offset, rows, items, app.selected, colors);
+    }
     if app.focus == Focus::Detail {
         dim_unfocused(frame.buffer_mut(), list_area, colors);
     }
+}
+
+/// Draws a list footer row: `left` muted text, `right` faint.
+fn draw_footer_row(frame: &mut Frame, rect: Rect, left: String, right: String, colors: Palette) {
+    draw_split_row(
+        frame,
+        rect,
+        vec![Span::styled(left, faint(colors))],
+        vec![Span::styled(right, faint(colors))],
+        Style::default(),
+    );
 }
 
 /// The focus cue between list and detail: the column without the focus
@@ -570,7 +662,7 @@ fn dim_unfocused(buffer: &mut Buffer, rect: Rect, colors: Palette) {
 }
 
 /// The lowercase kind shown on a row; an Unlock session reads `unlock`.
-fn kind_word(runtime: &RuntimeRecord) -> String {
+pub fn kind_word(runtime: &RuntimeRecord) -> String {
     if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
         "unlock".into()
     } else {
@@ -601,6 +693,14 @@ pub fn age(now: f64, then: f64) -> String {
         60..3_600 => format!("{}m", seconds / 60),
         3_600..86_400 => format!("{}h", seconds / 3_600),
         _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+/// `2m ago`, or `just now` under a minute (never `now ago`).
+fn age_ago(now: f64, then: f64) -> String {
+    match age(now, then).as_str() {
+        "now" => "just now".into(),
+        unit => format!("{unit} ago"),
     }
 }
 
@@ -645,7 +745,7 @@ fn session_item(
         Span::raw(" "),
         Span::styled(name, name_style),
         Span::raw(" ".repeat(gap)),
-        Span::styled(age, faint(colors)),
+        Span::styled(age.clone(), faint(colors)),
         Span::raw(" "),
     ]);
     let mut detail = format!(
@@ -659,6 +759,44 @@ fn session_item(
     }
     if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
         detail.push_str(" · local, no cloud");
+    }
+    if app.preferences.row_lines == crate::theme::RowLines::One {
+        // ` {glyph} {display name}  {kind · project · state}` with the age
+        // right-aligned.
+        let facts = detail.trim_start().to_owned();
+        let name = runtime.display_name();
+        let room = width.saturating_sub(3 + age.chars().count() + 2);
+        let name = abbreviate_end(name, room);
+        let facts_room = room.saturating_sub(name.chars().count() + 2);
+        let facts = abbreviate_end(&facts, facts_room);
+        let used = 3
+            + name.chars().count()
+            + if facts.is_empty() {
+                0
+            } else {
+                2 + facts.chars().count()
+            };
+        let gap = width.saturating_sub(used + age.chars().count() + 1);
+        return ListItem::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                state.glyph(),
+                Style::default().fg(state_color(state.kind, colors)),
+            ),
+            Span::raw(" "),
+            Span::styled(name, name_style),
+            Span::styled(
+                if facts.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {facts}")
+                },
+                if dimmed { faint(colors) } else { muted(colors) },
+            ),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(age, faint(colors)),
+            Span::raw(" "),
+        ]));
     }
     let detail = abbreviate_end(&detail, width.saturating_sub(1));
     let second = Line::styled(
@@ -701,6 +839,15 @@ fn draw_sessions(
             app.selected,
             colors,
         );
+        if let Some(footer) = list_footer(app, list) {
+            draw_footer_row(
+                frame,
+                footer,
+                format!(" {} archived", app.snapshot.archived_count),
+                "A".to_owned(),
+                colors,
+            );
+        }
     }
     if frame_layout.detail.width == 0 {
         return;
@@ -1008,28 +1155,66 @@ fn draw_projects(frame: &mut Frame, app: &App, area: Rect, size: Density, colors
 // --------------------------------------------------------------- library
 
 /// Body row 0 of the Library: the five sections with their counts.
+/// Item counts of the five Library sections, `None` until the first read.
+pub fn library_counts(app: &App) -> Option<[usize; 5]> {
+    app.library.as_ref().map(|library| {
+        [
+            library.agents.len(),
+            library.os_packages.len(),
+            library.mcp_servers.len(),
+            library.skills.len(),
+            library.rules.len(),
+        ]
+    })
+}
+
 fn draw_sections(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
     if rect.height == 0 {
         return;
     }
-    let counts = [
-        app.snapshot.agents.len(),
-        app.snapshot.os_packages.len(),
-        app.snapshot.mcp_servers.len(),
-        app.snapshot.skills.len(),
-        app.snapshot.rules.len(),
-    ];
-    let mut spans = vec![Span::raw(" ")];
-    for (index, (section, count)) in View::LIBRARY.iter().zip(counts).enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("   "));
+    let compact = rect.width < 72;
+    let counts = library_counts(app);
+    let hits = layout::section_hits(rect.width, compact, counts);
+    let label = |section: View, index: usize| match counts {
+        Some(counts) => format!("{} {}", section.label(), counts[index]),
+        None => format!("{} ·", section.label()),
+    };
+    let mut spans = Vec::new();
+    if hits.is_empty() {
+        // Too narrow for every name: only the current section.
+        let index = View::LIBRARY
+            .iter()
+            .position(|section| *section == app.view)
+            .unwrap_or(0);
+        spans.push(Span::styled(" ‹ ", faint(colors)));
+        spans.push(Span::styled(label(app.view, index), text(colors)));
+        spans.push(Span::styled(" ›", faint(colors)));
+    } else {
+        let mut column = 0u16;
+        for (range, section) in hits {
+            let index = View::LIBRARY
+                .iter()
+                .position(|candidate| *candidate == section)
+                .unwrap_or(0);
+            spans.push(Span::raw(" ".repeat(usize::from(range.start - column))));
+            let style = if section == app.view {
+                text(colors)
+            } else {
+                muted(colors)
+            };
+            let name = section.label().to_owned();
+            spans.push(Span::styled(name, style));
+            let count = label(section, index)[section.label().len()..].to_owned();
+            spans.push(Span::styled(
+                count,
+                if counts.is_none() {
+                    faint(colors)
+                } else {
+                    style
+                },
+            ));
+            column = range.end;
         }
-        let style = if *section == app.view {
-            text(colors)
-        } else {
-            muted(colors)
-        };
-        spans.push(Span::styled(format!("{} {count}", section.label()), style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
 }
@@ -1361,48 +1546,127 @@ fn draw_os(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pale
     }
 }
 
+/// One-letter source codes of the MCP list.
+fn mcp_letter(source: &str) -> &'static str {
+    match source {
+        "Claude" => "C",
+        "Codex" => "X",
+        "Hermes" => "H",
+        "OpenCode" => "O",
+        "Composio" => "M",
+        _ => "?",
+    }
+}
+
+fn state_style(kind: StateKind, colors: Palette) -> Style {
+    match kind {
+        StateKind::Failed => Style::default().fg(colors.error),
+        _ => muted(colors),
+    }
+}
+
 fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Palette) {
     let (list_area, detail_area) = panes(app, area, size);
     if list_area.width > 0 {
+        // Spec 4.8: the letters column goes below 52 terminal columns; the
+        // 120-column list (49 wide) still fits the 41-cell row.
+        let letters_shown = area.width >= 52 && list_area.width >= 42;
         let items = app
             .filtered_mcp()
             .map(|record| {
-                ListItem::new(Line::from(vec![
+                let (kind, word) = mcp_display(record);
+                let glyph = match kind {
+                    StateKind::Failed => "✕",
+                    StateKind::Ended => "⊘",
+                    _ => "○",
+                };
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(glyph, state_style(kind, colors)),
+                    Span::raw(" "),
                     Span::styled(
-                        " ● ",
-                        Style::default().fg(status_color(&record.status, colors)),
+                        format!("{:<18}", abbreviate_end(&record.name, 18)),
+                        text(colors),
                     ),
-                    Span::styled(record.name.clone(), Style::default().fg(colors.text)),
-                    Span::styled(
-                        format!(
-                            "  {} · {} · {}",
-                            record.sources.join(" + "),
-                            record.transport,
-                            record.status
-                        ),
-                        Style::default().fg(colors.text_muted),
-                    ),
-                ]))
+                ];
+                if letters_shown {
+                    let letters = record
+                        .sources
+                        .iter()
+                        .map(|source| mcp_letter(source))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    spans.push(Span::styled(format!(" {letters:<7}"), faint(colors)));
+                }
+                let word_style = if word == "not checked" {
+                    faint(colors)
+                } else {
+                    state_style(kind, colors)
+                };
+                spans.push(Span::styled(format!(" {word}"), word_style));
+                ListItem::new(Line::from(spans))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let total = items.len();
         draw_list(frame, app, list_area, items, colors);
+        if let Some(footer) = list_footer(app, list_area) {
+            let rows = usize::from(list_rows(app, list_area).height);
+            let more = total.saturating_sub(app.list_offset.get() + rows);
+            let left = if more > 0 {
+                format!(" {more} more")
+            } else {
+                String::new()
+            };
+            // The legend explains the letters column, so it goes with it.
+            let legend = if letters_shown {
+                "C Claude · X Codex · H Hermes · O OpenCode"
+            } else {
+                ""
+            };
+            if more > 0 || legend.is_empty() {
+                draw_footer_row(frame, footer, left, format!("{legend} "), colors);
+            } else {
+                draw_footer_row(frame, footer, format!(" {legend}"), String::new(), colors);
+            }
+        }
     }
     if detail_area.width > 0 {
         let text = app.current_mcp().map_or_else(
-            || Text::from("No MCP servers are configured."),
+            || {
+                Text::from(if app.library.is_none() {
+                    "Reading the library…"
+                } else {
+                    "No MCP servers are configured."
+                })
+            },
             |record| {
+                let (_, word) = mcp_display(record);
                 let mut lines = vec![
-                    item_title(&record.name, "MCP server", colors),
+                    item_title(
+                        &record.name,
+                        &format!("MCP server · {}", record.transport),
+                        colors,
+                    ),
                     Line::raw(""),
-                    field("Sources", &record.sources.join(" + "), colors),
-                    field("Transport", &record.transport, colors),
-                    field("Status", &record.status, colors),
+                    field("Status", word, colors),
+                    field("Used by", &record.sources.join(" · "), colors),
+                ];
+                for (index, config) in record.configs.iter().enumerate() {
+                    lines.push(field(
+                        if index == 0 { "Config" } else { "" },
+                        &format!("{} → {}", config.file, config.key),
+                        colors,
+                    ));
+                }
+                lines.extend([
+                    field("Command", "‹redacted›", colors),
                     Line::raw(""),
                     Line::styled(
-                        "Credentials and arguments are intentionally redacted.",
-                        Style::default().fg(colors.text_muted),
+                        "AGK does not probe servers. Status is the last result an agent session \
+                         reported; \"not checked\" means no session has reported one yet.",
+                        muted(colors),
                     ),
-                ];
+                ]);
                 if record.name == "Composio" {
                     lines.extend([Line::raw(""), heading("Composio toolkits", colors)]);
                     if record.toolkits.is_empty() {
@@ -1414,7 +1678,7 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
                         lines.extend(record.toolkits.iter().map(|toolkit| {
                             Line::from(vec![
                                 Span::styled(
-                                    " ● ",
+                                    " ○ ",
                                     Style::default().fg(status_color(&toolkit.status, colors)),
                                 ),
                                 Span::styled(
@@ -1450,40 +1714,232 @@ fn draw_mcp(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Pal
 fn draw_skills(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Palette) {
     let (list_area, detail_area) = panes(app, area, size);
     if list_area.width > 0 {
+        let letters_shown = list_area.width >= 36;
         let items = app
             .filtered_skills()
             .map(|record| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(" · ", Style::default().fg(colors.text_muted)),
-                    Span::styled(record.name.clone(), Style::default().fg(colors.text)),
+                let mut spans = vec![
+                    Span::styled(" · ", muted(colors)),
                     Span::styled(
-                        format!("   {}", record.source),
-                        Style::default().fg(colors.text_muted),
+                        format!("{:<24}", abbreviate_end(&record.name, 24)),
+                        text(colors),
                     ),
-                ]))
+                ];
+                if letters_shown {
+                    let letters = record
+                        .sources
+                        .iter()
+                        .map(|source| source.letter.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    spans.push(Span::styled(format!(" {letters:<8}"), faint(colors)));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
         draw_list(frame, app, list_area, items, colors);
+        if let Some(footer) = list_footer(app, list_area) {
+            draw_footer_row(
+                frame,
+                footer,
+                " C Claude · X Codex · H Hermes · S shared".to_owned(),
+                String::new(),
+                colors,
+            );
+        }
     }
     if detail_area.width > 0 {
         let text = app.current_skill().map_or_else(
-            || Text::from("No Hermes, Claude, or Codex skills were discovered."),
+            || {
+                Text::from(if app.library.is_none() {
+                    "Reading the library…"
+                } else {
+                    "No Hermes, Claude, or Codex skills were discovered."
+                })
+            },
             |record| {
-                Text::from(vec![
+                let sources = record
+                    .sources
+                    .iter()
+                    .map(|source| source.source.clone())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let mut lines = vec![
                     item_title(&record.name, "skill", colors),
                     Line::raw(""),
-                    field("Source", &record.source, colors),
-                    field("Status", &record.status, colors),
-                    Line::raw(""),
-                    Line::styled(
-                        "Skill contents remain owned by their native registry.",
-                        Style::default().fg(colors.text_muted),
-                    ),
-                ])
+                    field("Sources", &sources, colors),
+                ];
+                for (index, source) in record.sources.iter().enumerate() {
+                    lines.push(field(
+                        if index == 0 { "Paths" } else { "" },
+                        &home_relative(&source.path),
+                        colors,
+                    ));
+                }
+                lines.push(Line::raw(""));
+                match &record.description {
+                    Some(description) => lines.push(field("About", description, colors)),
+                    None => lines.push(Line::from(vec![
+                        Span::styled(format!("{:<14}", "About"), muted(colors)),
+                        Span::styled("No description in the frontmatter", muted(colors)),
+                    ])),
+                }
+                Text::from(lines)
             },
         );
         detail(frame, detail_area, text, app, colors);
     }
+}
+
+// --------------------------------------------------------------- archive
+
+fn local_date_time(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0).map_or_else(
+        || "—".to_owned(),
+        |time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+fn archive_item(
+    app: &App,
+    runtime: &RuntimeRecord,
+    width: u16,
+    colors: Palette,
+) -> ListItem<'static> {
+    let width = usize::from(width);
+    let age = age(
+        app.now(),
+        runtime.archived_at.unwrap_or(runtime.last_activity),
+    );
+    let room = width.saturating_sub(3 + age.chars().count() + 2);
+    let name = abbreviate_end(runtime.display_name(), room);
+    let gap = width.saturating_sub(3 + name.chars().count() + age.chars().count() + 1);
+    let first = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("⊘", muted(colors)),
+        Span::raw(" "),
+        Span::styled(name.clone(), text(colors)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(age.clone(), faint(colors)),
+        Span::raw(" "),
+    ]);
+    let action = if runtime.native_session.is_some() {
+        "⏎ resumes"
+    } else {
+        "⏎ reopens"
+    };
+    let facts = format!(
+        "{} · {} · {action}",
+        kind_word(runtime),
+        row_project(runtime)
+    );
+    if app.preferences.row_lines == crate::theme::RowLines::One {
+        let facts_room = room.saturating_sub(name.chars().count() + 2);
+        let facts = abbreviate_end(&facts, facts_room);
+        let used = 3 + name.chars().count() + 2 + facts.chars().count();
+        let gap = width.saturating_sub(used + age.chars().count() + 1);
+        return ListItem::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("⊘", muted(colors)),
+            Span::raw(" "),
+            Span::styled(name, text(colors)),
+            Span::styled(format!("  {facts}"), muted(colors)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(age, faint(colors)),
+            Span::raw(" "),
+        ]));
+    }
+    let second = abbreviate_end(&format!("   {facts}"), width.saturating_sub(1));
+    ListItem::new(vec![
+        first,
+        Line::styled(format!("{second:<width$}"), muted(colors)),
+    ])
+}
+
+fn draw_archive(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors: Palette) {
+    let list = frame_layout.list;
+    if list.width > 0 && list.height > 0 {
+        // The registry's count when unfiltered; the matches while filtering.
+        let count = match &app.archived {
+            None => None,
+            Some(rows) if app.query.is_empty() => Some(app.snapshot.archived_count.max(rows.len())),
+            Some(_) => Some(app.filtered_archived().count()),
+        };
+        let title = match count {
+            None => " Archive · reading…".to_owned(),
+            Some(1) => " Archive · 1 session".to_owned(),
+            Some(count) => format!(" Archive · {count} sessions"),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::styled(title, muted(colors))),
+            Rect::new(list.x, list.y, list.width, 1),
+        );
+        let records = app.filtered_archived().collect::<Vec<_>>();
+        draw_filter_row(frame, app, list, records.len(), colors);
+        let rows = list_rows(app, list);
+        if app.archived.is_none() {
+            // Still reading: the list stays empty.
+        } else if records.is_empty() && app.query.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::styled(" No archived sessions", muted(colors))),
+                rows,
+            );
+        } else {
+            let items = records
+                .iter()
+                .map(|runtime| archive_item(app, runtime, list.width, colors))
+                .collect();
+            selectable(frame, &app.list_offset, rows, items, app.selected, colors);
+        }
+        if app.focus == Focus::Detail {
+            dim_unfocused(frame.buffer_mut(), list, colors);
+        }
+    }
+    let area = frame_layout.detail;
+    if area.width == 0 {
+        return;
+    }
+    let text = app.current_archived().map_or_else(
+        || Text::from(Line::styled("No archived session selected", muted(colors))),
+        |runtime| {
+            Text::from(vec![
+                item_title(runtime.display_name(), "archived session", colors),
+                Line::raw(""),
+                field("Session id", &runtime.rmux_session, colors),
+                field("Registry id", &runtime.id, colors),
+                field("Kind", &kind_word(runtime), colors),
+                field("Folder", &home_relative(&runtime.cwd), colors),
+                field("Project", runtime.project.as_deref().unwrap_or("—"), colors),
+                field("Created", &local_date_time(runtime.created_at), colors),
+                field(
+                    "Archived",
+                    &runtime
+                        .archived_at
+                        .map_or_else(|| "—".to_owned(), local_date_time),
+                    colors,
+                ),
+                field(
+                    "Conversation",
+                    if runtime.native_session.is_some() {
+                        "resumable"
+                    } else {
+                        "starts fresh"
+                    },
+                    colors,
+                ),
+                Line::raw(""),
+                Line::styled(
+                    "⏎ starts it again in a new RMUX session; history stays with the provider.",
+                    muted(colors),
+                ),
+            ])
+        },
+    );
+    detail(frame, area, text, app, colors);
 }
 
 fn draw_rules(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Palette) {
@@ -1544,425 +2000,8 @@ fn draw_rules(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: P
     }
 }
 
-fn draw_system(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
-    let mut lines = vec![
-        heading("Host", colors),
-        field(
-            "Working dir",
-            &app.footer
-                .cwd
-                .as_deref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| UNKNOWN.into()),
-            colors,
-        ),
-        field(
-            "Git branch",
-            app.footer.git_branch.as_deref().unwrap_or("—"),
-            colors,
-        ),
-        field("CPU", &format_percent(app.footer.cpu_percent), colors),
-        field("RAM", &format_percent(app.footer.ram_percent), colors),
-        field("Disk", &format_percent(app.footer.disk_percent), colors),
-        Line::raw(""),
-        heading("Registries", colors),
-        field("Sessions", &app.snapshot.runtimes.len().to_string(), colors),
-        field("Objects", &app.snapshot.objects.len().to_string(), colors),
-        field("Agents", &app.snapshot.agents.len().to_string(), colors),
-        field(
-            "OS packages",
-            &app.snapshot.os_packages.len().to_string(),
-            colors,
-        ),
-        field(
-            "MCP servers",
-            &app.snapshot.mcp_servers.len().to_string(),
-            colors,
-        ),
-        field("Skills", &app.snapshot.skills.len().to_string(), colors),
-        field("Rules", &app.snapshot.rules.len().to_string(), colors),
-        field(
-            "Tokens",
-            &if app.snapshot.model_usage.is_empty() {
-                UNKNOWN.to_owned()
-            } else {
-                format_token_total(app.snapshot.token_total)
-            },
-            colors,
-        ),
-    ];
-    lines.extend([Line::raw(""), heading("Model usage", colors)]);
-    if app.snapshot.model_usage.is_empty() {
-        lines.push(Line::styled(
-            "No attributed Hermes model usage yet",
-            Style::default().fg(colors.text_muted),
-        ));
-    } else {
-        for usage in &app.snapshot.model_usage {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("● {}", usage.model),
-                    Style::default().fg(colors.text),
-                ),
-                Span::styled(
-                    format!(" · {}", usage.provider),
-                    Style::default().fg(colors.text_muted),
-                ),
-            ]));
-            lines.push(Line::styled(
-                format!(
-                    "  I/O {} · cache R {}/W {} · reasoning {} · {} calls",
-                    format_token_total(usage.io_tokens()),
-                    format_token_total(usage.cache_read_tokens),
-                    format_token_total(usage.cache_write_tokens),
-                    format_token_total(usage.reasoning_tokens),
-                    usage.api_calls,
-                ),
-                Style::default().fg(colors.text_muted),
-            ));
-        }
-    }
-    if !app.snapshot.profiles.is_empty() {
-        lines.extend([Line::raw(""), heading("Profiles", colors)]);
-        lines.extend(app.snapshot.profiles.iter().map(|profile| {
-            let ready = profile.workspace_exists
-                && profile.hermes_state_exists
-                && profile.runtime_identity_matches
-                && profile.gateway_state.as_deref() == Some("running")
-                && profile.discord_state.as_deref() == Some("connected");
-            let sessions = profile
-                .rmux_sessions
-                .map(|count| count.to_string())
-                .unwrap_or_else(|| "—".into());
-            Line::from(vec![
-                Span::styled(
-                    if ready { " ● " } else { " ○ " },
-                    Style::default().fg(if ready {
-                        colors.success
-                    } else {
-                        colors.warning
-                    }),
-                ),
-                Span::styled(
-                    format!("{:<9}", profile.display_name),
-                    Style::default().fg(colors.text),
-                ),
-                Span::styled(
-                    format!(
-                        " {sessions} sessions · {}",
-                        profile.gateway_state.as_deref().unwrap_or("offline")
-                    ),
-                    Style::default().fg(colors.text_muted),
-                ),
-            ])
-        }));
-    }
-    lines.extend([Line::raw(""), heading("Health", colors)]);
-    if app.snapshot.warnings.is_empty() {
-        lines.push(Line::styled(
-            "✓ Registries loaded without warnings",
-            Style::default().fg(colors.success),
-        ));
-    } else {
-        lines.extend(app.snapshot.warnings.iter().map(|warning| {
-            Line::styled(format!("! {warning}"), Style::default().fg(colors.warning))
-        }));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((app.detail_scroll, 0))
-            .wrap(Wrap { trim: true })
-            .style(Style::default().fg(colors.text).bg(colors.surface))
-            .block(panel(colors)),
-        area,
-    );
-}
-
 // -------------------------------------------------------------- settings
 
-fn draw_settings(frame: &mut Frame, app: &App, area: Rect, size: Density, colors: Palette) {
-    let (nav_area, content_area) = panes(app, area, size);
-    if nav_area.width > 0 {
-        let items = SettingsSection::ALL
-            .iter()
-            .map(|section| {
-                ListItem::new(format!(
-                    " {:<width$}",
-                    section.label(),
-                    width = usize::from(nav_area.width.saturating_sub(1))
-                ))
-            })
-            .collect();
-        selectable(
-            frame,
-            &app.list_offset,
-            nav_area,
-            items,
-            app.settings_section,
-            colors,
-        );
-        if app.focus == Focus::Detail && content_area.width > 0 {
-            dim_unfocused(frame.buffer_mut(), nav_area, colors);
-        }
-    }
-    if content_area.width == 0 {
-        return;
-    }
-    draw_settings_content(frame, app, content_area, colors);
-    // While the section list has the focus, the content is a preview of the
-    // section: it is drawn quieter until ⏎ moves the focus into it.
-    if app.focus == Focus::List && nav_area.width > 0 {
-        dim_unfocused(frame.buffer_mut(), content_area, colors);
-    }
-}
-
-fn draw_settings_content(frame: &mut Frame, app: &App, content_area: Rect, colors: Palette) {
-    match app.settings_section() {
-        SettingsSection::Appearance => draw_appearance(frame, app, content_area, colors),
-        SettingsSection::Providers => draw_providers(frame, app, content_area, colors),
-        SettingsSection::Sessions => draw_sessions_settings(frame, app, content_area, colors),
-        SettingsSection::Runtime => detail(
-            frame,
-            content_area,
-            Text::from(vec![
-                heading("Runtime", colors),
-                Line::raw(""),
-                Line::styled(
-                    "Background refresh is automatic; refresh_ms in tui.conf is accepted and ignored.",
-                    muted(colors),
-                ),
-                Line::styled("⏎ rescans now, like F5.", muted(colors)),
-            ]),
-            app,
-            colors,
-        ),
-        SettingsSection::System => draw_system(frame, app, content_area, colors),
-        // The sheet lines carry their own hanging indent, so they are
-        // drawn without the trimming word wrap of `detail`.
-        SettingsSection::Help => frame.render_widget(
-            Paragraph::new(Text::from(key_sheet_lines(
-                colors,
-                Some(detail_inner(content_area).width),
-            )))
-            .scroll((app.detail_scroll, 0))
-            .wrap(Wrap { trim: false })
-            .style(Style::default().fg(colors.text).bg(colors.surface))
-            .block(detail_block(content_area, colors)),
-            content_area,
-        ),
-        SettingsSection::About => detail(
-            frame,
-            content_area,
-            Text::from(vec![
-                heading("About", colors),
-                Line::raw(""),
-                Line::styled(
-                    "Hermes is the agent core. RMUX owns durable terminal sessions. Agentik registries own mission state. This TUI is their native presentation surface.",
-                    text(colors),
-                ),
-                Line::raw(""),
-                Line::styled("The renderer never mutates registry files.", muted(colors)),
-            ]),
-            app,
-            colors,
-        ),
-    }
-}
-
-/// Settings › Sessions: three rows with a cursor. ↑↓ move it; ⏎, space
-/// and ←→ change the focused row.
-fn draw_sessions_settings(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
-    let values = [
-        if app.preferences.split_preview {
-            "Beside the list"
-        } else {
-            "Off"
-        },
-        match app.preferences.session_order {
-            crate::theme::SessionOrder::Created => "Fixed",
-            crate::theme::SessionOrder::Activity => "By activity",
-        },
-        if app.preferences.hide_list_while_typing {
-            "Hide the list"
-        } else {
-            "Keep the list"
-        },
-    ];
-    let width = usize::from(detail_inner(area).width);
-    let mut lines = vec![heading("Sessions", colors), Line::raw("")];
-    for (index, (label, value)) in crate::model::SESSIONS_ROWS.iter().zip(values).enumerate() {
-        let row = field(label, value, colors);
-        lines.push(if index == app.sessions_row {
-            let used = row.width();
-            let mut spans = row.spans;
-            spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-            Line::from(spans).style(selection_style(colors))
-        } else {
-            row
-        });
-    }
-    lines.extend([
-        Line::raw(""),
-        Line::styled(
-            "↑↓ row · ⏎, space or ←→ changes it · z keeps or hides the list while typing",
-            muted(colors),
-        ),
-    ]);
-    detail(frame, area, Text::from(lines), app, colors);
-}
-
-fn draw_providers(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
-    let mut lines = vec![
-        heading("Agents", colors),
-        Line::styled("↑↓ select · ⏎ install or repair", muted(colors)),
-        Line::raw(""),
-    ];
-    let width = usize::from(detail_inner(area).width);
-    for (index, provider) in app.snapshot.providers.iter().enumerate() {
-        let (status, status_color) = if !provider.installed {
-            ("not installed", colors.faint)
-        } else if !provider.configured {
-            ("setup required", colors.warning)
-        } else {
-            ("ready", colors.success)
-        };
-        let label = format!(" {:<22}", provider.name);
-        let pad = width.saturating_sub(label.chars().count() + status.chars().count());
-        let line = Line::from(vec![
-            Span::styled(label, text(colors)),
-            Span::styled(status, Style::default().fg(status_color)),
-            Span::raw(" ".repeat(pad)),
-        ]);
-        lines.push(if index == app.provider_selected {
-            line.style(selection_style(colors))
-        } else {
-            line
-        });
-    }
-    if let Some(provider) = app.current_provider() {
-        lines.extend([
-            Line::raw(""),
-            field("Command", &provider.command, colors),
-            Line::styled(
-                "The installer runs in the foreground, then AGK verifies the executable and setup.",
-                muted(colors),
-            ),
-        ]);
-    }
-    detail(frame, area, Text::from(lines), app, colors);
-}
-
-fn draw_appearance(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
-    let resolved = app.resolved_palette();
-    let depth = app.preferences.color_mode.depth(app.terminal.depth);
-    let mut lines = vec![heading("Theme", colors), Line::raw("")];
-    let width = usize::from(detail_inner(area).width);
-    for theme in app.picker_themes() {
-        let label = if theme.is_legacy() {
-            format!(" {} · from tui.conf", theme.name())
-        } else {
-            format!(" {}", theme.picker_label())
-        };
-        let label = format!("{label:<28}");
-        let preview = theme.base_palette(app.preferences.custom_colors, app.terminal);
-        let canvas = match (preview.background, app.terminal.background) {
-            (Color::Reset, Some(real)) => real.color(),
-            (own, _) => own,
-        };
-        let mut spans = vec![Span::styled(label.clone(), text(colors))];
-        for swatch in [canvas, preview.accent, preview.info] {
-            spans.push(Span::styled(
-                "  ",
-                Style::default().bg(crate::theme::downgrade(swatch, depth)),
-            ));
-            spans.push(Span::raw(" "));
-        }
-        let used = label.chars().count() + 9;
-        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-        if theme == app.theme {
-            spans[0] = spans[0].clone().style(selection_style(colors));
-            let last = spans.len() - 1;
-            spans[last] = spans[last].clone().style(selection_style(colors));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.extend([
-        Line::raw(""),
-        Line::styled(app.theme.description(), text(colors)),
-        Line::styled(
-            if app.theme == Theme::Custom {
-                "E opens the colour editor · 10 semantic colours · live preview"
-            } else if app.theme == Theme::Auto && app.terminal.background.is_none() {
-                "The terminal did not report its colours: using its own ANSI palette."
-            } else if app.theme == Theme::Auto {
-                "Follows the terminal background with the dark or light palette."
-            } else if resolved.adapted {
-                "Painted on its own canvas: the terminal is in the opposite light or dark mode."
-            } else if resolved.paints_background {
-                "This theme paints the full terminal canvas."
-            } else {
-                "Uses the terminal background with themed content and controls."
-            },
-            muted(colors),
-        ),
-        Line::styled(
-            format!(
-                "Terminal · background {} · {} · colour depth {}",
-                app.terminal
-                    .background
-                    .map_or_else(|| "not reported".into(), |color| color.hex()),
-                match app.terminal.background {
-                    Some(color) if color.is_light() => "light",
-                    Some(_) => "dark",
-                    None => "unknown mode",
-                },
-                match app.preferences.color_mode {
-                    crate::theme::ColorMode::Auto => format!(
-                        "auto ({})",
-                        match app.terminal.depth {
-                            crate::theme::ColorDepth::TrueColor => "24-bit",
-                            crate::theme::ColorDepth::Ansi256 => "256",
-                            crate::theme::ColorDepth::Ansi16 => "16",
-                        }
-                    ),
-                    mode => mode.name().to_owned(),
-                },
-            ),
-            muted(colors),
-        ),
-        Line::styled(
-            "Older themes stay in the command palette (ctrl-p).",
-            muted(colors),
-        ),
-        Line::styled(
-            if app.theme == app.committed_theme {
-                "Saved theme"
-            } else {
-                "Previewing · ⏎ saves, esc reverts"
-            },
-            Style::default().fg(if app.theme == app.committed_theme {
-                colors.success
-            } else {
-                colors.warning
-            }),
-        ),
-    ]);
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .scroll((app.detail_scroll, 0))
-            .wrap(Wrap { trim: false })
-            .style(Style::default().fg(colors.text).bg(colors.surface))
-            .block(detail_block(area, colors)),
-        area,
-    );
-}
-
-/// The key sheet text, generated from the keymap table. The `?` overlay and
-/// Settings › Help both show it.
-///
-/// With a `width`, long sentences wrap under the sentence column (a hanging
-/// indent) instead of back to column 0. Without one, each key is one line
-/// and the overlay cuts it with an ellipsis.
 pub fn key_sheet_lines(colors: Palette, width: Option<u16>) -> Vec<Line<'static>> {
     const KEY_COLUMN: usize = 16;
     let mut lines = Vec::new();
@@ -2015,27 +2054,648 @@ struct OverlayContent {
     /// First row shown when the rows do not fit (the key sheet scroll).
     scroll: Option<usize>,
     tail: Vec<Line<'static>>,
+    /// The selection fill keeps muted text (the launcher while another
+    /// field has the focus).
+    selection_muted: bool,
+    /// Anchored at the top of the body instead of centred: the palette,
+    /// whose height changes as the user types, keeps its input still.
+    top_aligned: bool,
 }
 
-fn launcher_readiness(app: &App, kind: SessionKind, colors: Palette) -> Span<'static> {
-    match kind {
-        SessionKind::Shell => return Span::styled("login shell", muted(colors)),
-        SessionKind::Unlock => return Span::styled("local, no cloud", muted(colors)),
-        _ => {}
-    }
-    match app
+/// The readiness word of an agent (§3.5), shortened on a compact
+/// terminal.
+pub fn launcher_readiness(
+    app: &App,
+    kind: SessionKind,
+    last_used: bool,
+    compact: bool,
+    colors: Palette,
+) -> Span<'static> {
+    let provider = app
         .snapshot
         .providers
         .iter()
-        .find(|provider| provider.id == kind.slug())
-    {
+        .find(|provider| provider.id == kind.pref_key());
+    match provider {
         Some(provider) if !provider.installed => Span::styled("not installed", faint(colors)),
         Some(provider) if !provider.configured => {
             Span::styled("setup required", Style::default().fg(colors.warning))
         }
-        Some(_) => Span::styled("ready", muted(colors)),
-        None => Span::raw(""),
+        None if !matches!(kind, SessionKind::Shell) => Span::raw(""),
+        _ => {
+            let word = match (kind, last_used, compact) {
+                (SessionKind::Shell, _, _) => "login shell",
+                (SessionKind::Unlock, _, false) => "local Qwen · no cloud",
+                (SessionKind::Unlock, _, true) => "local · no cloud",
+                (_, true, false) => "ready · last used",
+                (_, true, true) => "ready · last",
+                _ => "ready",
+            };
+            Span::styled(word, muted(colors))
+        }
     }
+}
+
+/// A line with `right` aligned to `width`, the left cut first.
+fn split_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let right_width = spans_width(&right);
+    let (left, right) = if right_width + 2 > width.saturating_sub(spans_width(&left)) {
+        // The right side is dropped first.
+        (fit_spans(left, width), Vec::new())
+    } else {
+        (left, right)
+    };
+    let gap = width.saturating_sub(spans_width(&left) + spans_width(&right));
+    let mut spans = left;
+    if !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(right);
+    }
+    Line::from(spans)
+}
+
+/// The launcher overlay.
+fn launcher_content(
+    app: &App,
+    state: &LauncherState,
+    colors: Palette,
+    area: Rect,
+) -> OverlayContent {
+    let compact = overlay_outer_width(area, 66) < 66 && area.width < 72;
+    let inner = usize::from(overlay_inner_width(area, 66));
+    let last = app
+        .preferences
+        .last_agent
+        .as_deref()
+        .and_then(SessionKind::from_pref_key);
+    let focused = |field| state.field == field;
+    let label_style = |field| {
+        if focused(field) {
+            Style::default().fg(colors.accent)
+        } else {
+            muted(colors)
+        }
+    };
+    let rows = SessionKind::ALL
+        .iter()
+        .zip(LAUNCHER_LETTERS)
+        .enumerate()
+        .map(|(index, (kind, letter))| OverlayRow {
+            item: Some(index),
+            left: vec![
+                Span::styled(format!(" {letter}"), muted(colors)),
+                Span::styled(format!("   {}", kind.label()), text(colors)),
+            ],
+            right: vec![launcher_readiness(
+                app,
+                *kind,
+                Some(*kind) == last && index == state.kind,
+                compact,
+                colors,
+            )],
+        })
+        .collect();
+    let field_label = |label: &str, field| Span::styled(format!("{label:<9}"), label_style(field));
+    // Folder.
+    let chosen = state.chosen_folder(&app.home);
+    let filtering = !state.folder_filter.is_empty();
+    let folder_value = if focused(LauncherField::Folder) && filtering {
+        format!("{}▌", state.folder_filter)
+    } else {
+        chosen.as_ref().map_or_else(
+            || "no folder matches".to_owned(),
+            |folder| folder.label.clone(),
+        )
+    };
+    let folder_right = if focused(LauncherField::Folder) && filtering {
+        if state.custom_folder(&app.home) {
+            "checked by agk".to_owned()
+        } else {
+            match state.matching_folders().len() {
+                1 => "1 match".to_owned(),
+                count => format!("{count} matches"),
+            }
+        }
+    } else {
+        chosen.as_ref().map_or_else(String::new, |folder| {
+            let branch = app
+                .snapshot
+                .objects
+                .iter()
+                .find(|object| object.path.as_deref() == Some(folder.path.as_str()))
+                .and_then(|object| object.metadata.get("branch"))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+                .or_else(|| app.cwd_branches.get(&folder.path).cloned());
+            let live = app
+                .snapshot
+                .runtimes
+                .iter()
+                .filter(|runtime| runtime.live && runtime.cwd == folder.path)
+                .count();
+            let live = format!("{live} live here");
+            match branch {
+                Some(branch) => format!("{branch} · {live}"),
+                None => live,
+            }
+        })
+    };
+    let folder_line = split_line(
+        vec![
+            field_label("Folder", LauncherField::Folder),
+            Span::styled(folder_value, text(colors)),
+        ],
+        if compact {
+            Vec::new()
+        } else {
+            vec![Span::styled(folder_right, faint(colors))]
+        },
+        inner,
+    );
+    // Name.
+    let name_value = if focused(LauncherField::Name) {
+        format!("{}▌", state.name)
+    } else {
+        state.name.clone()
+    };
+    let name_line = split_line(
+        vec![
+            field_label("Name", LauncherField::Name),
+            Span::styled(name_value, text(colors)),
+        ],
+        vec![Span::styled("a-z 0-9 - · 3 to 80", faint(colors))],
+        inner,
+    );
+    // Prompt: one line, newlines as a faint ⏎.
+    let mut prompt = vec![field_label("Prompt", LauncherField::Prompt)];
+    if state.prompt.is_empty() {
+        if focused(LauncherField::Prompt) {
+            prompt.push(Span::styled("▌", text(colors)));
+        }
+        prompt.push(Span::styled(
+            "optional · sent once the pane is live",
+            faint(colors),
+        ));
+    } else {
+        for (index, part) in state.prompt.split('\n').enumerate() {
+            if index > 0 {
+                prompt.push(Span::styled("⏎", faint(colors)));
+            }
+            prompt.push(Span::styled(part.to_owned(), text(colors)));
+        }
+        if focused(LauncherField::Prompt) {
+            prompt.push(Span::styled("▌", text(colors)));
+        }
+    }
+    let prompt_line = Line::from(fit_spans(prompt, inner));
+    let mut tail = vec![Line::raw(""), folder_line, name_line, prompt_line];
+    if let Some(error) = &state.error {
+        tail.push(Line::styled(
+            abbreviate_end(error, inner),
+            Style::default().fg(colors.warning),
+        ));
+    }
+    OverlayContent {
+        width: 66,
+        head: vec![
+            Line::styled("New session", text(colors)),
+            Line::raw(""),
+            Line::styled("Agent", label_style(LauncherField::Agent)),
+        ],
+        rows,
+        selected: Some(state.kind),
+        scroll: None,
+        tail,
+        selection_muted: !focused(LauncherField::Agent),
+        top_aligned: false,
+    }
+}
+
+/// Width of the Settings overlay.
+const SETTINGS_WIDTH: u16 = 94;
+/// Label column of a Settings row, indent included.
+const SETTINGS_LABEL: usize = 19;
+
+/// One drawn Settings line: its row (for clicks and the cursor), its
+/// spans, and the column range of each choice it shows.
+struct SettingsLine {
+    row: Option<SettingsRow>,
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    choices: Vec<(std::ops::Range<u16>, usize)>,
+}
+
+fn readiness_color(span: &Span<'static>, colors: Palette) -> Style {
+    if span.style.fg == Some(colors.warning) {
+        Style::default().fg(colors.warning)
+    } else if span.content == "not installed" {
+        faint(colors)
+    } else {
+        Style::default().fg(colors.success)
+    }
+}
+
+/// The Settings content: four groups and the Health lines.
+fn settings_lines(
+    app: &App,
+    state: &SettingsState,
+    inner: usize,
+    compact: bool,
+    colors: Palette,
+) -> Vec<SettingsLine> {
+    let mut lines: Vec<SettingsLine> = Vec::new();
+    let plain = |left: Vec<Span<'static>>| SettingsLine {
+        row: None,
+        left,
+        right: Vec::new(),
+        choices: Vec::new(),
+    };
+    let mut group = "";
+    for row in SettingsRow::ALL {
+        if row.group() != group {
+            if !group.is_empty() {
+                lines.push(plain(Vec::new()));
+            }
+            lines.push(plain(vec![Span::styled(row.group(), muted(colors))]));
+            group = row.group();
+        }
+        let focused = state.row == row;
+        let label_style = if focused { text(colors) } else { muted(colors) };
+        let label = format!("  {}", row.label());
+        let current = app.settings_value(state, row);
+        // Each choice as spans plus its width.
+        let mut choices: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
+        for (index, choice) in app.settings_choices(row).into_iter().enumerate() {
+            let chosen = index == current;
+            let style = if chosen && focused {
+                chip_style(colors)
+            } else if chosen {
+                text(colors)
+            } else {
+                muted(colors)
+            };
+            let mut spans = vec![Span::styled(choice.clone(), style)];
+            if row == SettingsRow::Agents {
+                let kind = SessionKind::ALL[index];
+                let word = launcher_readiness(app, kind, false, compact, colors);
+                if !word.content.is_empty() {
+                    let word_style = readiness_color(&word, colors);
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(word.content.into_owned(), word_style));
+                }
+            }
+            let width = spans_width(&spans);
+            choices.push((spans, width));
+        }
+        let indent = if compact { 4 } else { SETTINGS_LABEL };
+        let room = inner.saturating_sub(indent).max(8);
+        // Lay the choices out on lines, wrapping at the 2-space separator.
+        let mut laid: Vec<Vec<(Vec<Span<'static>>, usize, usize)>> = vec![Vec::new()];
+        let mut used = 0usize;
+        for (index, (spans, width)) in choices.into_iter().enumerate() {
+            let one_per_line = compact && row == SettingsRow::Agents;
+            let agents_break = !compact && row == SettingsRow::Agents && index == 4;
+            let need = if used == 0 { width } else { used + 2 + width };
+            if (used > 0 && (need > room || one_per_line)) || agents_break {
+                laid.push(Vec::new());
+                used = 0;
+            }
+            let start = if used == 0 { 0 } else { used + 2 };
+            laid.last_mut()
+                .expect("one line")
+                .push((spans, start, index));
+            used = start + width;
+        }
+        let mut first_line = true;
+        if compact {
+            lines.push(SettingsLine {
+                row: Some(row),
+                left: vec![Span::styled(label.clone(), label_style)],
+                right: Vec::new(),
+                choices: Vec::new(),
+            });
+            first_line = false;
+        }
+        let count = laid.len();
+        for (line_index, line) in laid.into_iter().enumerate() {
+            let mut left = vec![Span::styled(
+                if first_line {
+                    format!("{label:<indent$}")
+                } else {
+                    " ".repeat(indent)
+                },
+                label_style,
+            )];
+            let mut hits = Vec::new();
+            let mut column = indent;
+            for (spans, start, index) in line {
+                let pad = (indent + start).saturating_sub(column);
+                left.push(Span::raw(" ".repeat(pad)));
+                let width = spans_width(&spans);
+                let begin = indent + start;
+                hits.push(((begin as u16)..((begin + width) as u16), index));
+                left.extend(spans);
+                column = begin + width;
+            }
+            let right = if row == SettingsRow::Agents && line_index + 1 == count && !compact {
+                vec![Span::styled("⏎ sets up", faint(colors))]
+            } else {
+                Vec::new()
+            };
+            lines.push(SettingsLine {
+                row: Some(row),
+                left,
+                right,
+                choices: hits,
+            });
+            first_line = false;
+        }
+        if row == SettingsRow::Theme {
+            let older = Theme::ALL.len() - Theme::PICKER.len();
+            let suffix = format!(" · {older} older themes stay in ctrl-p");
+            let indent = if compact { 4 } else { SETTINGS_LABEL };
+            let room = inner.saturating_sub(indent).max(1);
+            // One faint line at full width (spec 5.2): the description gives
+            // way so a scrolled view never starts on a wrapped fragment.
+            let parts = if compact {
+                wrap_words(&format!("{}{suffix}", app.theme.description()), room)
+            } else {
+                let description = abbreviate_end(
+                    app.theme.description(),
+                    room.saturating_sub(suffix.chars().count()),
+                );
+                vec![format!("{description}{suffix}")]
+            };
+            for part in parts {
+                lines.push(SettingsLine {
+                    row: Some(row),
+                    left: vec![
+                        Span::raw(" ".repeat(indent)),
+                        Span::styled(part, faint(colors)),
+                    ],
+                    right: Vec::new(),
+                    choices: Vec::new(),
+                });
+            }
+        }
+    }
+    // Health, read only.
+    lines.push(plain(Vec::new()));
+    lines.push(plain(vec![Span::styled("Health", muted(colors))]));
+    // At 120 columns one line each. On a compact terminal the label gets
+    // its own line and the value wraps under it at its separators, so no
+    // fact is cut (spec 5.5).
+    let health = |label: &str, value: String, note: &str| -> Vec<SettingsLine> {
+        if !compact {
+            let mut spans = vec![
+                Span::styled(format!("  {label:<10}"), muted(colors)),
+                Span::styled(value, text(colors)),
+            ];
+            if !note.is_empty() {
+                spans.push(Span::styled(format!("   {note}"), faint(colors)));
+            }
+            return vec![plain(fit_spans(spans, inner))];
+        }
+        let mut out = vec![plain(vec![Span::styled(
+            format!("  {label}"),
+            muted(colors),
+        )])];
+        let room = inner.saturating_sub(4).max(8);
+        // (text, faint, gap before it on the same line)
+        let mut pieces: Vec<(String, bool, usize)> = Vec::new();
+        for chunk in value.split("   ") {
+            for (index, piece) in chunk.split(" · ").enumerate() {
+                if index == 0 {
+                    pieces.push((piece.to_owned(), false, 3));
+                } else {
+                    pieces.push((format!("· {piece}"), false, 1));
+                }
+            }
+        }
+        if !note.is_empty() {
+            pieces.push((note.to_owned(), true, 3));
+        }
+        let mut line: Vec<Span<'static>> = Vec::new();
+        let mut used = 0usize;
+        for (piece, is_note, gap) in pieces {
+            for part in wrap_words(&piece, room) {
+                let width = Span::raw(part.as_str()).width();
+                if used > 0 && used + gap + width > room {
+                    let mut left = vec![Span::raw("    ")];
+                    left.append(&mut line);
+                    out.push(plain(left));
+                    used = 0;
+                }
+                if used > 0 {
+                    line.push(Span::raw(" ".repeat(gap)));
+                    used += gap;
+                }
+                let style = if is_note { faint(colors) } else { text(colors) };
+                line.push(Span::styled(part, style));
+                used += width;
+            }
+        }
+        if !line.is_empty() {
+            let mut left = vec![Span::raw("    ")];
+            left.append(&mut line);
+            out.push(plain(left));
+        }
+        out
+    };
+    lines.extend(health(
+        "Host",
+        format!(
+            "CPU {}   RAM {}   disk {}",
+            format_percent(app.footer.cpu_percent),
+            format_percent(app.footer.ram_percent),
+            format_percent(app.footer.disk_percent)
+        ),
+        "read only while this page is open",
+    ));
+    let library = match &app.library {
+        Some(library) => format!(
+            "read {} · {} items · {} warnings",
+            age_ago(app.now(), library.read_at),
+            library.agents.len()
+                + library.os_packages.len()
+                + library.mcp_servers.len()
+                + library.skills.len()
+                + library.rules.len(),
+            library.warnings.len()
+        ),
+        None => "not read yet".to_owned(),
+    };
+    lines.extend(health("Library", library, ""));
+    let tokens = if app.snapshot.model_usage.is_empty() {
+        "no attributed usage yet".to_owned()
+    } else {
+        let top = app
+            .snapshot
+            .model_usage
+            .iter()
+            .max_by_key(|usage| usage.io_tokens())
+            .map(|usage| usage.model.clone())
+            .unwrap_or_default();
+        format!(
+            "{} across {} models · most used {top}",
+            format_token_total(app.snapshot.token_total),
+            app.snapshot.model_usage.len()
+        )
+    };
+    lines.extend(health("Tokens", tokens, ""));
+    if !app.snapshot.profiles.is_empty() {
+        let ready = app
+            .snapshot
+            .profiles
+            .iter()
+            .filter(|profile| {
+                profile.workspace_exists
+                    && profile.hermes_state_exists
+                    && profile.runtime_identity_matches
+                    && profile.gateway_state.as_deref() == Some("running")
+            })
+            .count();
+        lines.extend(health(
+            "Profiles",
+            format!("{ready} of {} ready", app.snapshot.profiles.len()),
+            "",
+        ));
+    }
+    let mut warnings = app.snapshot.warnings.clone();
+    if let Some(library) = &app.library {
+        warnings.extend(library.warnings.iter().cloned());
+    }
+    let warning = match warnings.split_first() {
+        None => "none".to_owned(),
+        Some((first, [])) => first.clone(),
+        Some((first, rest)) => format!("{first} +{} more", rest.len()),
+    };
+    lines.extend(health("Warnings", warning, ""));
+    let version = format!(
+        "agk-tui {} · sessions keep running when AGK quits",
+        env!("CARGO_PKG_VERSION")
+    );
+    for part in wrap_words(&version, inner.saturating_sub(2).max(8)) {
+        lines.push(plain(vec![
+            Span::raw("  "),
+            Span::styled(part, faint(colors)),
+        ]));
+    }
+    lines
+}
+
+/// The Settings overlay. The chip is the cursor; there is no row fill.
+fn settings_content(
+    app: &App,
+    state: &SettingsState,
+    colors: Palette,
+    area: Rect,
+) -> OverlayContent {
+    let compact = area.width < 72 || area.height < 18;
+    let inner = usize::from(overlay_inner_width(area, SETTINGS_WIDTH));
+    let lines = settings_lines(app, state, inner, compact, colors);
+    let unsaved = app.settings_unsaved(state);
+    let head = split_line(
+        vec![Span::styled("Settings", text(colors))],
+        vec![if unsaved {
+            Span::styled(
+                "unsaved · ⏎ saves, esc reverts",
+                Style::default().fg(colors.warning),
+            )
+        } else {
+            Span::styled(
+                format!("saved to {}", crate::input::PREFERENCES_LABEL),
+                faint(colors),
+            )
+        }],
+        inner,
+    );
+    // Scroll: the requested line, moved so the cursor row stays visible.
+    let visible = usize::from(area.height.saturating_sub(4))
+        .saturating_sub(5)
+        .max(1);
+    let max = lines.len().saturating_sub(visible);
+    let cursor = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.row == Some(state.row))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut scroll = usize::from(state.scroll).min(max);
+    if let (Some(first), Some(last)) = (cursor.first(), cursor.last()) {
+        let first = first.saturating_sub(usize::from(
+            SettingsRow::ALL
+                .iter()
+                .position(|row| *row == state.row)
+                .is_some_and(|index| {
+                    index == 0 || SettingsRow::ALL[index - 1].group() != state.row.group()
+                }),
+        ));
+        // On the last row (Agents) a scroll request past the cursor is kept:
+        // ↓ there and `s` bring the whole Health group into view, which on a
+        // short terminal is longer than the room under the cursor (§5.3).
+        let last_row = state.row == SettingsRow::ALL[SettingsRow::ALL.len() - 1];
+        if first < scroll && !last_row {
+            scroll = first;
+        }
+        if *last >= scroll + visible {
+            scroll = last + 1 - visible;
+        }
+    }
+    app.settings_scroll
+        .set(scroll.min(usize::from(u16::MAX)) as u16);
+    let rows = lines
+        .into_iter()
+        .map(|line| OverlayRow {
+            item: line.row.map(SettingsRow::index),
+            left: line.left,
+            right: line.right,
+        })
+        .collect();
+    OverlayContent {
+        width: SETTINGS_WIDTH,
+        head: vec![head],
+        rows,
+        selected: None,
+        scroll: Some(scroll),
+        tail: Vec::new(),
+        selection_muted: false,
+        top_aligned: false,
+    }
+}
+
+/// Click targets of the Settings choices: rect, row, choice index.
+pub fn settings_choice_hits(area: Rect, app: &App) -> Vec<(Rect, SettingsRow, usize)> {
+    let Overlay::Settings(state) = &app.overlay else {
+        return Vec::new();
+    };
+    let colors = app.palette();
+    let Some(content) = overlay_content(app, colors, area) else {
+        return Vec::new();
+    };
+    let geometry = overlay_geometry(area, &content);
+    let compact = area.width < 72 || area.height < 18;
+    let inner = usize::from(overlay_inner_width(area, SETTINGS_WIDTH));
+    let lines = settings_lines(app, state, inner, compact, colors);
+    let mut hits = Vec::new();
+    for (offset, line) in lines
+        .into_iter()
+        .skip(geometry.first)
+        .take(usize::from(geometry.rows.height))
+        .enumerate()
+    {
+        let Some(row) = line.row else { continue };
+        for (range, index) in line.choices {
+            let rect = Rect::new(
+                geometry.rows.x + range.start,
+                geometry.rows.y + offset as u16,
+                range.end - range.start,
+                1,
+            );
+            hits.push((rect, row, index));
+        }
+    }
+    hits
 }
 
 fn field_line(label: &str, value: String, focused: bool, colors: Palette) -> Line<'static> {
@@ -2060,18 +2720,24 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
         selected: None,
         scroll: None,
         tail,
+        selection_muted: false,
+        top_aligned: false,
     };
     Some(match &app.overlay {
         Overlay::None | Overlay::Search { .. } => return None,
         Overlay::Palette { query, selected } => {
             let items = palette_items(app, query);
+            let compact = area.width < 72;
             let room = usize::from(overlay_inner_width(area, PALETTE_WIDTH)).saturating_sub(3);
             let prompt = if query.is_empty() {
                 vec![
                     Span::styled("› ", Style::default().fg(colors.accent)),
                     Span::styled("▌", text(colors)),
                     Span::styled(
-                        abbreviate_end("Search sessions, actions, views, themes, settings", room),
+                        abbreviate_end(
+                            "Search sessions, actions, projects, library, settings",
+                            room,
+                        ),
                         faint(colors),
                     ),
                 ]
@@ -2083,7 +2749,8 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
             };
             let mut rows = Vec::new();
             let mut group = "";
-            for (index, item) in items.iter().enumerate() {
+            let mut index = 0usize;
+            for item in items.iter() {
                 if item.group != group {
                     if !group.is_empty() {
                         rows.push(OverlayRow {
@@ -2099,11 +2766,30 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                     });
                     group = &item.group;
                 }
+                if !item.selectable() {
+                    rows.push(OverlayRow {
+                        item: None,
+                        left: vec![Span::styled(format!(" {}", item.label), faint(colors))],
+                        right: Vec::new(),
+                    });
+                    continue;
+                }
+                // A compact row keeps only the age of a session's facts.
+                let hint = if compact {
+                    item.hint
+                        .rsplit("   ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    item.hint.clone()
+                };
                 rows.push(OverlayRow {
                     item: Some(index),
                     left: vec![Span::styled(format!(" {}", item.label), text(colors))],
-                    right: vec![Span::styled(item.hint, faint(colors))],
+                    right: vec![Span::styled(hint, faint(colors))],
                 });
+                index += 1;
             }
             if items.is_empty() {
                 rows.push(OverlayRow {
@@ -2116,58 +2802,15 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                 width: PALETTE_WIDTH,
                 head: vec![Line::from(prompt), Line::raw("")],
                 rows,
-                selected: (!items.is_empty()).then_some(*selected),
+                selected: (index > 0).then_some(*selected),
                 scroll: None,
                 tail: Vec::new(),
+                selection_muted: false,
+                top_aligned: true,
             }
         }
-        Overlay::NewKind { selected } => {
-            let rows = SessionKind::ALL
-                .iter()
-                .zip(LAUNCHER_LETTERS)
-                .enumerate()
-                .map(|(index, (kind, letter))| OverlayRow {
-                    item: Some(index),
-                    left: vec![
-                        Span::styled(format!(" {letter}"), muted(colors)),
-                        Span::styled(format!("   {}", kind.label()), text(colors)),
-                    ],
-                    right: vec![launcher_readiness(app, *kind, colors)],
-                })
-                .collect();
-            let mut tail = Vec::new();
-            if let Some(origin) = &app.session_origin {
-                tail.extend([
-                    Line::raw(""),
-                    field_line("Folder", origin.project.clone(), false, colors),
-                ]);
-            }
-            OverlayContent {
-                width: 66,
-                head: vec![
-                    Line::styled("New session", text(colors)),
-                    Line::raw(""),
-                    Line::styled("Agent", Style::default().fg(colors.accent)),
-                ],
-                rows,
-                selected: Some(*selected),
-                scroll: None,
-                tail,
-            }
-        }
-        Overlay::NewName { kind, value } => plain(
-            66,
-            vec![
-                Line::styled("New session", text(colors)),
-                Line::raw(""),
-                field_line("Agent", kind.label().to_owned(), false, colors),
-                field_line("Name", format!("{value}▌"), true, colors),
-            ],
-            vec![
-                Line::raw(""),
-                Line::styled("a-z 0-9 - · 3 to 80 characters", faint(colors)),
-            ],
-        ),
+        Overlay::Launcher(state) => launcher_content(app, state, colors, area),
+        Overlay::Settings(state) => settings_content(app, state, colors, area),
         Overlay::NewAgentConversation {
             agent_id,
             runtime_prefix,
@@ -2271,6 +2914,8 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                 selected: None,
                 scroll: Some(usize::from(*scroll)),
                 tail: Vec::new(),
+                selection_muted: false,
+                top_aligned: false,
             }
         }
         Overlay::CustomTheme {
@@ -2323,6 +2968,8 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                     Line::raw(""),
                     Line::styled("Type #RRGGBB · live preview", faint(colors)),
                 ],
+                selection_muted: false,
+                top_aligned: false,
             }
         }
     })
@@ -2434,7 +3081,11 @@ fn overlay_geometry(area: Rect, content: &OverlayContent) -> OverlayGeometry {
     let height = (fixed + visible).min(usize::from(body.height)) as u16;
     let outer = Rect::new(
         body.x + body.width.saturating_sub(width) / 2,
-        body.y + body.height.saturating_sub(height) / 2,
+        if content.top_aligned {
+            body.y
+        } else {
+            body.y + body.height.saturating_sub(height) / 2
+        },
         width,
         height,
     );
@@ -2518,12 +3169,54 @@ pub fn overlay_rows(area: Rect, app: &App) -> Vec<(Rect, usize)> {
         .collect()
 }
 
+/// The outer box of the open overlay, for the click-outside test.
+pub fn overlay_outer(area: Rect, app: &App) -> Option<Rect> {
+    let content = overlay_content(app, app.palette(), area)?;
+    Some(overlay_geometry(area, &content).outer)
+}
+
+/// Click targets of the launcher's Folder, Name and Prompt lines.
+pub fn launcher_field_hits(area: Rect, app: &App) -> Vec<(Rect, LauncherField)> {
+    if !matches!(app.overlay, Overlay::Launcher(_)) {
+        return Vec::new();
+    }
+    let Some(content) = overlay_content(app, app.palette(), area) else {
+        return Vec::new();
+    };
+    let geometry = overlay_geometry(area, &content);
+    // The tail is a blank line, then one line per field.
+    [
+        LauncherField::Folder,
+        LauncherField::Name,
+        LauncherField::Prompt,
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(index, field)| {
+        let y = geometry.rows.bottom() + 1 + index as u16;
+        (y < geometry.inner.bottom()).then(|| {
+            (
+                Rect::new(
+                    geometry.outer.x + 1,
+                    y,
+                    geometry.outer.width.saturating_sub(2),
+                    1,
+                ),
+                field,
+            )
+        })
+    })
+    .collect()
+}
+
 /// The selected item of the open overlay.
 pub fn overlay_selected(app: &App) -> Option<usize> {
     match &app.overlay {
-        Overlay::Palette { selected, .. }
-        | Overlay::NewKind { selected }
-        | Overlay::CustomTheme { selected, .. } => Some(*selected),
+        Overlay::Palette { selected, .. } | Overlay::CustomTheme { selected, .. } => {
+            Some(*selected)
+        }
+        Overlay::Launcher(state) => Some(state.kind),
+        Overlay::Settings(state) => Some(state.row.index()),
         _ => None,
     }
 }
@@ -2531,7 +3224,20 @@ pub fn overlay_selected(app: &App) -> Option<usize> {
 /// Selects an overlay row, as a first click does.
 pub fn set_overlay_selected(app: &mut App, index: usize) {
     match &mut app.overlay {
-        Overlay::Palette { selected, .. } | Overlay::NewKind { selected } => *selected = index,
+        Overlay::Palette { selected, .. } => *selected = index,
+        Overlay::Launcher(_) => {
+            if let Overlay::Launcher(mut state) = std::mem::replace(&mut app.overlay, Overlay::None)
+            {
+                state.kind = index.min(SessionKind::ALL.len() - 1);
+                state.field = LauncherField::Agent;
+                state.error = None;
+                app.refresh_launcher_name(&mut state);
+                app.overlay = Overlay::Launcher(state);
+            }
+        }
+        Overlay::Settings(state) => {
+            state.row = SettingsRow::ALL[index.min(SettingsRow::ALL.len() - 1)];
+        }
         Overlay::CustomTheme {
             working,
             selected,
@@ -2553,11 +3259,18 @@ pub fn set_overlay_selected(app: &mut App, index: usize) {
 
 /// Re-colours the text of every cell outside `keep` to `faint`, leaving the
 /// background alone. Runs only while an overlay is open.
-fn dim_behind(buffer: &mut Buffer, area: Rect, keep: Rect, faint: Color) {
+/// Dims everything outside `keep` to faint. Selection and chip fills go
+/// too, so the overlay holds the only selection on screen.
+fn dim_behind(buffer: &mut Buffer, area: Rect, keep: Rect, colors: Palette) {
     for row in area.y..area.bottom() {
         for column in area.x..area.right() {
             if !keep.contains((column, row).into()) {
-                buffer[(column, row)].set_fg(faint);
+                let cell = &mut buffer[(column, row)];
+                cell.set_fg(colors.faint);
+                if cell.bg == colors.selection_bg || cell.bg == colors.chip_bg {
+                    cell.set_bg(colors.background);
+                }
+                cell.modifier.remove(Modifier::REVERSED);
             }
         }
     }
@@ -2579,7 +3292,7 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
     }
     // The hint row holds the keys of the overlay, so it keeps its colours.
     let behind = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-    dim_behind(frame.buffer_mut(), behind, geometry.outer, colors.faint);
+    dim_behind(frame.buffer_mut(), behind, geometry.outer, colors);
     frame.render_widget(Clear, geometry.outer);
     frame.render_widget(overlay_block(colors), geometry.outer);
     let inner = geometry.inner;
@@ -2601,7 +3314,9 @@ fn draw_overlay(frame: &mut Frame, app: &App, area: Rect, colors: Palette) {
             1,
         );
         let selected = row.item.is_some() && row.item == content.selected;
-        let base = if selected {
+        let base = if selected && content.selection_muted {
+            selection_style(colors).fg(colors.text_muted)
+        } else if selected {
             selection_style(colors)
         } else {
             Style::default()
@@ -2679,10 +3394,13 @@ fn selectable(
 }
 
 fn detail(frame: &mut Frame, area: Rect, text: Text<'static>, app: &App, colors: Palette) {
+    let block = detail_block(area, colors);
+    let width = usize::from(block.inner(area).width);
+    let text = hang_fields(text, width);
     frame.render_widget(
         Paragraph::new(text)
             .scroll((app.detail_scroll, 0))
-            .wrap(Wrap { trim: true })
+            .wrap(Wrap { trim: false })
             .style(Style::default().fg(colors.text).bg(colors.surface))
             .block(detail_block(area, colors)),
         area,
@@ -2696,17 +3414,63 @@ fn detail_block(area: Rect, colors: Palette) -> Block<'static> {
     panel(colors).padding(Padding::new(u16::from(area.x == 0), 1, 0, 0))
 }
 
-/// The text area of a detail column.
-fn detail_inner(area: Rect) -> Rect {
-    Block::new()
-        .padding(Padding::new(u16::from(area.x == 0), 1, 0, 0))
-        .inner(area)
-}
-
 /// No borders and no title: the surface colour only. With a non-painting
 /// theme `surface` is `Reset`, so the native background shows through.
 fn panel(colors: Palette) -> Block<'static> {
     Block::new().style(Style::default().bg(colors.surface))
+}
+
+/// The label column of `field`.
+const FIELD_LABEL: usize = 14;
+
+/// Field lines too wide for the detail column wrap under their value, at
+/// column 14, instead of back to column 0; a word wider than the value
+/// column (a path) is shortened in the middle instead of split.
+fn hang_fields(text: Text<'static>, width: usize) -> Text<'static> {
+    let room = width.saturating_sub(FIELD_LABEL);
+    if room < 12 {
+        return text;
+    }
+    let mut lines = Vec::with_capacity(text.lines.len());
+    for line in text.lines {
+        let is_field = line.spans.first().is_some_and(|label| {
+            label.content.chars().count() == FIELD_LABEL && label.content.ends_with(' ')
+        }) && line.spans.len() >= 2;
+        if !is_field || line.width() <= width {
+            lines.push(line);
+            continue;
+        }
+        let mut spans = line.spans.into_iter();
+        let label = spans.next().expect("checked above");
+        let mut current = vec![label];
+        let mut used = 0usize;
+        for span in spans {
+            let style = span.style;
+            for word in span.content.split(' ') {
+                let word = if word.chars().count() > room {
+                    abbreviate(word, room)
+                } else {
+                    word.to_owned()
+                };
+                let size = Span::raw(word.as_str()).width();
+                if used > 0 && used + 1 + size > room {
+                    lines.push(Line::from(std::mem::replace(
+                        &mut current,
+                        vec![Span::raw(" ".repeat(FIELD_LABEL))],
+                    )));
+                    used = 0;
+                }
+                if used > 0 {
+                    current.push(Span::styled(" ", style));
+                    used += 1;
+                }
+                used += size;
+                current.push(Span::styled(word, style));
+            }
+        }
+        lines.push(Line::from(current));
+    }
+    Text::from(lines)
 }
 
 fn field(label: &str, value: &str, colors: Palette) -> Line<'static> {
@@ -2805,8 +3569,8 @@ fn abbreviate_end(value: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::data::{
-        AgentRecord, CapabilityRecord, CapabilityToolkitRecord, ModelUsageRecord, ProviderRecord,
-        RegistrySnapshot, RuleRecord, RuntimeRecord, SkillRecord,
+        AgentRecord, CapabilityRecord, CapabilityToolkitRecord, LibrarySnapshot, ModelUsageRecord,
+        ProviderRecord, RegistrySnapshot, RuleRecord, RuntimeRecord, SkillEntry,
     };
     use crate::theme::{ColorDepth, ColorMode, Preferences, RgbColor, TerminalProfile};
     use ratatui::{Terminal, backend::TestBackend};
@@ -2837,6 +3601,7 @@ mod tests {
         live: bool,
     ) -> RuntimeRecord {
         RuntimeRecord {
+            archived_at: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: title.map(str::to_owned),
@@ -2973,43 +3738,125 @@ mod tests {
     fn fixture_snapshot() -> RegistrySnapshot {
         RegistrySnapshot {
             runtimes: screen_runtimes(),
+            objects: vec![crate::data::ControlObject {
+                id: "project-dusty".into(),
+                environment: "operator".into(),
+                kind: "project".into(),
+                slug: "dusty".into(),
+                name: "Dusty".into(),
+                parent_id: None,
+                status: "active".into(),
+                path: Some("/Users/x/Projects/dusty".into()),
+                metadata: serde_json::json!({}),
+                created_at: 0.0,
+                updated_at: 0.0,
+            }],
             providers: vec![
                 provider("hermes", "Hermes", true, true),
                 provider("codex", "Codex", true, true),
                 provider("claude", "Claude", true, true),
                 provider("opencode", "OpenCode", false, false),
                 provider("openrouter", "OpenRouter", true, false),
+                provider("terminal", "Terminal", true, true),
+                provider("unlock", "Unlock Agent", true, true),
             ],
-            mcp_servers: (0..32)
-                .map(|index| CapabilityRecord {
-                    name: format!("server-{index:02}"),
-                    sources: vec!["Claude".into()],
-                    transport: "stdio".into(),
-                    status: if index % 3 == 0 {
-                        "connected"
-                    } else {
-                        "configured"
-                    }
-                    .into(),
-                    toolkits: Vec::new(),
-                })
-                .collect(),
-            skills: ["writing", "review", "release"]
-                .iter()
-                .map(|name| SkillRecord {
-                    name: (*name).into(),
-                    source: "claude".into(),
-                    status: "installed".into(),
-                })
-                .collect(),
-            rules: vec![RuleRecord {
-                id: "english".into(),
-                title: "English for all work".into(),
-                content: "Every deliverable is in English.".into(),
-                providers: vec!["*".into()],
-                enabled: true,
-                source: "operator".into(),
-            }],
+            archived_count: 14,
+            ..RegistrySnapshot::default()
+        }
+    }
+
+    fn mcp_config(name: &str) -> Vec<crate::data::McpConfig> {
+        vec![crate::data::McpConfig {
+            source: "Claude".into(),
+            file: "~/.claude.json".into(),
+            key: format!("mcpServers.{name}"),
+        }]
+    }
+
+    fn skill_source(letter: char, source: &str, path: &str) -> crate::data::SkillSource {
+        crate::data::SkillSource {
+            letter,
+            source: source.into(),
+            path: path.into(),
+        }
+    }
+
+    /// The Library of §11.1.
+    fn fixture_library() -> LibrarySnapshot {
+        let mut mcp_servers: Vec<CapabilityRecord> = (0..31)
+            .map(|index| CapabilityRecord {
+                name: format!("server-{index:02}"),
+                sources: vec!["Claude".into()],
+                transport: "stdio".into(),
+                status: if index < 3 { "disabled" } else { "configured" }.into(),
+                toolkits: Vec::new(),
+                configs: mcp_config(&format!("server-{index:02}")),
+            })
+            .collect();
+        mcp_servers.push(CapabilityRecord {
+            name: "Composio".into(),
+            sources: vec!["Composio".into()],
+            transport: "CLI · link/tools list".into(),
+            status: "connected".into(),
+            toolkits: vec![
+                CapabilityToolkitRecord {
+                    name: "discordbot".into(),
+                    status: "active".into(),
+                    connections: 2,
+                },
+                CapabilityToolkitRecord {
+                    name: "youtube".into(),
+                    status: "expired".into(),
+                    connections: 1,
+                },
+            ],
+            configs: mcp_config("composio"),
+        });
+        let mut skills: Vec<SkillEntry> = (0..100)
+            .map(|index| SkillEntry {
+                name: format!("skill-{index:03}"),
+                sources: vec![skill_source('C', "claude", "~/.claude/skills/x/SKILL.md")],
+                description: None,
+            })
+            .collect();
+        for name in ["release", "review", "writing"] {
+            skills.push(SkillEntry {
+                name: name.into(),
+                sources: vec![
+                    skill_source('C', "claude", &format!("~/.claude/skills/{name}/SKILL.md")),
+                    skill_source('X', "codex", &format!("~/.codex/skills/{name}/SKILL.md")),
+                    skill_source('H', "hermes", &format!("~/.hermes/skills/{name}/SKILL.md")),
+                ],
+                description: (name == "writing").then(|| "Plain, specific prose".into()),
+            });
+        }
+        skills.push(SkillEntry {
+            name: "composio-cli".into(),
+            sources: vec![
+                skill_source('C', "claude", "~/.claude/skills/composio-cli/SKILL.md"),
+                skill_source('X', "codex", "~/.codex/skills/composio/cli/SKILL.md"),
+            ],
+            description: None,
+        });
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+        let rules = [
+            "English for all work",
+            "No emoji",
+            "Absolute paths",
+            "Hairlines",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, title)| RuleRecord {
+            id: format!("rule-{index}"),
+            title: (*title).into(),
+            content: format!("{title}."),
+            providers: vec!["*".into()],
+            enabled: true,
+            source: "operator".into(),
+        })
+        .collect();
+        LibrarySnapshot {
             agents: vec![AgentRecord {
                 id: "research-agent".into(),
                 name: "Research Agent".into(),
@@ -3026,8 +3873,54 @@ mod tests {
                 live: false,
                 available: true,
             }],
-            ..RegistrySnapshot::default()
+            os_packages: Vec::new(),
+            mcp_servers,
+            skills,
+            rules,
+            warnings: Vec::new(),
+            read_at: CLOCK - 120.0,
         }
+    }
+
+    /// Three archived sessions: a resumable Claude, a shell, a Hermes with
+    /// a profile.
+    fn fixture_archived() -> Vec<RuntimeRecord> {
+        let mut claude = runtime(
+            "raycast-old",
+            Some("Raycast audio routing"),
+            "claude",
+            Some("raycast"),
+            "archived",
+            3.0 * 86_400.0,
+            1.0,
+            false,
+        );
+        claude.native_session = Some("4f1c".into());
+        claude.archived_at = Some(CLOCK - 3.0 * 86_400.0);
+        let mut shell = runtime(
+            "probe-shell",
+            None,
+            "shell",
+            None,
+            "archived",
+            4.0 * 86_400.0,
+            2.0,
+            false,
+        );
+        shell.archived_at = Some(CLOCK - 4.0 * 86_400.0);
+        let mut hermes = runtime(
+            "research-notes",
+            Some("Research notes"),
+            "hermes",
+            None,
+            "archived",
+            5.0 * 86_400.0,
+            3.0,
+            false,
+        );
+        hermes.hermes_profile = Some("research".into());
+        hermes.archived_at = Some(CLOCK - 5.0 * 86_400.0);
+        vec![claude, shell, hermes]
     }
 
     /// The screen-1 pane text, as a captured preview.
@@ -3050,9 +3943,11 @@ mod tests {
         let mut app = App::new(Preferences::default());
         app.clock = Some(CLOCK);
         app.host_label = "OLED".into();
+        app.home = "/Users/x".into();
         app.theme = theme;
         app.committed_theme = theme;
         app.preferences.theme = theme;
+        app.preferences.last_agent = Some("claude".into());
         app.terminal = TerminalProfile {
             background: Some(if theme == Theme::AgentikLight {
                 RgbColor(0xF6, 0xF5, 0xF3)
@@ -3063,6 +3958,8 @@ mod tests {
             depth: ColorDepth::TrueColor,
         };
         app.set_snapshot(fixture_snapshot());
+        app.set_library(fixture_library());
+        app.set_archived(fixture_archived());
         app.select_next();
         if mode == Mode::Terminal {
             app.mode = Mode::Terminal;
@@ -3173,11 +4070,30 @@ mod tests {
     enum Screen {
         Home,
         Typing,
-        Picker,
+        Launcher,
+        LauncherName,
         Palette,
+        PaletteQuery,
         Library,
+        Skills,
         Settings,
+        SettingsMidnight,
+        Archive,
     }
+
+    const SCREENS: [Screen; 11] = [
+        Screen::Home,
+        Screen::Typing,
+        Screen::Launcher,
+        Screen::LauncherName,
+        Screen::Palette,
+        Screen::PaletteQuery,
+        Screen::Library,
+        Screen::Skills,
+        Screen::Settings,
+        Screen::SettingsMidnight,
+        Screen::Archive,
+    ];
 
     fn screen_app(which: Screen, theme: Theme) -> App {
         let mode = if which == Screen::Typing {
@@ -3186,21 +4102,47 @@ mod tests {
             Mode::Control
         };
         let mut app = test_app_redesign(theme, mode);
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         match which {
             Screen::Home | Screen::Typing => {}
-            Screen::Picker => app.overlay = Overlay::NewKind { selected: 2 },
-            Screen::Palette => {
+            Screen::Launcher | Screen::LauncherName => {
+                crate::input::handle_key_for_layout(
+                    &mut app,
+                    key(crossterm::event::KeyCode::Char('n')),
+                    true,
+                    false,
+                );
+                if which == Screen::LauncherName {
+                    crate::input::handle_key_for_layout(
+                        &mut app,
+                        key(crossterm::event::KeyCode::Char('c')),
+                        true,
+                        false,
+                    );
+                }
+            }
+            Screen::Palette | Screen::PaletteQuery => {
                 app.overlay = Overlay::Palette {
-                    query: String::new(),
+                    query: if which == Screen::PaletteQuery {
+                        "dus".into()
+                    } else {
+                        String::new()
+                    },
                     selected: 0,
                 }
             }
             Screen::Library => app.set_view(View::Mcp),
-            Screen::Settings => {
-                app.set_view(View::Settings);
-                app.settings_section = 0;
-                app.focus = Focus::Detail;
+            Screen::Skills => app.set_view(View::Skills),
+            Screen::Settings | Screen::SettingsMidnight => {
+                if which == Screen::SettingsMidnight {
+                    app.theme = Theme::Midnight;
+                    app.committed_theme = Theme::Midnight;
+                    app.preferences.theme = Theme::Midnight;
+                }
+                crate::input::open_settings(&mut app, SettingsRow::Theme, false);
             }
+            Screen::Archive => app.set_view(View::Archive),
         }
         app
     }
@@ -3262,8 +4204,7 @@ mod tests {
                     );
                 }
                 // A8: no one-off colours outside the role set.
-                let swatches = which == Screen::Settings;
-                if !swatches && !pane.is_some_and(|pane| pane.contains((x, y).into())) {
+                if !pane.is_some_and(|pane| pane.contains((x, y).into())) {
                     let roles = role_set(app.palette());
                     let cell = &buffer[(x, y)];
                     for color in [cell.fg, cell.bg] {
@@ -3286,7 +4227,7 @@ mod tests {
                 let shouting = word.len() >= 4 && word.chars().all(|c| c.is_ascii_uppercase());
                 if shouting {
                     assert!(
-                        ["LIST", "TYPING", "RMUX", "OLED"].contains(&word),
+                        ["LIST", "TYPING", "RMUX", "OLED", "SKILL"].contains(&word),
                         "{label}: uppercase {word:?} on row {y}"
                     );
                 }
@@ -3311,33 +4252,106 @@ mod tests {
 
     #[test]
     fn redesign_screens_render() {
-        let screens = [
-            Screen::Home,
-            Screen::Typing,
-            Screen::Picker,
-            Screen::Palette,
-            Screen::Library,
-            Screen::Settings,
-            // Screen 7 is the compact render of screen 1.
-            Screen::Home,
-        ];
         let text = pane_text();
         for theme in [Theme::AgentikDark, Theme::AgentikLight] {
-            for (index, which) in screens.iter().enumerate() {
+            for which in SCREENS {
                 for (width, height) in [(120u16, 30u16), (48, 27)] {
-                    let mut app = screen_app(*which, theme);
+                    let mut app = screen_app(which, theme);
                     let buffer =
                         render_buffer(&mut app, width, height, SessionPreview::Captured(&text));
-                    shared_assertions(*which, &app, &buffer, width, height);
+                    shared_assertions(which, &app, &buffer, width, height);
                     let colors = app.palette();
-                    if width == 120 && index < 6 {
-                        screen_checks(*which, &app, &buffer, colors);
+                    if width == 120 {
+                        screen_checks(which, &app, &buffer, colors);
+                    } else {
+                        compact_screen_checks(which, &app, &buffer);
                     }
-                    if width == 48 && index == 6 {
+                    if width == 48 && which == Screen::Home {
                         compact_checks(&buffer, colors, theme, &text);
                     }
                 }
             }
+        }
+    }
+
+    /// Text renders of every step-2 screen, for review:
+    /// `AGK_WRITE_SNAPSHOTS=<dir> cargo test -- --ignored write_step2_snapshots`.
+    #[test]
+    #[ignore = "writes files; run on demand"]
+    fn write_step2_snapshots() {
+        let Ok(directory) = std::env::var("AGK_WRITE_SNAPSHOTS") else {
+            return;
+        };
+        std::fs::create_dir_all(&directory).unwrap();
+        let text = pane_text();
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            for which in SCREENS {
+                for (width, height) in [(120u16, 30u16), (48, 27)] {
+                    let mut app = screen_app(which, theme);
+                    let buffer =
+                        render_buffer(&mut app, width, height, SessionPreview::Captured(&text));
+                    // The snapshots-step1 layout: `{n}-{screen}-{w}x{h}-{dark|light}`.
+                    let screen_name = match which {
+                        Screen::Home => "1-home",
+                        Screen::Typing => "2-typing",
+                        Screen::Launcher => "3-launcher",
+                        Screen::LauncherName => "3b-launcher-name",
+                        Screen::Palette => "4-palette",
+                        Screen::PaletteQuery => "4b-palette-query",
+                        Screen::Library => "5-library-mcp",
+                        Screen::Skills => "5b-library-skills",
+                        Screen::Settings => "6-settings",
+                        Screen::SettingsMidnight => "6b-settings-midnight",
+                        Screen::Archive => "8-archive",
+                    };
+                    let shade = if theme == Theme::AgentikLight {
+                        "light"
+                    } else {
+                        "dark"
+                    };
+                    let name = format!("{directory}/{screen_name}-{width}x{height}-{shade}.txt");
+                    std::fs::write(name, screen(&buffer) + "\n").unwrap();
+                }
+            }
+        }
+    }
+
+    fn compact_screen_checks(which: Screen, app: &App, buffer: &Buffer) {
+        let all = screen(buffer);
+        let height = buffer.area.height;
+        match which {
+            Screen::Launcher | Screen::LauncherName => {
+                let rect = overlay_rect(buffer).expect("launcher");
+                assert_eq!(rect.width, 46);
+                assert!(rect.y >= 2 && rect.bottom() <= height - 2, "{rect:?}");
+                for kind in SessionKind::ALL {
+                    assert!(all.contains(kind.label()), "{}\n{all}", kind.label());
+                }
+                if which == Screen::Launcher {
+                    assert!(all.contains("local · no cloud"), "{all}");
+                }
+            }
+            Screen::Library => {
+                let sections = row(buffer, 2);
+                assert!(sections.contains("Agents 1  OS 0  MCP 32"), "{sections}");
+            }
+            Screen::Settings => {
+                assert!(overlay_rect(buffer).is_some(), "{all}");
+                let Overlay::Settings(state) = &app.overlay else {
+                    panic!("Settings")
+                };
+                assert_eq!(state.row, SettingsRow::Theme);
+                assert!(all.contains("Theme"), "{all}");
+                // The chip on the focused row is visible.
+                let colors = app.palette();
+                let chip = (0..height)
+                    .any(|y| (0..buffer.area.width).any(|x| buffer[(x, y)].bg == colors.chip_bg));
+                assert!(chip, "{all}");
+            }
+            Screen::Archive => {
+                assert!(all.contains("Archive · 14 sessions"), "{all}");
+            }
+            _ => {}
         }
     }
 
@@ -3373,6 +4387,13 @@ mod tests {
                     all.contains("claude · raycast · interrupted · ⏎ resumes"),
                     "{all}"
                 );
+                // The Sessions footer row names the archive.
+                let footer = row(buffer, 27);
+                let left: String = footer.chars().take(49).collect();
+                assert!(left.starts_with(" 14 archived"), "{footer}");
+                assert!(left.trim_end().ends_with('A'), "{footer}");
+                let column = column_of(buffer, 27, "14 archived").unwrap();
+                assert_eq!(buffer[(column, 27)].fg, colors.faint);
             }
             Screen::Typing => {
                 let hint_y = 29;
@@ -3400,7 +4421,7 @@ mod tests {
                 );
                 assert_eq!(app.preview_rect, Some(control.pane));
             }
-            Screen::Picker => {
+            Screen::Launcher => {
                 let rect = overlay_rect(buffer).expect("rounded overlay");
                 assert_eq!(buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(), "╯");
                 let mut columns = Vec::new();
@@ -3417,36 +4438,58 @@ mod tests {
                     "{columns:?}"
                 );
                 let selected = row_of(buffer, "   Claude").unwrap();
-                // The fill runs from border to border.
                 for x in rect.x + 1..rect.right() - 1 {
                     assert_eq!(buffer[(x, selected)].bg, colors.selection_bg, "fill {x}");
                 }
+                assert!(row(buffer, selected).contains("ready · last used"), "{all}");
+                let unlock = row_of(buffer, "   Unlock Agent").unwrap();
+                assert!(row(buffer, unlock).contains("local Qwen · no cloud"));
+                for field in ["│  Folder ", "│  Name ", "│  Prompt "] {
+                    assert!(row_of(buffer, field).is_some(), "{field}\n{all}");
+                }
+                let agent = row_of(buffer, "│  Agent ").unwrap();
+                let column = column_of(buffer, agent, "│  Agent").unwrap() + 3;
+                assert_eq!(buffer[(column, agent)].fg, colors.accent);
+                let Overlay::Launcher(state) = &app.overlay else {
+                    panic!("launcher")
+                };
+                assert!(!app.taken_names().contains(&state.name), "{}", state.name);
+                assert!(!state.name.is_empty());
+                let hint = row(buffer, 29);
+                assert!(hint.contains("letter picks agent"), "{hint}");
+                assert!(hint.contains("repeats the last agent"), "{hint}");
                 assert_eq!(buffer[(1, 2)].fg, colors.faint);
-                // The hint row holds the overlay's own keys and is not dimmed.
-                let hint = buffer.area.height - 1;
-                let enter = column_of(buffer, hint, "⏎").unwrap();
-                assert_eq!(buffer[(enter, hint)].fg, colors.text);
+            }
+            Screen::LauncherName => {
+                let name = row_of(buffer, "│  Name ").unwrap();
+                let column = column_of(buffer, name, "│  Name").unwrap() + 3;
+                assert_eq!(buffer[(column, name)].fg, colors.accent);
+                let agent = row_of(buffer, "│  Agent ").unwrap();
+                let column = column_of(buffer, agent, "│  Agent").unwrap() + 3;
+                assert_eq!(buffer[(column, agent)].fg, colors.text_muted);
+                let hint = row(buffer, 29);
+                assert!(hint.contains("create and open"), "{hint}");
             }
             Screen::Palette => {
                 assert!(overlay_rect(buffer).is_some());
+                assert!(!all.contains('◆') && !all.contains("Needs you"), "{all}");
                 let prompt = row_of(buffer, "›").unwrap();
                 let column = column_of(buffer, prompt, "›").unwrap();
                 assert_eq!(buffer[(column, prompt)].fg, colors.accent);
+                let first_group = row(buffer, prompt + 2);
+                assert!(first_group.contains("This session · "), "{all}");
                 let title = row(buffer, row_of(buffer, "Set title…").unwrap());
                 assert!(title.trim_end_matches(['│', ' ']).ends_with('r'), "{title}");
-                assert!(!all.contains("Refresh registries"));
-                let starts = [
-                    "Set title…",
-                    "Auto-title with the local model",
-                    "Rename session id…",
-                ]
-                .iter()
-                .map(|label| column_of(buffer, row_of(buffer, label).unwrap(), label).unwrap())
-                .collect::<Vec<_>>();
-                assert!(
-                    starts.windows(2).all(|pair| pair[0] == pair[1]),
-                    "{starts:?}"
+                let archive = row(
+                    buffer,
+                    row_of(buffer, "Archive · 14 sessions").expect("archive"),
                 );
+                assert!(
+                    archive.trim_end_matches(['│', ' ']).ends_with('A'),
+                    "{archive}"
+                );
+                let hint = row(buffer, 29);
+                assert!(hint.contains("searches 9 sessions"), "{hint}");
                 for (query, label, key) in [("rescan", "Rescan", "F5"), ("quit", "Quit AGK", "q q")]
                 {
                     let mut app = screen_app(Screen::Palette, app.theme);
@@ -3460,47 +4503,128 @@ mod tests {
                     assert!(line.trim_end_matches(['│', ' ']).ends_with(key), "{line}");
                 }
             }
+            Screen::PaletteQuery => {
+                let sessions = row_of(buffer, "│  Sessions").expect("Sessions group");
+                let projects = row_of(buffer, "│  Projects").expect("Projects group");
+                assert!(sessions < projects, "{all}");
+                assert!(all.contains("Ship Dusty"), "{all}");
+                assert!(!all.contains("Theme:"), "{all}");
+            }
             Screen::Library => {
                 let sections = row(buffer, 2);
-                for name in ["Agents", "OS", "MCP", "Skills", "Rules"] {
-                    assert!(sections.contains(name), "{sections}");
-                }
+                assert!(
+                    sections.contains("Agents 1   OS 0   MCP 32   Skills 104   Rules 4"),
+                    "{sections}"
+                );
                 let mcp = column_of(buffer, 2, "MCP").unwrap();
                 assert_eq!(buffer[(mcp, 2)].fg, colors.text);
-                let agents = column_of(buffer, 2, "Agents").unwrap();
-                assert_eq!(buffer[(agents, 2)].fg, colors.text_muted);
-                assert_eq!(buffer[(49, 5)].symbol(), "│");
+                let list: String = (3..28)
+                    .map(|y| row(buffer, y).chars().take(49).collect::<String>() + "\n")
+                    .collect();
+                assert!(!list.contains("connected"), "{list}");
+                assert!(!list.contains('●'), "{list}");
+                assert!(list.contains("not checked"), "{list}");
+                assert!(all.contains("signed in"), "{all}");
                 let hint = row(buffer, 29);
-                assert!(hint.contains("tab") && hint.contains("section"), "{hint}");
+                assert!(hint.contains("y copy name"), "{hint}");
+                assert!(hint.contains("library read 2m ago"), "{hint}");
+                assert_eq!(app.mcp_servers().last().unwrap().status, "disabled");
+            }
+            Screen::Skills => {
+                let rows: Vec<u16> = (3..28)
+                    .filter(|y| row(buffer, *y).contains("composio-cli"))
+                    .collect();
+                assert!(rows.len() <= 2, "{all}");
+                let mut app = screen_app(Screen::Skills, app.theme);
+                let index = app
+                    .skills()
+                    .iter()
+                    .position(|skill| skill.name == "composio-cli")
+                    .unwrap();
+                app.select_index(index);
+                let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+                let all = screen(&buffer);
+                let line = row(&buffer, row_of(&buffer, "composio-cli").unwrap());
+                assert!(line.contains("C X"), "{line}");
+                let paths = row_of(&buffer, "Paths").expect("Paths");
+                assert!(
+                    row(&buffer, paths).contains("~/.claude/skills/composio-cli"),
+                    "{all}"
+                );
+                assert!(
+                    row(&buffer, paths + 1).contains("~/.codex/skills/composio/cli"),
+                    "{all}"
+                );
+                assert!(all.contains("S shared"), "{all}");
             }
             Screen::Settings => {
-                let header = row(buffer, 0);
-                let column = column_of(buffer, 0, "Settings").unwrap();
-                assert!(column > 30, "{header}");
-                assert_eq!(buffer[(column, 0)].fg, colors.accent);
-                let rows = ["Auto", "Dark", "Light", "Custom"]
-                    .iter()
-                    .map(|label| {
-                        (4..28)
-                            .find(|y| {
-                                row(buffer, *y)
-                                    .chars()
-                                    .skip(25)
-                                    .collect::<String>()
-                                    .trim_start()
-                                    .starts_with(label)
-                            })
-                            .unwrap_or_else(|| panic!("{label}\n{all}"))
-                    })
-                    .collect::<Vec<_>>();
-                assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
-                assert!(!all.contains("Midnight"));
-                assert!(!all.contains("CPU"));
-                let mut legacy = screen_app(Screen::Settings, app.theme);
-                legacy.theme = Theme::Midnight;
-                legacy.committed_theme = Theme::Midnight;
-                let output = render(legacy, 120, 30);
-                assert!(output.contains("Midnight · from tui.conf"), "{output}");
+                let rect = overlay_rect(buffer).expect("rounded overlay");
+                assert_eq!(buffer[(rect.x, rect.bottom() - 1)].symbol(), "╰");
+                let mut last = 0;
+                for label in [
+                    "Theme",
+                    "Rows",
+                    "Colour depth",
+                    "List order",
+                    "Preview",
+                    "While typing",
+                    "Resize session",
+                ] {
+                    let y = (2..28)
+                        .find(|y| row(buffer, *y).contains(&format!("  {label}  ")))
+                        .unwrap_or_else(|| panic!("{label}\n{all}"));
+                    assert!(y > last, "{label} out of order\n{all}");
+                    last = y;
+                }
+                let theme = row_of(buffer, "  Theme  ").unwrap();
+                let line = row(buffer, theme);
+                assert!(line.contains("Auto  Dark  Light  Custom…"), "{line}");
+                let chip: String = (0..buffer.area.width)
+                    .filter(|x| buffer[(*x, theme)].bg == colors.chip_bg)
+                    .map(|x| buffer[(x, theme)].symbol().to_owned())
+                    .collect();
+                let Overlay::Settings(state) = &app.overlay else {
+                    panic!("Settings")
+                };
+                let current = app.settings_choices(SettingsRow::Theme)
+                    [app.settings_value(state, SettingsRow::Theme)]
+                .clone();
+                assert_eq!(chip.trim(), current, "the chip sits on the current theme");
+                assert!(!all.contains("Alert"), "{all}");
+                for kind in SessionKind::ALL {
+                    assert!(all.contains(kind.label()), "{}\n{all}", kind.label());
+                }
+                assert!(!all.contains("dropped keys"), "{all}");
+                // The header still shows the view underneath, dimmed.
+                let sessions = column_of(buffer, 0, "Sessions").unwrap();
+                assert_eq!(buffer[(sessions, 0)].fg, colors.faint);
+                // Health, scrolled into view with `s`.
+                let mut health = screen_app(Screen::Settings, app.theme);
+                crate::input::open_settings(&mut health, SettingsRow::Agents, true);
+                let output = render(health, 120, 30);
+                assert!(output.contains("CPU"), "{output}");
+                assert!(
+                    output.contains("read only while this page is open"),
+                    "{output}"
+                );
+            }
+            Screen::SettingsMidnight => {
+                let theme = row_of(buffer, "  Theme  ").unwrap();
+                assert!(row(buffer, theme).contains("Midnight"), "{all}");
+            }
+            Screen::Archive => {
+                assert!(row(buffer, 2).contains("Archive · 14 sessions"), "{all}");
+                let first = row(buffer, 3);
+                assert!(first.contains('⊘'), "{all}");
+                assert!(row(buffer, 4).contains("⏎ resumes"), "{all}");
+                assert!(all.contains("⏎ reopens"), "{all}");
+                for y in 2..=27 {
+                    assert_eq!(buffer[(49, y)].symbol(), "│", "row {y}");
+                }
+                assert!(all.contains("Archived"), "{all}");
+                assert!(all.contains("Conversation"), "{all}");
+                let hint = row(buffer, 29);
+                assert!(hint.trim_start().starts_with("LIST  ⏎ resume"), "{hint}");
             }
         }
     }
@@ -3626,7 +4750,7 @@ mod tests {
 
     #[test]
     fn list_and_detail_focus_look_different() {
-        for view in [View::Mcp, View::Projects, View::Settings] {
+        for view in [View::Mcp, View::Projects, View::Archive] {
             for theme in [Theme::AgentikDark, Theme::AgentikLight] {
                 let mut app = test_app_redesign(theme, Mode::Control);
                 app.set_view(view);
@@ -3653,7 +4777,7 @@ mod tests {
                         .count()
                 };
                 assert_eq!(fill(&list), fill(&detail), "{view:?}");
-                if app.visible_len() > 0 || view == View::Settings {
+                if app.visible_len() > 0 {
                     assert!(fill(&list) > 0, "{view:?}");
                 }
             }
@@ -3661,21 +4785,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_hint_line_lists_only_the_keys_of_the_section() {
-        for (section, present, absent) in [
-            (SettingsSection::Appearance, "C customize", "install"),
-            (SettingsSection::Providers, "⏎ install", "customize"),
-            (SettingsSection::Sessions, "←→ change", "customize"),
-            (SettingsSection::Help, "↑↓ scroll", "customize"),
-            (SettingsSection::About, "esc revert and close", "←→"),
-            (SettingsSection::Runtime, "⏎ rescan", "save"),
+    fn settings_hint_line_lists_only_the_keys_of_the_row() {
+        for (row, present, absent) in [
+            (SettingsRow::Theme, "C customize", "sets up"),
+            (SettingsRow::Agents, "⏎ sets up", "customize"),
+            (SettingsRow::ListOrder, "←→ change", "customize"),
+            (SettingsRow::Rows, "esc revert and close", "sets up"),
         ] {
-            let mut app = settings_at(section);
-            app.focus = Focus::Detail;
+            let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+            crate::input::open_settings(&mut app, row, false);
             let output = render(app, 120, 30);
             let hint = output.lines().last().unwrap_or_default().to_owned();
-            assert!(hint.contains(present), "{section:?}: {hint}");
-            assert!(!hint.contains(absent), "{section:?}: {hint}");
+            assert!(hint.contains(present), "{row:?}: {hint}");
+            assert!(!hint.contains(absent), "{row:?}: {hint}");
         }
     }
 
@@ -3688,22 +4810,11 @@ mod tests {
         let y = row_of(&buffer, "MCP server").unwrap();
         assert_eq!(buffer[(0, y)].symbol(), " ");
         assert_ne!(buffer[(1, y)].symbol(), " ");
-        let mut app = settings_at(SettingsSection::Appearance);
-        app.focus = Focus::Detail;
-        let output = render(app, 48, 27);
-        assert!(output.contains("(ctrl-p)."), "{output}");
+        // Settings at 48 columns wraps whole words under the label.
+        let output = render(settings_at(SettingsRow::Theme, false), 48, 27);
         for line in output.lines().skip(2) {
             assert!(!line.ends_with(" bl") && !line.ends_with(" de"), "{line}");
         }
-        let mut app = settings_at(SettingsSection::Help);
-        app.focus = Focus::Detail;
-        let output = render(app, 48, 27);
-        // A long sentence wraps under the sentence column, not to column 0.
-        let wrapped = output
-            .lines()
-            .find(|line| line.trim_start().starts_with("type into it"))
-            .unwrap_or_else(|| panic!("{output}"));
-        assert!(wrapped.starts_with(&" ".repeat(10)), "{wrapped}");
         // The palette placeholder ends with an ellipsis when it is cut.
         let mut app = screen_app(Screen::Palette, Theme::AgentikDark);
         app.overlay = Overlay::Palette {
@@ -3777,16 +4888,27 @@ mod tests {
 
     fn every_overlay(app: &App) -> Vec<Overlay> {
         let target = app.current_session_target().unwrap();
+        let mut name_focus = app.new_launcher();
+        name_focus.field = LauncherField::Name;
         vec![
             Overlay::Palette {
                 query: String::new(),
                 selected: 0,
             },
-            Overlay::NewKind { selected: 0 },
-            Overlay::NewName {
-                kind: SessionKind::Claude,
-                value: "dusty-2".into(),
-            },
+            Overlay::Launcher(Box::new(app.new_launcher())),
+            Overlay::Launcher(Box::new(name_focus)),
+            Overlay::Settings(Box::new(SettingsState {
+                row: SettingsRow::Theme,
+                agent: 2,
+                scroll: 0,
+                original: app.preferences.clone(),
+            })),
+            Overlay::Settings(Box::new(SettingsState {
+                row: SettingsRow::Agents,
+                agent: 2,
+                scroll: u16::MAX,
+                original: app.preferences.clone(),
+            })),
             Overlay::NewAgentConversation {
                 agent_id: "research-agent".into(),
                 runtime_prefix: "operator-research".into(),
@@ -3809,6 +4931,7 @@ mod tests {
                 selected: 1,
                 value: app.preferences.custom_colors.get(1).hex(),
                 fresh: true,
+                back: None,
             },
         ]
     }
@@ -3847,15 +4970,16 @@ mod tests {
     }
 
     #[test]
-    fn the_type_picker_keeps_the_selected_type_visible_in_short_terminals() {
+    fn the_launcher_keeps_the_selected_agent_visible_in_short_terminals() {
         let last = SessionKind::ALL.len() - 1;
-        // 80x14: the dialog has room for only three of the seven types.
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
-        app.overlay = Overlay::NewKind { selected: last };
-        let screen = render(app, 80, 14);
+        let mut state = app.new_launcher();
+        state.kind = last;
+        app.overlay = Overlay::Launcher(Box::new(state));
+        let screen = render(app, 80, 18);
         assert!(screen.contains("Unlock Agent"), "{screen}");
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
-        app.overlay = Overlay::NewKind { selected: 0 };
+        app.overlay = Overlay::Launcher(Box::new(app.new_launcher()));
         let screen = render(app, 100, 30);
         for kind in SessionKind::ALL {
             assert!(screen.contains(kind.label()), "missing {}", kind.label());
@@ -3886,33 +5010,49 @@ mod tests {
         assert!(row(&buffer, 29).ends_with("Theme saved: Agentik Dark"));
     }
 
-    fn settings_at(section: SettingsSection) -> App {
+    fn settings_at(row: SettingsRow, health: bool) -> App {
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
-        app.set_view(View::Settings);
-        app.settings_section = SettingsSection::ALL
-            .iter()
-            .position(|candidate| *candidate == section)
-            .unwrap();
-        app.focus = Focus::Detail;
+        crate::input::open_settings(&mut app, row, health);
         app
     }
 
     #[test]
-    fn settings_reports_provider_readiness_and_install_action_hint() {
-        let output = render(settings_at(SettingsSection::Providers), 120, 30);
-        assert!(output.contains("OpenCode"));
-        assert!(output.contains("not installed"));
-        assert!(output.contains("setup required"));
-        assert!(output.contains("⏎ install or repair"));
+    fn settings_overlay_has_four_groups_and_all_seven_agents() {
+        let output = render(settings_at(SettingsRow::Theme, false), 120, 40);
+        for group in ["Appearance", "Sessions", "Agents"] {
+            assert!(output.contains(group), "{group}\n{output}");
+        }
+        for kind in SessionKind::ALL {
+            assert!(output.contains(kind.label()), "{}\n{output}", kind.label());
+        }
+        let output = render(settings_at(SettingsRow::Agents, true), 120, 30);
+        assert!(output.contains("Health"), "{output}");
+        assert!(output.contains("⏎ sets up"), "{output}");
+        assert!(output.contains("not installed"), "{output}");
+        assert!(output.contains("setup required"), "{output}");
+        assert!(output.contains(env!("CARGO_PKG_VERSION")), "{output}");
     }
 
     #[test]
-    fn settings_sessions_and_runtime_explain_the_kept_preferences() {
-        let output = render(settings_at(SettingsSection::Sessions), 120, 30);
-        assert!(output.contains("While typing"));
-        assert!(output.contains("Keep the list"));
-        let output = render(settings_at(SettingsSection::Runtime), 120, 30);
-        assert!(output.contains("refresh_ms in tui.conf is accepted and ignored"));
+    fn settings_names_the_kept_session_preferences() {
+        let output = render(settings_at(SettingsRow::WhileTyping, false), 120, 30);
+        assert!(output.contains("While typing"), "{output}");
+        assert!(output.contains("Resize session"), "{output}");
+        // The theme note wraps instead of being cut.
+        let mut app = settings_at(SettingsRow::Theme, false);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let rect = overlay_rect(&buffer).unwrap();
+        let note = (rect.y..rect.bottom())
+            .map(|y| {
+                (rect.x + 1..rect.right() - 1)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(note.contains("14 older themes stay in ctrl-p"), "{output}");
     }
 
     #[test]
@@ -3926,22 +5066,29 @@ mod tests {
 
     #[test]
     fn help_documents_all_interaction_layers() {
-        let output = render(settings_at(SettingsSection::Help), 160, 120);
-        for section in keymap::SHEET_SECTIONS {
-            assert!(output.contains(section), "missing {section}");
-        }
-        for expected in ["ctrl-g", "q q", "4 5 6 7", "ctrl-p", "F5", "shift-⏎"] {
-            assert!(output.contains(expected), "missing {expected}");
-        }
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
         app.overlay = Overlay::KeySheet { scroll: 0 };
-        let sheet = render(app, 120, 30);
-        assert!(sheet.contains("Keys") && sheet.contains("ctrl-p"));
+        let sheet = render(app, 160, 120);
+        for section in keymap::SHEET_SECTIONS {
+            assert!(sheet.contains(section), "missing {section}");
+        }
+        for expected in [
+            "ctrl-g",
+            "q q",
+            "4 5 6 7",
+            "ctrl-p",
+            "F5",
+            "shift-⏎",
+            "A",
+            "y",
+        ] {
+            assert!(sheet.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]
-    fn system_view_reports_exact_usage_by_model_and_provider() {
-        let mut app = settings_at(SettingsSection::System);
+    fn health_reports_host_metrics_and_token_total() {
+        let mut app = settings_at(SettingsRow::Agents, true);
         app.snapshot.model_usage = vec![ModelUsageRecord {
             model: "claude-sonnet-4-6".into(),
             provider: "anthropic".into(),
@@ -3954,12 +5101,9 @@ mod tests {
         app.snapshot.token_total = 12_300;
         app.footer.cpu_percent = Some(12.0);
         let output = render(app, 140, 40);
-        assert!(output.contains("Model usage"));
-        assert!(output.contains("claude-sonnet-4-6"));
-        assert!(output.contains("anthropic"));
-        assert!(output.contains("I/O 12.3K"));
-        assert!(output.contains("3 calls"));
-        assert!(output.contains("CPU"));
+        assert!(output.contains("CPU"), "{output}");
+        assert!(output.contains("12.3K"), "{output}");
+        assert!(output.contains("claude-sonnet-4-6"), "{output}");
     }
 
     #[test]
@@ -4039,37 +5183,46 @@ mod tests {
     #[test]
     fn composio_mcp_detail_lists_redacted_connected_toolkits() {
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
-        app.snapshot.mcp_servers = vec![CapabilityRecord {
-            name: "Composio".into(),
-            sources: vec!["Composio".into()],
-            transport: "CLI · link/tools list".into(),
-            status: "connected".into(),
-            toolkits: vec![
-                CapabilityToolkitRecord {
-                    name: "discordbot".into(),
-                    status: "active".into(),
-                    connections: 2,
-                },
-                CapabilityToolkitRecord {
-                    name: "youtube".into(),
-                    status: "expired".into(),
-                    connections: 1,
-                },
-            ],
-        }];
         app.set_view(View::Mcp);
-        let output = render(app, 140, 28);
-        for expected in [
-            "Sources",
-            "Composio",
-            "Composio toolkits",
-            "discordbot",
-            "active · 2 connection(s)",
-            "youtube",
-            "expired · 1 connection(s)",
-            "agk composio list",
-        ] {
+        let index = app
+            .mcp_servers()
+            .iter()
+            .position(|record| record.name == "Composio")
+            .unwrap();
+        app.select_index(index);
+        let output = render(app, 140, 32);
+        for expected in ["Composio", "signed in", "discordbot", "youtube", "Config"] {
             assert!(output.contains(expected), "missing {expected:?}\n{output}");
+        }
+        assert!(!output.contains("connected"), "{output}");
+    }
+
+    #[test]
+    fn mcp_rows_read_not_checked_unless_a_real_result_exists() {
+        let record = |status: &str| CapabilityRecord {
+            name: "x".into(),
+            sources: Vec::new(),
+            transport: "stdio".into(),
+            status: status.into(),
+            toolkits: Vec::new(),
+            configs: Vec::new(),
+        };
+        assert_eq!(mcp_display(&record("configured")).1, "not checked");
+        assert_eq!(mcp_display(&record("unknown")).1, "not checked");
+        assert_eq!(mcp_display(&record("disabled")).1, "disabled");
+        assert_eq!(mcp_display(&record("connected")).1, "signed in");
+        assert_eq!(mcp_display(&record("setup-required")).1, "needs sign-in");
+        assert_ne!(mcp_display(&record("configured")).0, StateKind::Working);
+        assert_ne!(mcp_display(&record("connected")).0, StateKind::Working);
+        // No green glyph anywhere in the MCP list.
+        let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.set_view(View::Mcp);
+        let colors = app.palette();
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        for y in 3..28 {
+            for x in 0..49 {
+                assert_ne!(buffer[(x, y)].fg, colors.success, "{x},{y}");
+            }
         }
     }
 
@@ -4235,6 +5388,7 @@ mod tests {
         assert!(!left.contains("· ·") && !left.contains("·  ") && !left.trim_end().ends_with('·'));
         // With a known branch it reads `id · branch`.
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+        app.snapshot.objects.clear();
         app.snapshot.objects.push(ControlObject {
             id: "dusty".into(),
             environment: "operator".into(),
@@ -4370,9 +5524,9 @@ mod tests {
     }
 
     #[test]
-    fn compact_provider_picker_uses_arrows_without_numbered_providers() {
+    fn compact_launcher_uses_letters_without_numbered_agents() {
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
-        app.overlay = Overlay::NewKind { selected: 0 };
+        app.overlay = Overlay::Launcher(Box::new(app.new_launcher()));
         let output = render(app, 48, 27);
         assert!(
             output.contains("Hermes") && output.contains("Claude"),
@@ -4381,36 +5535,6 @@ mod tests {
         assert!(!output.contains("1. Hermes") && !output.contains("3. Claude"));
         assert!(
             output.contains(" h   Hermes") && output.contains(" c   Claude"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn settings_uses_left_navigation_and_live_theme_content() {
-        let mut app = settings_at(SettingsSection::Appearance);
-        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
-        let output = screen(&buffer);
-        for (offset, section) in SettingsSection::ALL.iter().enumerate() {
-            let y = 2 + offset as u16;
-            assert_eq!(
-                column_of(&buffer, y, section.label()),
-                Some(1),
-                "{section:?}"
-            );
-        }
-        for name in ["Auto", "Dark", "Light", "Custom"] {
-            assert!(output.contains(name), "{name}");
-        }
-        assert!(!output.contains("APPEARANCE") && !output.contains("Classic Dark"));
-        assert!(output.contains("Saved theme"));
-        // Moving down previews the next theme at once.
-        let before = app.palette();
-        app.preview_next_theme();
-        assert_eq!(app.theme, Theme::AgentikLight);
-        assert_ne!(app.palette(), before);
-        let output = render(app, 120, 30);
-        assert!(
-            output.contains("Previewing · ⏎ saves, esc reverts"),
             "{output}"
         );
     }
@@ -4460,5 +5584,143 @@ mod tests {
         assert!(output.contains("terminal-history-75"));
         assert!(!output.contains("terminal-history-79"));
         assert!(app.preview_max_scroll > 0);
+    }
+
+    fn key_event(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn mcp_shows_letters_and_the_legend_at_120_columns() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            let mut app = screen_app(Screen::Library, theme);
+            let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+            let all = screen(&buffer);
+            assert!(
+                all.contains("C Claude · X Codex · H Hermes · O OpenCode"),
+                "{all}"
+            );
+            let letters = (0..30).any(|y| {
+                let line = row(&buffer, y);
+                line.contains("not checked")
+                    && ["C", "X", "H", "O"].iter().any(|letter| {
+                        line[..line.find("not checked").unwrap()].contains(&format!(" {letter}"))
+                    })
+            });
+            assert!(letters, "{all}");
+            let narrow = render(screen_app(Screen::Library, theme), 48, 27);
+            assert!(!narrow.contains("C Claude · X Codex"), "{narrow}");
+        }
+    }
+
+    #[test]
+    fn compact_skill_detail_hangs_wrapped_values_and_never_splits_a_path() {
+        let mut app = screen_app(Screen::Skills, Theme::AgentikDark);
+        crate::input::handle_key_for_layout(
+            &mut app,
+            key_event(crossterm::event::KeyCode::Enter),
+            true,
+            true,
+        );
+        let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
+        let paths = row_of(&buffer, "Paths").expect("Paths");
+        assert!(row(&buffer, paths).contains("~/.claude/skill"), "{all}");
+        assert!(row(&buffer, paths).ends_with("SKILL.md"), "{all}");
+        let second = row(&buffer, paths + 1);
+        assert!(second.starts_with(&" ".repeat(14)), "{all}");
+        assert!(second.contains("SKILL.md") || second.contains('…'), "{all}");
+        assert!(!all.lines().any(|line| line.trim() == "LL.md"), "{all}");
+        for line in all.lines() {
+            if let Some(rest) = line.strip_prefix(' ')
+                && rest.starts_with("frontmatter")
+            {
+                panic!("a wrapped value went back to column 0:\n{all}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_palette_input_stays_on_one_row_while_typing() {
+        for (width, height) in [(120, 30), (48, 27)] {
+            let top = |query: &str| {
+                let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
+                app.overlay = Overlay::Palette {
+                    query: query.into(),
+                    selected: 0,
+                };
+                let buffer =
+                    render_buffer(&mut app, width, height, SessionPreview::Unavailable(None));
+                overlay_rect(&buffer).expect("palette").y
+            };
+            assert_eq!(top(""), top("dus"), "{width}x{height}");
+            assert_eq!(top(""), top("zzqx"), "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn no_selection_fill_shows_behind_an_overlay() {
+        for theme in [Theme::AgentikDark, Theme::AgentikLight] {
+            for which in [Screen::Launcher, Screen::Palette, Screen::Settings] {
+                let mut app = screen_app(which, theme);
+                let colors = app.palette();
+                let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+                let rect = overlay_rect(&buffer).expect("overlay");
+                for y in 0..29 {
+                    for x in 0..120 {
+                        if !rect.contains((x, y).into()) {
+                            assert_ne!(buffer[(x, y)].bg, colors.selection_bg, "{which:?} {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_settings_hint_keeps_esc_revert() {
+        for settings_row in [SettingsRow::Theme, SettingsRow::Agents] {
+            let mut app = settings_at(settings_row, false);
+            let buffer = render_buffer(&mut app, 48, 27, SessionPreview::Unavailable(None));
+            let hint = row(&buffer, 26);
+            assert!(hint.contains("esc revert"), "{settings_row:?}: {hint}");
+        }
+    }
+
+    #[test]
+    fn the_palette_scope_note_is_whole_at_120_columns() {
+        let mut app = screen_app(Screen::Palette, Theme::AgentikDark);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 29);
+        assert!(hint.contains("· settings"), "{hint}");
+        assert!(!hint.contains('…'), "{hint}");
+    }
+
+    #[test]
+    fn the_theme_note_is_one_line_and_compact_health_wraps() {
+        let mut app = settings_at(SettingsRow::Theme, false);
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
+        let note = row_of(&buffer, "older themes stay in ctrl-p").expect("note");
+        assert!(
+            row(&buffer, note).contains("14 older themes stay in ctrl-p"),
+            "{all}"
+        );
+        assert!(!row(&buffer, note + 1).contains("themes stay"), "{all}");
+        let mut health = settings_at(SettingsRow::Agents, true);
+        let buffer = render_buffer(&mut health, 48, 27, SessionPreview::Unavailable(None));
+        let all = screen(&buffer);
+        assert!(all.contains("read only while this page is open"), "{all}");
+        assert!(
+            all.contains("read 2m ago · 141 items · 0 warnings"),
+            "{all}"
+        );
+        let health = row_of(&buffer, "Health").expect("Health");
+        for y in health..26 {
+            assert!(!row(&buffer, y).contains('…'), "{all}");
+        }
+        // `s` shows the whole Health group, down to the version line.
+        assert!(all.contains("Warnings"), "{all}");
+        assert!(all.contains("AGK quits"), "{all}");
     }
 }

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● tui               ╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   agk-tui · home · w│                                                                            │
+ ● beta-shell        │  › alpha▌                                                                  │
+   shell · alpha · wo│                                                                            │
+ ● alpha-shell       │  Sessions                                                                  │
+   shell · alpha · wo│   ● alpha-shell                                     shell · working   now  │
+                     │   ● beta-shell                                      shell · working   now  │
+                     │                                                                            │
+                     ╰────────────────────────────────────────────────────────────────────────────╯
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+ LIST  ↑↓ move   ⏎ run   esc close                        searches 3 sessions · 0 projects · 2 library items · settings

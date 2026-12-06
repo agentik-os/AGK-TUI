@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● tui                                       now │ beta-shell  beta-shell                                preview · 69×25
+   agk-tui · home · working                      │ x@altreality alpha %
+ ● beta-shell                                now │
+   shell · alpha · working                       │
+ ● alpha-shell                               now │
+   shell · alpha · working                       │
+                                                 │
+                      ╭──────────────────────────────────────────────────────────────────────────╮
+                      │                                                                          │
+                      │  Session title                                                           │
+                      │                                                                          │
+                      │  Session  beta-shell                                                     │
+                      │  Current  —                                                              │
+                      │  Title    Beta work▌                                                     │
+                      │                                                                          │
+                      │  ⏎ saves; a title you set is never replaced · an empty title clears it   │
+                      │                                                                          │
+                      ╰──────────────────────────────────────────────────────────────────────────╯
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+ LIST  ⏎ save   esc cancel

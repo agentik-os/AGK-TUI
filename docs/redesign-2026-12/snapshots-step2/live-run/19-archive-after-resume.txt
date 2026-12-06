@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 6 working   ○ 0 idle   altreality
+
+ ● gamma-shell                               now │ old-shell  old-shell                                     live · 69×25
+   shell · alpha · working                       │
+ ● alpha                                     now │ x@altreality alpha %
+   shell · alpha · working                       │
+ ● tui                                        1m │
+   agk-tui · home · working                      │
+ ● old-shell                                 now │
+   shell · alpha · working                       │
+ ● Beta work                                  1m │
+   shell · alpha · working                       │
+ ● alpha-shell                                1m │
+   shell · alpha · working                       │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+ 1 archived                                    A │
+
+  TYPING   keys go to shell   ctrl-g back to list   shift-⏎ newline   pgup history         Created and opened old-shell

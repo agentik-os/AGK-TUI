@@ -267,7 +267,11 @@ pub fn paste_into_pane(target: &str, text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    let buffer = format!("agk-paste-{}", std::process::id());
+    // One buffer per call: the first-prompt job and a user paste can run at
+    // the same moment, and a shared name would paste one into the other.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let buffer = format!("agk-paste-{}-{seq}", std::process::id());
     let Ok(mut loader) = Command::new("rmux")
         .args(["load-buffer", "-b", &buffer, "-"])
         .stdin(Stdio::piped())
@@ -284,10 +288,17 @@ pub fn paste_into_pane(target: &str, text: &str) -> bool {
     if !loader.wait().is_ok_and(|status| status.success()) || !written {
         return false;
     }
-    Command::new("rmux")
+    let pasted = Command::new("rmux")
         .args(["paste-buffer", "-p", "-d", "-b", &buffer, "-t", target])
         .output()
-        .is_ok_and(|output| output.status.success())
+        .is_ok_and(|output| output.status.success());
+    if !pasted {
+        // A failed paste keeps its buffer; names are unique, so drop it.
+        let _ = Command::new("rmux")
+            .args(["delete-buffer", "-b", &buffer])
+            .output();
+    }
+    pasted
 }
 
 /// Identity of the newest RMUX paste buffer, used to notice provider copies.

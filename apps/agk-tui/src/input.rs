@@ -1,9 +1,12 @@
+use std::rc::Rc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
     keymap::{self, Cmd},
     model::{
-        App, Focus, Overlay, SESSIONS_ROWS, SessionKind, SessionTarget, SettingsSection, View,
+        App, Focus, LauncherField, LauncherState, Overlay, SessionKind, SessionTarget, SettingsRow,
+        SettingsState, StateKind, View, matches_query, row_state,
     },
     theme::{CustomColors, RgbColor, Theme},
 };
@@ -29,6 +32,11 @@ pub enum Action {
     CreateSession {
         kind: SessionKind,
         name: String,
+        /// Absolute folder, always passed as `--cwd`.
+        folder: String,
+        project: Option<String>,
+        /// Sent once when the pane is ready (§3.6).
+        prompt: Option<String>,
     },
     RenameSession {
         target: SessionTarget,
@@ -46,13 +54,22 @@ pub enum Action {
     CloseSession {
         target: SessionTarget,
     },
+    /// `agk restore` for an archived session, then open it.
+    RestoreSession {
+        target: SessionTarget,
+    },
+    /// Copy text to the clipboard (native or OSC 52).
+    Copy {
+        text: String,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PaletteCommand {
     Open(View),
     OpenLibrary,
-    OpenSettings(SettingsSection),
+    /// Settings scrolled to Health.
+    Health,
     Keys,
     Title,
     AutoTitle,
@@ -68,16 +85,34 @@ pub enum PaletteCommand {
     Refresh,
     Reload,
     Quit,
+    /// A session by runtime id.
+    Session(String),
+    /// A project by object id.
+    Project(String),
+    /// A Library row: its section and `current_key`.
+    Library(View, String),
+    Setting(SettingsRow),
+    Archive,
+    RestoreArchived,
+    CopyText(String),
+    LaunchWith(SessionKind),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaletteItem {
-    /// The group label drawn above the first item of a group.
+    /// The group label drawn above the first row of a group.
     pub group: String,
     pub label: String,
-    /// Shortcut column, taken from the keymap table.
-    pub hint: &'static str,
-    pub command: PaletteCommand,
+    /// Right column: the key of an action, or faint facts for a result.
+    pub hint: String,
+    /// `None` for a note row that cannot be selected.
+    pub command: Option<PaletteCommand>,
+}
+
+impl PaletteItem {
+    pub const fn selectable(&self) -> bool {
+        self.command.is_some()
+    }
 }
 
 fn item(
@@ -89,17 +124,87 @@ fn item(
     PaletteItem {
         group: group.to_owned(),
         label: label.into(),
-        hint: cmd.and_then(keymap::key_for).unwrap_or(""),
-        command,
+        hint: cmd.and_then(keymap::key_for).unwrap_or("").to_owned(),
+        command: Some(command),
     }
 }
 
-/// Every palette command available now, filtered by `query`. The list is
-/// built from state already in memory; nothing is read.
-pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
+fn note(group: &str, label: impl Into<String>) -> PaletteItem {
+    PaletteItem {
+        group: group.to_owned(),
+        label: label.into(),
+        hint: String::new(),
+        command: None,
+    }
+}
+
+/// Results shown per searched group before a "more" row.
+const PALETTE_GROUP_LIMIT: usize = 6;
+
+/// Palette rows for `query`, cached per query, view, selection and data
+/// generation, because the renderer and the mouse ask on every event.
+pub fn palette_items(app: &App, query: &str) -> Rc<Vec<PaletteItem>> {
+    let key = format!(
+        "{query}\u{0}{:?}\u{0}{}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
+        app.view, app.selected, app.generation, app.theme, app.preferences, app.library_loading
+    );
+    if let Some((cached, items)) = app.palette_cache.borrow().as_ref()
+        && *cached == key
+    {
+        return Rc::clone(items);
+    }
+    let items = Rc::new(build_palette_items(app, query));
+    *app.palette_cache.borrow_mut() = Some((key, Rc::clone(&items)));
+    items
+}
+
+/// Keeps the palette selection on the same item when its rows are rebuilt
+/// under an unchanged query (a refresh adds, drops or moves a session), and
+/// clamps it when the list gets shorter. Called before each draw and key.
+pub fn settle_palette(app: &mut App) {
+    let Overlay::Palette { query, selected } = &app.overlay else {
+        app.palette_settled = None;
+        return;
+    };
+    let items = palette_items(app, query);
+    let selectable = palette_selectable(&items);
+    let mut index = *selected;
+    if let Some((old_query, old_index, old_items)) = &app.palette_settled
+        && old_query == query
+        && *old_index == index
+        && !Rc::ptr_eq(old_items, &items)
+    {
+        let picked = palette_selectable(old_items)
+            .get(index)
+            .and_then(|item| item.command.clone());
+        if let Some(found) = picked.and_then(|command| {
+            selectable
+                .iter()
+                .position(|item| item.command.as_ref() == Some(&command))
+        }) {
+            index = found;
+        }
+    }
+    index = index.min(selectable.len().saturating_sub(1));
+    let query = query.clone();
+    if let Overlay::Palette { selected, .. } = &mut app.overlay {
+        *selected = index;
+    }
+    app.palette_settled = Some((query, index, items));
+}
+
+/// The selectable rows only; `selected` indexes this list.
+pub fn palette_selectable(items: &[PaletteItem]) -> Vec<&PaletteItem> {
+    items.iter().filter(|item| item.selectable()).collect()
+}
+
+/// The action groups: This session, This archived session, Create, Go to,
+/// View, System.
+fn palette_actions(app: &App) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     if app.view == View::Sessions
         && let Some(runtime) = app.current_session()
+        && !App::is_placeholder(runtime)
     {
         let group = format!("This session · {}", runtime.display_name());
         items.extend([
@@ -129,14 +234,44 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
             ),
             item(
                 &group,
-                "Open and type",
+                "Copy session id",
+                None,
+                PaletteCommand::CopyText(runtime.rmux_session.clone()),
+            ),
+            item(
+                &group,
+                if runtime.resumable() {
+                    "Resume"
+                } else {
+                    "Open and type"
+                },
                 Some(Cmd::Open),
                 PaletteCommand::OpenSession,
             ),
         ]);
     }
-    let create = match app.project_origin() {
-        Some(origin) => format!("New session in {}…", origin.project),
+    if app.view == View::Archive
+        && let Some(runtime) = app.current_archived()
+    {
+        let group = format!("This archived session · {}", runtime.display_name());
+        let mut resume = item(&group, "Resume", None, PaletteCommand::RestoreArchived);
+        resume.hint = "⏎".to_owned();
+        items.extend([
+            resume,
+            item(
+                &group,
+                "Copy session id",
+                None,
+                PaletteCommand::CopyText(runtime.rmux_session.clone()),
+            ),
+        ]);
+    }
+    let project = (app.view == View::Projects)
+        .then(|| app.current_object())
+        .flatten()
+        .filter(|object| object.kind.eq_ignore_ascii_case("project"));
+    let create = match project {
+        Some(object) => format!("New session in {}…", object.slug),
         None => "New session…".to_owned(),
     };
     items.push(item(
@@ -145,6 +280,29 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
         Some(Cmd::New),
         PaletteCommand::NewSession,
     ));
+    if let Some(kind) = app
+        .preferences
+        .last_agent
+        .as_deref()
+        .and_then(SessionKind::from_pref_key)
+    {
+        let launcher = app.new_launcher();
+        let folder = launcher
+            .chosen_folder(&app.home)
+            .map(|folder| {
+                std::path::Path::new(&folder.path).file_name().map_or_else(
+                    || folder.label.clone(),
+                    |name| name.to_string_lossy().into(),
+                )
+            })
+            .unwrap_or_else(|| "~".to_owned());
+        items.push(item(
+            "Create",
+            format!("New {} session in {folder}", kind.label()),
+            None,
+            PaletteCommand::LaunchWith(kind),
+        ));
+    }
     items.extend([
         item(
             "Go to",
@@ -165,12 +323,15 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
             PaletteCommand::OpenLibrary,
         ),
     ]);
-    for section in View::LIBRARY {
+    if app.snapshot.archived_count > 0 {
         items.push(item(
             "Go to",
-            format!("Library: {}", section.label()),
-            None,
-            PaletteCommand::Open(section),
+            match app.snapshot.archived_count {
+                1 => "Archive · 1 session".to_owned(),
+                count => format!("Archive · {count} sessions"),
+            },
+            Some(Cmd::Archive),
+            PaletteCommand::Archive,
         ));
     }
     items.extend([
@@ -178,14 +339,9 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
             "Go to",
             "Settings",
             Some(Cmd::Settings),
-            PaletteCommand::Open(View::Settings),
+            PaletteCommand::Setting(SettingsRow::Theme),
         ),
-        item(
-            "Go to",
-            "Health",
-            Some(Cmd::Health),
-            PaletteCommand::OpenSettings(SettingsSection::System),
-        ),
+        item("Go to", "Health", Some(Cmd::Health), PaletteCommand::Health),
         item("Go to", "Keys", Some(Cmd::Keys), PaletteCommand::Keys),
         item(
             "View",
@@ -211,18 +367,8 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
             None,
             PaletteCommand::ListOrder,
         ),
-    ]);
-    for theme in Theme::ALL {
-        items.push(item(
-            "Theme",
-            format!("Theme: {}", theme.name()),
-            None,
-            PaletteCommand::Theme(theme),
-        ));
-    }
-    items.extend([
         item(
-            "Colour depth",
+            "System",
             format!("Colour depth: {}", app.preferences.color_mode.name()),
             Some(Cmd::ColorDepth),
             PaletteCommand::ColorDepth,
@@ -241,15 +387,246 @@ pub fn palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
         ),
         item("System", "Quit AGK", Some(Cmd::Quit), PaletteCommand::Quit),
     ]);
+    items
+}
+
+/// Every palette row for `query`. Built from memory only; nothing is read.
+fn build_palette_items(app: &App, query: &str) -> Vec<PaletteItem> {
     let terms = query
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
-    items.retain(|item| {
-        let haystack = format!("{} {} {}", item.group, item.label, item.hint).to_ascii_lowercase();
+    if terms.is_empty() {
+        let mut items = Vec::new();
+        // Only a real waiting status produces this group; nothing writes it
+        // before roadmap step 3, so it never appears in step 2.
+        let now = app.now();
+        for runtime in app
+            .snapshot
+            .runtimes
+            .iter()
+            .filter(|runtime| row_state(runtime).kind == StateKind::NeedsYou)
+        {
+            let state = row_state(runtime);
+            items.push(PaletteItem {
+                group: "Needs you".to_owned(),
+                label: format!(
+                    "{} {} · {}",
+                    state.glyph(),
+                    runtime.display_name(),
+                    state.word
+                ),
+                hint: crate::ui::age(now, runtime.last_activity),
+                command: Some(PaletteCommand::Session(runtime.id.clone())),
+            });
+        }
+        items.extend(palette_actions(app));
+        return items;
+    }
+    let first = terms[0].as_str();
+    let matches = |values: &[&str]| matches_query(query, values);
+    // Within a group, rows whose label starts with the first term come first.
+    let lead = |rows: &mut Vec<PaletteItem>| {
+        rows.sort_by_key(|row| {
+            let label = row
+                .label
+                .trim_start_matches(|character: char| !character.is_alphanumeric())
+                .to_ascii_lowercase();
+            !label.starts_with(first)
+        });
+    };
+    let cap = |group: &str, mut rows: Vec<PaletteItem>, out: &mut Vec<PaletteItem>| {
+        lead(&mut rows);
+        let more = rows.len().saturating_sub(PALETTE_GROUP_LIMIT);
+        rows.truncate(PALETTE_GROUP_LIMIT);
+        out.extend(rows);
+        if more > 0 {
+            out.push(note(group, format!("{more} more · type more to narrow")));
+        }
+    };
+    let mut items = Vec::new();
+    let now = app.now();
+
+    let sessions = app
+        .launching
+        .iter()
+        .chain(app.snapshot.runtimes.iter())
+        .filter(|runtime| {
+            matches(&[
+                runtime.display_name(),
+                &runtime.name,
+                &runtime.kind,
+                runtime.project.as_deref().unwrap_or(""),
+                runtime.client.as_deref().unwrap_or(""),
+                &runtime.cwd,
+            ])
+        })
+        .map(|runtime| {
+            let state = app.row_state_of(runtime);
+            PaletteItem {
+                group: "Sessions".to_owned(),
+                label: format!("{} {}", state.glyph(), runtime.display_name()),
+                hint: format!(
+                    "{} · {}   {}",
+                    crate::ui::kind_word(runtime),
+                    state.word,
+                    crate::ui::age(now, runtime.last_activity)
+                ),
+                command: Some(PaletteCommand::Session(runtime.id.clone())),
+            }
+        })
+        .collect::<Vec<_>>();
+    cap("Sessions", sessions, &mut items);
+
+    let mut actions = palette_actions(app);
+    actions.retain(|item| {
+        // The group names the session, so it is left out of the match.
+        let haystack = format!("{} {}", item.label, item.hint).to_ascii_lowercase();
         terms.iter().all(|term| haystack.contains(term))
     });
+    items.extend(actions);
+
+    let projects = app
+        .snapshot
+        .objects
+        .iter()
+        .filter(|object| {
+            matches(&[
+                &object.name,
+                &object.slug,
+                object.path.as_deref().unwrap_or(""),
+            ])
+        })
+        .map(|object| {
+            let live = app
+                .snapshot
+                .runtimes
+                .iter()
+                .filter(|runtime| {
+                    runtime.live
+                        && (runtime.project.as_deref() == Some(object.slug.as_str())
+                            || object.path.as_deref() == Some(runtime.cwd.as_str()))
+                })
+                .count();
+            PaletteItem {
+                group: "Projects".to_owned(),
+                label: format!("▫ {}", object.name),
+                hint: format!("{} · {live} live", object.kind.to_ascii_lowercase()),
+                command: Some(PaletteCommand::Project(object.id.clone())),
+            }
+        })
+        .collect::<Vec<_>>();
+    cap("Projects", projects, &mut items);
+
+    if app.library.is_none() {
+        items.push(note("Library", "Reading the library…"));
+    } else {
+        let mut library = Vec::new();
+        let mut push = |view: View, section: &str, name: &str, key: String| {
+            library.push(PaletteItem {
+                group: "Library".to_owned(),
+                label: name.to_owned(),
+                hint: section.to_owned(),
+                command: Some(PaletteCommand::Library(view, key)),
+            });
+        };
+        for agent in app.agents() {
+            if matches(&[&agent.name, &agent.id, "agent"]) {
+                push(
+                    View::Agents,
+                    "agent",
+                    &agent.name,
+                    format!("agent:{}", agent.id),
+                );
+            }
+        }
+        for package in app.os_packages() {
+            if matches(&[&package.name, &package.id, "os"]) {
+                push(
+                    View::Os,
+                    "OS",
+                    &package.name,
+                    format!("os:{}@{}", package.id, package.version),
+                );
+            }
+        }
+        for server in app.mcp_servers() {
+            if matches(&[&server.name, "mcp"]) {
+                push(
+                    View::Mcp,
+                    "MCP",
+                    &server.name,
+                    format!("mcp:{}", server.name),
+                );
+            }
+        }
+        for skill in app.skills() {
+            if matches(&[&skill.name, "skill"]) {
+                push(
+                    View::Skills,
+                    "skill",
+                    &skill.name,
+                    format!("skill:{}", skill.name),
+                );
+            }
+        }
+        for rule in app.rules() {
+            if matches(&[&rule.title, &rule.id, "rule"]) {
+                push(
+                    View::Rules,
+                    "rule",
+                    &rule.title,
+                    format!("rule:{}", rule.id),
+                );
+            }
+        }
+        cap("Library", library, &mut items);
+    }
+
+    let probe = SettingsState {
+        row: SettingsRow::Theme,
+        agent: settings_agent(app),
+        scroll: 0,
+        original: app.preferences.clone(),
+    };
+    for row in SettingsRow::ALL {
+        let choices = app.settings_choices(row);
+        let current = choices
+            .get(app.settings_value(&probe, row))
+            .cloned()
+            .unwrap_or_default();
+        let label = format!("{} › {}: {current}", row.group(), row.label());
+        let mut haystack = vec![row.label(), row.group(), "settings"];
+        haystack.extend(choices.iter().map(String::as_str));
+        if matches(&haystack) {
+            items.push(PaletteItem {
+                group: "Settings".to_owned(),
+                label,
+                hint: String::new(),
+                command: Some(PaletteCommand::Setting(row)),
+            });
+        }
+    }
+    for theme in Theme::ALL {
+        if matches(&[theme.name(), theme.slug(), "theme"]) {
+            items.push(item(
+                "Themes",
+                format!("Theme: {}", theme.name()),
+                None,
+                PaletteCommand::Theme(theme),
+            ));
+        }
+    }
     items
+}
+
+/// The Agents chip starts on the last agent used.
+fn settings_agent(app: &App) -> usize {
+    app.preferences
+        .last_agent
+        .as_deref()
+        .and_then(SessionKind::from_pref_key)
+        .map_or(SessionKind::Claude.index(), SessionKind::index)
 }
 
 #[cfg(test)]
@@ -273,8 +650,6 @@ pub fn handle_key_for_layout(
     }
 
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('p') {
-        // Opened on a project, Create starts the session in that project.
-        app.session_origin = app.project_origin();
         app.overlay = Overlay::Palette {
             query: String::new(),
             selected: 0,
@@ -291,8 +666,7 @@ pub fn handle_key_for_layout(
     if !plain {
         return Action::None;
     }
-    let settings_detail = app.view == View::Settings && app.focus == Focus::Detail;
-    let appearance = settings_detail && app.settings_section() == SettingsSection::Appearance;
+    let archive = app.view == View::Archive;
 
     match key.code {
         KeyCode::Char('q') => {
@@ -312,20 +686,30 @@ pub fn handle_key_for_layout(
         KeyCode::Char('5') => set_view(app, View::Mcp),
         KeyCode::Char('6') => set_view(app, View::Skills),
         KeyCode::Char('7') => set_view(app, View::Rules),
-        KeyCode::Char('8' | ',') => set_view(app, View::Settings),
-        KeyCode::Char('s') => open_settings(app, SettingsSection::System),
+        KeyCode::Char('8' | ',') => open_settings(app, SettingsRow::Theme, false),
+        KeyCode::Char('s') => open_settings(app, SettingsRow::Agents, true),
         KeyCode::Char('?') => {
             app.overlay = Overlay::KeySheet { scroll: 0 };
             Action::None
         }
-        // Settings has no list to filter, so `/` stays out of it.
-        KeyCode::Char('/') if app.view != View::Settings => {
+        KeyCode::Char('/') => {
             app.overlay = Overlay::Search {
                 value: app.query.clone(),
                 original: app.query.clone(),
             };
             Action::None
         }
+        KeyCode::Char('A') if app.view == View::Sessions => set_view(app, View::Archive),
+        KeyCode::Char('A') if archive => set_view(app, View::Sessions),
+        KeyCode::Char('x') if archive => {
+            app.status = Some("Already archived".into());
+            Action::None
+        }
+        KeyCode::Char('r' | 'a' | 'R') if archive => {
+            app.status = Some("Restore the session first (⏎)".into());
+            Action::None
+        }
+        KeyCode::Char('y') if archive || app.view.is_library() => copy_selected_name(app),
         KeyCode::Char('n') if app.view == View::Os && app.os_conversations.is_some() => {
             let context = app
                 .os_conversations
@@ -368,12 +752,7 @@ pub fn handle_key_for_layout(
             Action::None
         }
         KeyCode::F(5) => Action::Refresh,
-        KeyCode::Char('z')
-            if app.view == View::Sessions
-                || (settings_detail && app.settings_section() == SettingsSection::Sessions) =>
-        {
-            toggle_hide_list(app)
-        }
+        KeyCode::Char('z') if app.view == View::Sessions => toggle_hide_list(app),
         KeyCode::Tab if app.view.is_library() => {
             app.cycle_library_section(true);
             Action::None
@@ -390,8 +769,6 @@ pub fn handle_key_for_layout(
             app.back_tab(detail_available);
             Action::None
         }
-        KeyCode::Left if settings_detail => settings_left(app),
-        KeyCode::Right if settings_detail => settings_right(app),
         KeyCode::Left => {
             app.previous_view();
             Action::None
@@ -408,15 +785,17 @@ pub fn handle_key_for_layout(
             app.select_next();
             Action::None
         }
+        KeyCode::PageUp if archive && app.focus == Focus::List => {
+            app.select_index(app.selected.saturating_sub(8));
+            Action::None
+        }
+        KeyCode::PageDown if archive && app.focus == Focus::List => {
+            app.select_index(app.selected + 8);
+            Action::None
+        }
         KeyCode::Up | KeyCode::Char('k') if app.focus == Focus::Detail => {
             if app.view == View::Sessions {
                 app.scroll_preview_up(1);
-            } else if appearance {
-                app.preview_previous_theme();
-            } else if settings_detail && app.settings_section() == SettingsSection::Providers {
-                app.select_previous_provider();
-            } else if settings_detail && app.settings_section() == SettingsSection::Sessions {
-                app.sessions_row = app.sessions_row.saturating_sub(1);
             } else {
                 app.detail_scroll = app.detail_scroll.saturating_sub(1);
             }
@@ -425,12 +804,6 @@ pub fn handle_key_for_layout(
         KeyCode::Down | KeyCode::Char('j') if app.focus == Focus::Detail => {
             if app.view == View::Sessions {
                 app.scroll_preview_down(1);
-            } else if appearance {
-                app.preview_next_theme();
-            } else if settings_detail && app.settings_section() == SettingsSection::Providers {
-                app.select_next_provider();
-            } else if settings_detail && app.settings_section() == SettingsSection::Sessions {
-                app.sessions_row = (app.sessions_row + 1).min(SESSIONS_ROWS.len() - 1);
             } else {
                 app.detail_scroll = app.detail_scroll.saturating_add(1);
             }
@@ -475,22 +848,11 @@ pub fn handle_key_for_layout(
             Action::None
         }
         KeyCode::Char('v') if app.view == View::Sessions => toggle_preview(app),
-        KeyCode::Char('h') if settings_detail => settings_left(app),
-        KeyCode::Char('l') if settings_detail => settings_right(app),
-        KeyCode::Char('e' | 'E') if appearance && app.theme == Theme::Custom => {
-            open_custom_theme_editor(app)
-        }
-        KeyCode::Char('c' | 'C') if appearance => customize_current_theme(app),
-        KeyCode::Char('d' | 'D') if appearance => cycle_color_depth(app),
-        KeyCode::Char(' ') if settings_detail => activate_settings(app),
-        KeyCode::Enter if app.view == View::Settings && app.focus == Focus::List => {
-            app.focus = Focus::Detail;
-            Action::None
-        }
-        KeyCode::Enter if app.view == View::Settings => activate_settings(app),
+        KeyCode::Enter if archive => restore_selected(app),
         KeyCode::Enter if app.view == View::Sessions => {
             open_conversation_target(app, app.current_session().map(SessionTarget::from))
         }
+        KeyCode::Enter if app.view == View::Projects => open_project_session(app),
         KeyCode::Enter if app.view == View::Agents => {
             if app.agent_conversations.is_none() {
                 if app.enter_agent_conversations() {
@@ -525,32 +887,23 @@ pub fn handle_key_for_layout(
             app.focus = Focus::Detail;
             Action::None
         }
-        KeyCode::Esc if app.view == View::Settings => {
-            // Esc first reverts a theme preview; otherwise it closes Settings.
-            if app.theme != app.committed_theme {
-                app.cancel_theme_preview();
-                app.status = Some("Theme preview reverted".into());
-            } else {
-                app.close_settings();
-            }
-            Action::None
-        }
-        KeyCode::Esc if app.view == View::Os && app.os_conversations.is_some() => {
-            app.leave_os_conversations();
-            app.status = Some("Returned to OS registry".into());
-            Action::None
-        }
-        KeyCode::Esc if app.view == View::Agents && app.agent_conversations.is_some() => {
-            app.leave_agent_conversations();
-            app.status = Some("Returned to agent registry".into());
-            Action::None
-        }
+        // The Esc chain: the overlay (handled above), then the filter, then
+        // the Archive or a conversation list, then the list focus. It never
+        // quits.
         KeyCode::Esc => {
             if app.expanded {
                 app.expanded = false;
             } else if !app.query.is_empty() {
                 app.query.clear();
                 app.reset_selection();
+            } else if archive {
+                app.set_view(View::Sessions);
+            } else if app.view == View::Os && app.os_conversations.is_some() {
+                app.leave_os_conversations();
+                app.status = Some("Returned to OS registry".into());
+            } else if app.view == View::Agents && app.agent_conversations.is_some() {
+                app.leave_agent_conversations();
+                app.status = Some("Returned to agent registry".into());
             } else {
                 app.focus = Focus::List;
             }
@@ -560,13 +913,95 @@ pub fn handle_key_for_layout(
     }
 }
 
-/// Opens the launcher. Opened on a project, the session starts there.
-fn open_launcher(app: &mut App) -> Action {
-    app.session_origin = app.project_origin();
-    if let Some(origin) = &app.session_origin {
-        app.status = Some(format!("New session in {}", origin.project));
+/// `⏎` on a project: the newest live session there, in Sessions.
+fn open_project_session(app: &mut App) -> Action {
+    let Some(object) = app.current_object().cloned() else {
+        app.focus = Focus::Detail;
+        return Action::None;
+    };
+    let session = app
+        .snapshot
+        .runtimes
+        .iter()
+        .filter(|runtime| {
+            runtime.live
+                && (object.path.as_deref() == Some(runtime.cwd.as_str())
+                    || runtime.project.as_deref() == Some(object.slug.as_str()))
+        })
+        .max_by(|left, right| left.last_activity.total_cmp(&right.last_activity))
+        .map(|runtime| runtime.name.clone());
+    match session {
+        Some(name) => {
+            app.select_session_by_name(&name);
+            Action::None
+        }
+        None => {
+            app.status = Some(format!("No live session in {} · n starts one", object.name));
+            app.focus = Focus::Detail;
+            Action::None
+        }
     }
-    app.overlay = Overlay::NewKind { selected: 0 };
+}
+
+/// `y`: the selected name, as §4.5 lists it.
+fn copy_selected_name(app: &mut App) -> Action {
+    let text = match app.view {
+        View::Archive => app.current_archived().map(|item| item.rmux_session.clone()),
+        View::Agents if app.agent_conversations.is_some() => app
+            .current_agent_conversation()
+            .map(|item| item.rmux_session.clone()),
+        View::Agents => app.current_agent().map(|item| item.id.clone()),
+        View::Os if app.os_conversations.is_some() => app
+            .current_os_conversation()
+            .map(|item| item.rmux_session.clone()),
+        View::Os => app
+            .current_os()
+            .map(|item| format!("{}@{}", item.id, item.version)),
+        View::Mcp => app.current_mcp().map(|item| item.name.clone()),
+        View::Skills => app.current_skill().map(|item| item.name.clone()),
+        View::Rules => app.current_rule().map(|item| item.id.clone()),
+        _ => None,
+    };
+    match text {
+        Some(text) => {
+            app.status = Some(format!("Copied {text}"));
+            Action::Copy { text }
+        }
+        None => {
+            app.status = Some("Nothing selected".into());
+            Action::None
+        }
+    }
+}
+
+/// ⏎ in the Archive.
+fn restore_selected(app: &mut App) -> Action {
+    let Some(runtime) = app.current_archived() else {
+        app.status = Some("No archived session selected".into());
+        return Action::None;
+    };
+    let target = SessionTarget::from(runtime);
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
+    Action::RestoreSession { target }
+}
+
+/// Refuses a second action on a row that has a job running or is still a
+/// placeholder.
+fn refuse_busy(app: &mut App, name: &str) -> bool {
+    if let Some(word) = app.busy_word(name) {
+        app.status = Some(format!("{name} is still {word}"));
+        return true;
+    }
+    false
+}
+
+/// Opens the launcher with the last agent, the origin folder and a free
+/// name.
+fn open_launcher(app: &mut App) -> Action {
+    let state = app.new_launcher();
+    app.overlay = Overlay::Launcher(Box::new(state));
     Action::None
 }
 
@@ -592,7 +1027,18 @@ fn cycle_color_depth(app: &mut App) -> Action {
     Action::PersistPreferences
 }
 
+fn name_filter(text: &str, room: usize) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .map(|character| character.to_ascii_lowercase())
+        .take(room)
+}
+
+/// Longest launcher prompt.
+const PROMPT_MAX: usize = 4000;
+
 pub fn handle_paste(app: &mut App, text: &str) -> Action {
+    let mut launcher_changed = false;
     match &mut app.overlay {
         Overlay::Search { value, .. } => {
             value.extend(text.chars().filter(|character| !character.is_control()));
@@ -604,16 +1050,35 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
             query.extend(text.chars().filter(|character| !character.is_control()));
             *selected = 0;
         }
-        Overlay::NewName { value, .. }
-        | Overlay::NewAgentConversation { value, .. }
-        | Overlay::RenameSession { value, .. } => {
-            value.extend(
-                text.chars()
-                    .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
-                    .map(|character| character.to_ascii_lowercase())
-                    .take(80usize.saturating_sub(value.len())),
-            );
+        Overlay::NewAgentConversation { value, .. } | Overlay::RenameSession { value, .. } => {
+            let room = 80usize.saturating_sub(value.len());
+            value.extend(name_filter(text, room).collect::<Vec<_>>());
         }
+        Overlay::Launcher(state) => match state.field {
+            LauncherField::Agent => {}
+            LauncherField::Folder => {
+                state
+                    .folder_filter
+                    .extend(text.chars().filter(|character| !character.is_control()));
+                state.settle_folder();
+                launcher_changed = true;
+            }
+            LauncherField::Name => {
+                let room = 80usize.saturating_sub(state.name.len());
+                state
+                    .name
+                    .extend(name_filter(text, room).collect::<Vec<_>>());
+                state.name_edited = true;
+            }
+            LauncherField::Prompt => {
+                let room = PROMPT_MAX.saturating_sub(state.prompt.chars().count());
+                state.prompt.extend(
+                    text.chars()
+                        .filter(|character| *character == '\n' || !character.is_control())
+                        .take(room),
+                );
+            }
+        },
         Overlay::TitleSession { value, .. } => {
             let room = TITLE_MAX.saturating_sub(value.chars().count());
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -645,13 +1110,24 @@ pub fn handle_paste(app: &mut App, text: &str) -> Action {
                 }
             }
         }
-        Overlay::NewKind { .. }
+        Overlay::Settings(_)
         | Overlay::KeySheet { .. }
         | Overlay::ConfirmClose { .. }
         | Overlay::ConfirmQuit
         | Overlay::None => {}
     }
+    if launcher_changed {
+        refresh_launcher_overlay(app);
+    }
     Action::None
+}
+
+/// Recomputes the launcher's suggested name in place.
+fn refresh_launcher_overlay(app: &mut App) {
+    if let Overlay::Launcher(mut state) = std::mem::replace(&mut app.overlay, Overlay::None) {
+        app.refresh_launcher_name(&mut state);
+        app.overlay = Overlay::Launcher(state);
+    }
 }
 
 fn close_selected_session(app: &mut App) -> Action {
@@ -663,6 +1139,9 @@ fn open_conversation_target(app: &mut App, target: Option<SessionTarget>) -> Act
         app.status = Some("No conversation selected".into());
         return Action::None;
     };
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
     let live = app
         .snapshot
         .runtimes
@@ -690,6 +1169,9 @@ fn close_conversation_target(app: &mut App, target: Option<SessionTarget>) -> Ac
         app.status = Some("No conversation selected".into());
         return Action::None;
     };
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
     let live = app
         .snapshot
         .runtimes
@@ -718,6 +1200,9 @@ fn rename_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
     app.overlay = Overlay::RenameSession {
         value: target.name.clone(),
         target,
@@ -733,6 +1218,9 @@ fn title_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
     if !target.managed {
         app.status = Some(format!(
             "{} is not in the AGK registry; only registered sessions keep a title",
@@ -752,6 +1240,9 @@ fn auto_title_selected_session(app: &mut App) -> Action {
         app.status = Some("No session selected".into());
         return Action::None;
     };
+    if refuse_busy(app, &target.name) {
+        return Action::None;
+    }
     if !target.managed {
         app.status = Some(format!("{} is not in the AGK registry", target.name));
         return Action::None;
@@ -759,7 +1250,7 @@ fn auto_title_selected_session(app: &mut App) -> Action {
     Action::AutoTitle { target }
 }
 
-fn valid_session_name(name: &str) -> bool {
+pub fn valid_session_name(name: &str) -> bool {
     (3..=80).contains(&name.len())
         && name
             .bytes()
@@ -768,6 +1259,228 @@ fn valid_session_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// The launcher's name rule, shown when a name is refused.
+pub const NAME_RULE: &str = "a-z 0-9 - · 3 to 80 characters";
+
+/// ⏎ on Name or Prompt: validate, then return the create action.
+fn launcher_create(app: &mut App, mut state: Box<LauncherState>) -> Action {
+    if !valid_session_name(&state.name) {
+        state.error = Some(NAME_RULE.to_owned());
+        state.field = LauncherField::Name;
+        app.overlay = Overlay::Launcher(state);
+        return Action::None;
+    }
+    if app.taken_names().contains(&state.name) {
+        state.error = Some(format!("{} is already used; pick another name", state.name));
+        state.field = LauncherField::Name;
+        app.overlay = Overlay::Launcher(state);
+        return Action::None;
+    }
+    let Some(folder) = state.chosen_folder(&app.home) else {
+        state.error = Some("No folder matches; type a path starting with / or ~".into());
+        state.field = LauncherField::Folder;
+        app.overlay = Overlay::Launcher(state);
+        return Action::None;
+    };
+    let prompt = (!state.prompt.trim().is_empty()).then(|| state.prompt.clone());
+    Action::CreateSession {
+        kind: state.session_kind(),
+        name: state.name.clone(),
+        folder: folder.path,
+        project: folder.project,
+        prompt,
+    }
+}
+
+/// Picks an agent in the launcher.
+fn launcher_pick(app: &App, state: &mut LauncherState, kind: usize, to_name: bool) {
+    state.kind = kind.min(SessionKind::ALL.len() - 1);
+    state.error = None;
+    app.refresh_launcher_name(state);
+    if to_name {
+        state.field = LauncherField::Name;
+    }
+}
+
+fn handle_launcher_key(
+    app: &mut App,
+    mut state: Box<LauncherState>,
+    key: KeyEvent,
+    compact: bool,
+) -> Action {
+    let typing = printable(key.modifiers);
+    match (state.field, key.code) {
+        (_, KeyCode::Esc) => return Action::None,
+        (_, KeyCode::Tab) => state.field = state.field.next(),
+        (_, KeyCode::BackTab) => state.field = state.field.previous(),
+        (LauncherField::Agent, KeyCode::Up) => {
+            let kind = state.kind.saturating_sub(1);
+            launcher_pick(app, &mut state, kind, false);
+        }
+        (LauncherField::Agent, KeyCode::Down) => {
+            let kind = state.kind + 1;
+            launcher_pick(app, &mut state, kind, false);
+        }
+        (LauncherField::Agent, KeyCode::Char(choice @ '1'..='7')) if typing && !compact => {
+            let kind = choice as usize - '1' as usize;
+            launcher_pick(app, &mut state, kind, true);
+        }
+        (LauncherField::Agent, KeyCode::Char(letter))
+            if typing && kind_for_letter(letter).is_some() =>
+        {
+            let kind = kind_for_letter(letter).map_or(0, SessionKind::index);
+            launcher_pick(app, &mut state, kind, true);
+        }
+        (LauncherField::Agent | LauncherField::Folder, KeyCode::Enter) => {
+            state.field = LauncherField::Name;
+        }
+        (LauncherField::Folder, KeyCode::Left) => {
+            state.step_folder(false);
+            app.refresh_launcher_name(&mut state);
+        }
+        (LauncherField::Folder, KeyCode::Right) => {
+            state.step_folder(true);
+            app.refresh_launcher_name(&mut state);
+        }
+        (LauncherField::Folder, KeyCode::Backspace) => {
+            state.folder_filter.pop();
+            state.settle_folder();
+            app.refresh_launcher_name(&mut state);
+        }
+        (LauncherField::Folder, KeyCode::Char(character)) if typing => {
+            state.folder_filter.push(character);
+            state.settle_folder();
+            app.refresh_launcher_name(&mut state);
+        }
+        (LauncherField::Name, KeyCode::Backspace) => {
+            state.name.pop();
+            state.name_edited = true;
+        }
+        (LauncherField::Name, KeyCode::Char(character))
+            if typing
+                && (character.is_ascii_alphanumeric() || character == '-')
+                && state.name.len() < 80 =>
+        {
+            state.name.push(character.to_ascii_lowercase());
+            state.name_edited = true;
+            state.error = None;
+        }
+        (LauncherField::Name | LauncherField::Prompt, KeyCode::Enter) => {
+            return launcher_create(app, state);
+        }
+        (LauncherField::Prompt, KeyCode::Backspace) => {
+            state.prompt.pop();
+        }
+        (LauncherField::Prompt, KeyCode::Char(character))
+            if typing && state.prompt.chars().count() < PROMPT_MAX =>
+        {
+            state.prompt.push(character);
+        }
+        _ => {}
+    }
+    app.overlay = Overlay::Launcher(state);
+    Action::None
+}
+
+/// Opens the Settings overlay with the cursor on `row`; `health` scrolls
+/// it to the Health group.
+pub fn open_settings(app: &mut App, row: SettingsRow, health: bool) -> Action {
+    app.overlay = Overlay::Settings(Box::new(SettingsState {
+        row,
+        agent: settings_agent(app),
+        scroll: if health { u16::MAX } else { 0 },
+        original: app.preferences.clone(),
+    }));
+    Action::None
+}
+
+/// Where the config lives, for the saved status.
+pub const PREFERENCES_LABEL: &str = "~/.config/agk/tui.conf";
+
+/// ⏎ on Agents: set up the chosen agent.
+fn settings_setup(app: &mut App, state: &SettingsState) -> Action {
+    let kind = SessionKind::ALL[state.agent.min(SessionKind::ALL.len() - 1)];
+    match kind {
+        SessionKind::Shell => {
+            app.status = Some("Terminal needs no setup".into());
+            Action::None
+        }
+        SessionKind::Unlock => {
+            let ready = app
+                .snapshot
+                .providers
+                .iter()
+                .find(|provider| provider.id == "unlock")
+                .is_some_and(|provider| provider.installed && provider.configured);
+            app.status = Some(if ready {
+                "Unlock Agent is ready".into()
+            } else {
+                "Set up Unlock Agent with scripts/install-unlock-agent.sh".into()
+            });
+            Action::None
+        }
+        _ => Action::InstallProvider {
+            id: kind.pref_key().to_owned(),
+        },
+    }
+}
+
+fn handle_settings_key(app: &mut App, mut state: Box<SettingsState>, key: KeyEvent) -> Action {
+    let typing = printable(key.modifiers);
+    let mut action = Action::None;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char(',') => {
+            if app.settings_unsaved(&state) {
+                app.revert_settings(&state);
+                app.status = Some("Settings reverted".into());
+            }
+            return Action::None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.scroll = app.settings_scroll.get();
+            state.row = state.row.previous();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.scroll = app.settings_scroll.get();
+            if state.row == SettingsRow::Agents {
+                // ↓ on the last row brings the Health group into view.
+                state.scroll = u16::MAX;
+            }
+            state.row = state.row.next();
+        }
+        KeyCode::Left | KeyCode::Char('h') => app.settings_step(&mut state, false),
+        KeyCode::Right | KeyCode::Char('l') => app.settings_step(&mut state, true),
+        KeyCode::PageUp => state.scroll = app.settings_scroll.get().saturating_sub(8),
+        KeyCode::PageDown => state.scroll = app.settings_scroll.get().saturating_add(8),
+        KeyCode::Enter | KeyCode::Char(' ') if state.row == SettingsRow::Agents => {
+            action = settings_setup(app, &state);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            app.commit_theme();
+            state.original = app.preferences.clone();
+            app.status = Some(format!("Saved to {PREFERENCES_LABEL}"));
+            action = Action::PersistPreferences;
+        }
+        KeyCode::Char('c' | 'C') if typing && state.row == SettingsRow::Theme => {
+            return customize_current_theme(app, Some(state));
+        }
+        KeyCode::Char('e' | 'E')
+            if typing && state.row == SettingsRow::Theme && app.theme == Theme::Custom =>
+        {
+            return open_custom_theme_editor(app, Some(state));
+        }
+        KeyCode::Char('d' | 'D') if typing => {
+            app.preferences.color_mode = app.preferences.color_mode.next();
+        }
+        KeyCode::Char('z') if typing => {
+            app.preferences.hide_list_while_typing = !app.preferences.hide_list_while_typing;
+        }
+        _ => {}
+    }
+    app.overlay = Overlay::Settings(state);
+    action
 }
 
 fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
@@ -810,115 +1523,46 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 Action::None
             }
         },
-        Overlay::Palette {
-            mut query,
-            mut selected,
-        } => match key.code {
-            KeyCode::Esc => Action::None,
-            KeyCode::Up => {
-                selected = selected.saturating_sub(1);
-                app.overlay = Overlay::Palette { query, selected };
-                Action::None
+        Overlay::Palette { query, selected } => {
+            // The index must refer to the rows the user sees now.
+            app.overlay = Overlay::Palette { query, selected };
+            settle_palette(app);
+            let Overlay::Palette {
+                mut query,
+                mut selected,
+            } = std::mem::replace(&mut app.overlay, Overlay::None)
+            else {
+                unreachable!("settle_palette keeps the palette open");
+            };
+            let count = || palette_selectable(&palette_items(app, &query)).len();
+            match key.code {
+                KeyCode::Esc => return Action::None,
+                KeyCode::Up => selected = selected.saturating_sub(1),
+                KeyCode::Down => selected = (selected + 1).min(count().saturating_sub(1)),
+                KeyCode::PageUp => selected = selected.saturating_sub(8),
+                KeyCode::PageDown => selected = (selected + 8).min(count().saturating_sub(1)),
+                KeyCode::Backspace => {
+                    query.pop();
+                    selected = 0;
+                }
+                KeyCode::Char(character) if printable(key.modifiers) => {
+                    query.push(character);
+                    selected = 0;
+                }
+                KeyCode::Enter => {
+                    let items = palette_items(app, &query);
+                    let command = palette_selectable(&items)
+                        .get(selected)
+                        .and_then(|item| item.command.clone());
+                    return command.map_or(Action::None, |command| execute_palette(app, command));
+                }
+                _ => {}
             }
-            KeyCode::Down => {
-                selected = (selected + 1).min(palette_items(app, &query).len().saturating_sub(1));
-                app.overlay = Overlay::Palette { query, selected };
-                Action::None
-            }
-            KeyCode::Backspace => {
-                query.pop();
-                selected = selected.min(palette_items(app, &query).len().saturating_sub(1));
-                app.overlay = Overlay::Palette { query, selected };
-                Action::None
-            }
-            KeyCode::Char(character) if printable(key.modifiers) => {
-                query.push(character);
-                selected = 0;
-                app.overlay = Overlay::Palette { query, selected };
-                Action::None
-            }
-            KeyCode::Enter => palette_items(app, &query)
-                .get(selected)
-                .map(|item| item.command)
-                .map_or(Action::None, |command| execute_palette(app, command)),
-            _ => {
-                app.overlay = Overlay::Palette { query, selected };
-                Action::None
-            }
-        },
-        Overlay::NewKind { mut selected } => match key.code {
-            KeyCode::Esc => Action::None,
-            KeyCode::Char(choice @ '1'..='7') if !compact && printable(key.modifiers) => {
-                let index = choice as usize - '1' as usize;
-                app.overlay = Overlay::NewName {
-                    kind: SessionKind::ALL[index],
-                    value: app.suggested_session_name(),
-                };
-                Action::None
-            }
-            // The launcher has no text field, so these letters cannot collide
-            // with typing.
-            KeyCode::Char(letter)
-                if printable(key.modifiers) && kind_for_letter(letter).is_some() =>
-            {
-                app.overlay = Overlay::NewName {
-                    kind: kind_for_letter(letter).expect("checked above"),
-                    value: app.suggested_session_name(),
-                };
-                Action::None
-            }
-            KeyCode::Up => {
-                selected = selected.saturating_sub(1);
-                app.overlay = Overlay::NewKind { selected };
-                Action::None
-            }
-            KeyCode::Down => {
-                selected = (selected + 1).min(SessionKind::ALL.len() - 1);
-                app.overlay = Overlay::NewKind { selected };
-                Action::None
-            }
-            KeyCode::Enter => {
-                app.overlay = Overlay::NewName {
-                    kind: SessionKind::ALL[selected],
-                    value: app.suggested_session_name(),
-                };
-                Action::None
-            }
-            _ => {
-                app.overlay = Overlay::NewKind { selected };
-                Action::None
-            }
-        },
-        Overlay::NewName { kind, mut value } => match key.code {
-            KeyCode::Esc => Action::None,
-            KeyCode::Backspace => {
-                value.pop();
-                app.overlay = Overlay::NewName { kind, value };
-                Action::None
-            }
-            KeyCode::Char(character)
-                if printable(key.modifiers)
-                    && (character.is_ascii_alphanumeric() || character == '-')
-                    && value.len() < 80 =>
-            {
-                value.push(character.to_ascii_lowercase());
-                app.overlay = Overlay::NewName { kind, value };
-                Action::None
-            }
-            KeyCode::Enter if valid_session_name(&value) => {
-                Action::CreateSession { kind, name: value }
-            }
-            KeyCode::Enter => {
-                app.status =
-                    Some("Name must contain 3–80 lowercase letters, numbers or hyphens".into());
-                app.overlay = Overlay::NewName { kind, value };
-                Action::None
-            }
-            _ => {
-                app.overlay = Overlay::NewName { kind, value };
-                Action::None
-            }
-        },
+            app.overlay = Overlay::Palette { query, selected };
+            Action::None
+        }
+        Overlay::Launcher(state) => handle_launcher_key(app, state, key, compact),
+        Overlay::Settings(state) => handle_settings_key(app, state, key),
         Overlay::NewAgentConversation {
             agent_id,
             runtime_prefix,
@@ -1067,9 +1711,13 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
             mut selected,
             mut value,
             mut fresh,
+            back,
         } => match key.code {
             KeyCode::Esc => {
                 app.preferences.custom_colors = original;
+                if let Some(state) = back {
+                    app.overlay = Overlay::Settings(state);
+                }
                 Action::None
             }
             KeyCode::Up | KeyCode::Down => {
@@ -1081,6 +1729,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                         selected,
                         value,
                         fresh,
+                        back,
                     };
                     return Action::None;
                 };
@@ -1099,6 +1748,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                     selected,
                     value,
                     fresh,
+                    back,
                 };
                 Action::None
             }
@@ -1115,6 +1765,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                     selected,
                     value,
                     fresh,
+                    back,
                 };
                 Action::None
             }
@@ -1139,6 +1790,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                     selected,
                     value,
                     fresh,
+                    back,
                 };
                 Action::None
             }
@@ -1151,6 +1803,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                         selected,
                         value,
                         fresh,
+                        back,
                     };
                     return Action::None;
                 };
@@ -1158,6 +1811,10 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                 app.preferences.custom_colors = working;
                 app.theme = Theme::Custom;
                 app.commit_theme();
+                if let Some(mut state) = back {
+                    state.original = app.preferences.clone();
+                    app.overlay = Overlay::Settings(state);
+                }
                 Action::PersistPreferences
             }
             _ => {
@@ -1167,6 +1824,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, compact: bool) -> Action {
                     selected,
                     value,
                     fresh,
+                    back,
                 };
                 Action::None
             }
@@ -1182,7 +1840,8 @@ fn execute_palette(app: &mut App, command: PaletteCommand) -> Action {
             app.open_library();
             Action::None
         }
-        PaletteCommand::OpenSettings(section) => open_settings(app, section),
+        PaletteCommand::Health => open_settings(app, SettingsRow::Agents, true),
+        PaletteCommand::Setting(row) => open_settings(app, row, false),
         PaletteCommand::Keys => {
             app.overlay = Overlay::KeySheet { scroll: 0 };
             Action::None
@@ -1194,9 +1853,11 @@ fn execute_palette(app: &mut App, command: PaletteCommand) -> Action {
         PaletteCommand::OpenSession => {
             open_conversation_target(app, app.current_session().map(SessionTarget::from))
         }
-        PaletteCommand::NewSession => {
-            // `session_origin` was recorded when the palette opened.
-            app.overlay = Overlay::NewKind { selected: 0 };
+        PaletteCommand::NewSession => open_launcher(app),
+        PaletteCommand::LaunchWith(kind) => {
+            let mut state = app.new_launcher();
+            launcher_pick(app, &mut state, kind.index(), true);
+            app.overlay = Overlay::Launcher(Box::new(state));
             Action::None
         }
         PaletteCommand::TogglePreview => toggle_preview(app),
@@ -1218,6 +1879,38 @@ fn execute_palette(app: &mut App, command: PaletteCommand) -> Action {
             app.overlay = Overlay::ConfirmQuit;
             Action::None
         }
+        PaletteCommand::Session(id) => {
+            if app.view != View::Sessions {
+                app.set_view(View::Sessions);
+            }
+            app.query.clear();
+            let index = app.filtered_sessions().position(|item| item.id == id);
+            if let Some(index) = index {
+                app.select_index(index);
+            }
+            open_conversation_target(app, app.current_session().map(SessionTarget::from))
+        }
+        PaletteCommand::Project(id) => {
+            app.set_view(View::Projects);
+            let index = app.filtered_objects().position(|item| item.id == id);
+            if let Some(index) = index {
+                app.select_index(index);
+            }
+            Action::None
+        }
+        PaletteCommand::Library(view, key) => {
+            app.set_view(view);
+            if let Some(index) = app.visible_keys().iter().position(|item| *item == key) {
+                app.select_index(index);
+            }
+            Action::None
+        }
+        PaletteCommand::Archive => set_view(app, View::Archive),
+        PaletteCommand::RestoreArchived => restore_selected(app),
+        PaletteCommand::CopyText(text) => {
+            app.status = Some(format!("Copied {text}"));
+            Action::Copy { text }
+        }
     }
 }
 
@@ -1233,16 +1926,6 @@ fn kind_for_letter(letter: char) -> Option<SessionKind> {
 
 fn set_view(app: &mut App, view: View) -> Action {
     app.set_view(view);
-    Action::None
-}
-
-fn open_settings(app: &mut App, section: SettingsSection) -> Action {
-    app.set_view(View::Settings);
-    app.settings_section = SettingsSection::ALL
-        .iter()
-        .position(|candidate| *candidate == section)
-        .unwrap_or_default();
-    app.focus = Focus::List;
     Action::None
 }
 
@@ -1268,69 +1951,9 @@ fn toggle_session_order(app: &mut App) -> Action {
     Action::PersistPreferences
 }
 
-fn activate_settings(app: &mut App) -> Action {
-    match app.settings_section() {
-        SettingsSection::Appearance => {
-            app.commit_theme();
-            Action::PersistPreferences
-        }
-        SettingsSection::Providers => {
-            app.current_provider()
-                .map_or(Action::None, |provider| Action::InstallProvider {
-                    id: provider.id.clone(),
-                })
-        }
-        SettingsSection::Sessions => change_sessions_row(app),
-        SettingsSection::Runtime => Action::Refresh,
-        SettingsSection::System => Action::Refresh,
-        SettingsSection::Help => Action::None,
-        SettingsSection::About => Action::None,
-    }
-}
-
-/// Changes the focused row of Settings › Sessions. Every row holds two
-/// values, so ⏎, space, ← and → all flip it.
-fn change_sessions_row(app: &mut App) -> Action {
-    match app.sessions_row {
-        0 => toggle_preview(app),
-        1 => toggle_session_order(app),
-        _ => toggle_hide_list(app),
-    }
-}
-
-fn settings_left(app: &mut App) -> Action {
-    match app.settings_section() {
-        SettingsSection::Sessions => change_sessions_row(app),
-        SettingsSection::Appearance => {
-            app.preview_previous_theme();
-            Action::None
-        }
-        SettingsSection::Providers => {
-            app.select_previous_provider();
-            Action::None
-        }
-        _ => Action::None,
-    }
-}
-
-fn settings_right(app: &mut App) -> Action {
-    match app.settings_section() {
-        SettingsSection::Sessions => change_sessions_row(app),
-        SettingsSection::Appearance => {
-            app.preview_next_theme();
-            Action::None
-        }
-        SettingsSection::Providers => {
-            app.select_next_provider();
-            Action::None
-        }
-        _ => Action::None,
-    }
-}
-
 /// Copies the theme on screen into Custom and opens the editor, so tuning
 /// starts from a palette the user already likes.
-fn customize_current_theme(app: &mut App) -> Action {
+fn customize_current_theme(app: &mut App, back: Option<Box<SettingsState>>) -> Action {
     let base = app
         .theme
         .base_palette(app.preferences.custom_colors, app.terminal);
@@ -1346,6 +1969,9 @@ fn customize_current_theme(app: &mut App) -> Action {
     let Some(seed) = seed else {
         app.status =
             Some("This terminal did not report its colors; pick a fixed theme to customize".into());
+        if let Some(state) = back {
+            app.overlay = Overlay::Settings(state);
+        }
         return Action::None;
     };
     let original = app.preferences.custom_colors;
@@ -1357,11 +1983,12 @@ fn customize_current_theme(app: &mut App) -> Action {
         selected: 0,
         value: seed.get(0).hex(),
         fresh: true,
+        back,
     };
     Action::None
 }
 
-fn open_custom_theme_editor(app: &mut App) -> Action {
+pub fn open_custom_theme_editor(app: &mut App, back: Option<Box<SettingsState>>) -> Action {
     let colors = app.preferences.custom_colors;
     app.overlay = Overlay::CustomTheme {
         original: colors,
@@ -1369,6 +1996,7 @@ fn open_custom_theme_editor(app: &mut App) -> Action {
         selected: 0,
         value: colors.get(0).hex(),
         fresh: true,
+        back,
     };
     Action::None
 }
@@ -1386,7 +2014,9 @@ fn printable(modifiers: KeyModifiers) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{AgentRecord, OsPackage, ProviderRecord, RegistrySnapshot, RuntimeRecord};
+    use crate::data::{
+        AgentRecord, LibrarySnapshot, OsPackage, ProviderRecord, RegistrySnapshot, RuntimeRecord,
+    };
     use crate::theme::Preferences;
 
     fn app() -> App {
@@ -1400,6 +2030,7 @@ mod tests {
     fn add_session(app: &mut App) {
         app.set_snapshot(RegistrySnapshot {
             runtimes: vec![RuntimeRecord {
+                archived_at: None,
                 id: "runtime-moon".into(),
                 name: "moon".into(),
                 title: None,
@@ -1425,7 +2056,8 @@ mod tests {
     }
 
     fn add_os_agent(app: &mut App) {
-        app.set_snapshot(RegistrySnapshot {
+        let read_at = app.now();
+        app.set_library(LibrarySnapshot {
             agents: vec![AgentRecord {
                 id: "research-agent".into(),
                 name: "Research Agent".into(),
@@ -1460,8 +2092,50 @@ mod tests {
                 assignments: vec!["profile:operator".into()],
                 available: true,
             }],
-            ..RegistrySnapshot::default()
+            read_at,
+            ..LibrarySnapshot::default()
         });
+    }
+
+    fn project(name: &str, path: &str) -> crate::data::ControlObject {
+        crate::data::ControlObject {
+            id: format!("project-{name}"),
+            environment: "mission".into(),
+            kind: "project".into(),
+            slug: name.into(),
+            name: name.into(),
+            parent_id: None,
+            status: "active".into(),
+            path: Some(path.into()),
+            metadata: serde_json::json!({}),
+            created_at: 0.0,
+            updated_at: 0.0,
+        }
+    }
+
+    fn launcher(app: &App) -> &LauncherState {
+        match &app.overlay {
+            Overlay::Launcher(state) => state,
+            other => panic!("the launcher is not open: {other:?}"),
+        }
+    }
+
+    fn settings(app: &App) -> &SettingsState {
+        match &app.overlay {
+            Overlay::Settings(state) => state,
+            other => panic!("Settings is not open: {other:?}"),
+        }
+    }
+
+    fn mcp(name: &str, status: &str) -> crate::data::CapabilityRecord {
+        crate::data::CapabilityRecord {
+            name: name.into(),
+            sources: vec!["Claude".into()],
+            transport: "stdio".into(),
+            status: status.into(),
+            toolkits: Vec::new(),
+            configs: Vec::new(),
+        }
     }
 
     #[test]
@@ -1474,13 +2148,34 @@ mod tests {
             ('5', View::Mcp),
             ('6', View::Skills),
             ('7', View::Rules),
-            ('8', View::Settings),
         ];
         for (character, view) in cases {
             let mut app = app();
             app.focus = Focus::List;
             handle_key(&mut app, key(KeyCode::Char(character)), true);
             assert_eq!(app.view, view);
+        }
+    }
+
+    #[test]
+    fn comma_8_and_s_open_the_settings_overlay() {
+        for view in [View::Sessions, View::Projects, View::Mcp, View::Archive] {
+            for opener in [',', '8'] {
+                let mut app = app();
+                app.set_view(view);
+                handle_key(&mut app, key(KeyCode::Char(opener)), true);
+                assert_eq!(app.view, view, "Settings is an overlay over {view:?}");
+                assert_eq!(settings(&app).row, SettingsRow::Theme, "{opener}");
+                assert!(app.settings_open());
+            }
+            let mut app = app();
+            app.set_view(view);
+            handle_key(&mut app, key(KeyCode::Char('s')), true);
+            assert_eq!(settings(&app).row, SettingsRow::Agents);
+            assert_eq!(settings(&app).scroll, u16::MAX, "s lands on Health");
+            // `,` closes it again.
+            handle_key(&mut app, key(KeyCode::Char(',')), true);
+            assert!(!app.overlay.is_open());
         }
     }
 
@@ -1521,11 +2216,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_theme_editor_live_previews_and_persists_rgb_colors() {
+    fn custom_editor_returns_to_the_settings_overlay() {
         let mut app = app();
-        app.set_view(View::Settings);
-        app.settings_section = 0;
-        app.focus = Focus::Detail;
+        open_settings(&mut app, SettingsRow::Theme, false);
         app.theme = Theme::Custom;
 
         assert_eq!(
@@ -1533,11 +2226,9 @@ mod tests {
             Action::None
         );
         assert!(matches!(app.overlay, Overlay::CustomTheme { .. }));
+        assert!(app.settings_open(), "the editor keeps the host metrics");
         for character in "#112233".chars() {
-            assert_eq!(
-                handle_key(&mut app, key(KeyCode::Char(character)), true),
-                Action::None
-            );
+            handle_key(&mut app, key(KeyCode::Char(character)), true);
         }
         assert_eq!(
             app.preferences.custom_colors.background,
@@ -1548,7 +2239,16 @@ mod tests {
             Action::PersistPreferences
         );
         assert_eq!(app.preferences.theme, Theme::Custom);
-        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(settings(&app).row, SettingsRow::Theme, "Enter goes back");
+
+        handle_key(&mut app, key(KeyCode::Char('e')), true);
+        handle_key(&mut app, key(KeyCode::Char('#')), true);
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(settings(&app).row, SettingsRow::Theme, "Esc goes back");
+        assert_eq!(
+            app.preferences.custom_colors.background,
+            RgbColor(0x11, 0x22, 0x33)
+        );
     }
 
     #[test]
@@ -1574,12 +2274,12 @@ mod tests {
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
             true,
         );
-        for character in "settings".chars() {
+        for character in "health".chars() {
             handle_key(&mut app, key(KeyCode::Char(character)), true);
         }
+        assert_eq!(app.view, View::Sessions, "h never switches views");
         handle_key(&mut app, key(KeyCode::Enter), true);
-        assert_eq!(app.view, View::Settings);
-        assert!(!app.overlay.is_open());
+        assert_eq!(settings(&app).scroll, u16::MAX);
     }
 
     #[test]
@@ -1588,85 +2288,212 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Char('/')), true);
         assert_eq!(handle_paste(&mut app, "operator\n-control"), Action::None);
         assert_eq!(app.query, "operator-control");
-
-        app.overlay = Overlay::NewName {
-            kind: SessionKind::Shell,
-            value: String::new(),
-        };
-        handle_paste(&mut app, "Fast SESSION ! 42");
-        assert_eq!(
-            app.overlay,
-            Overlay::NewName {
-                kind: SessionKind::Shell,
-                value: "fastsession42".into(),
-            }
-        );
     }
 
     #[test]
-    fn new_session_flow_returns_a_validated_side_effect() {
+    fn launcher_paste_keeps_each_field_filter() {
         let mut app = app();
         handle_key(&mut app, key(KeyCode::Char('n')), true);
-        handle_key(&mut app, key(KeyCode::Down), true);
-        handle_key(&mut app, key(KeyCode::Enter), true);
-        for character in "Moon-1 !".chars() {
-            handle_key(&mut app, key(KeyCode::Char(character)), true);
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.field = LauncherField::Name;
+            state.name.clear();
         }
+        handle_paste(&mut app, "Fast SESSION ! 42");
+        assert_eq!(launcher(&app).name, "fastsession42");
+        assert!(launcher(&app).name_edited);
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.field = LauncherField::Prompt;
+        }
+        handle_paste(&mut app, "line one\nline two");
+        assert_eq!(launcher(&app).prompt, "line one\nline two");
+    }
+
+    #[test]
+    fn n_enter_enter_repeats_the_last_agent_with_a_free_name() {
+        let mut app = app();
+        app.home = "/home/a".into();
+        app.preferences.last_agent = Some("codex".into());
+        add_session(&mut app);
+        handle_key(&mut app, key(KeyCode::Char('n')), true);
+        assert_eq!(launcher(&app).session_kind(), SessionKind::Codex);
+        assert_eq!(launcher(&app).field, LauncherField::Agent);
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(launcher(&app).field, LauncherField::Name);
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Enter), true),
             Action::CreateSession {
                 kind: SessionKind::Codex,
-                name: "moon-1".into()
+                name: "work".into(),
+                folder: "/work".into(),
+                project: None,
+                prompt: None,
             }
         );
     }
 
     #[test]
-    fn invalid_new_session_name_keeps_the_dialog_open_with_feedback() {
+    fn launcher_fields_cycle_with_tab_and_folder_arrows_cycle_candidates() {
         let mut app = app();
-        app.overlay = Overlay::NewName {
-            kind: SessionKind::Hermes,
-            value: "ab".into(),
+        app.home = "/home/a".into();
+        app.set_snapshot(RegistrySnapshot {
+            objects: vec![
+                project("alpha", "/home/a/alpha"),
+                project("beta", "/home/a/beta"),
+            ],
+            ..RegistrySnapshot::default()
+        });
+        handle_key(&mut app, key(KeyCode::Char('n')), true);
+        let order = [
+            LauncherField::Folder,
+            LauncherField::Name,
+            LauncherField::Prompt,
+            LauncherField::Agent,
+        ];
+        for field in order {
+            handle_key(&mut app, key(KeyCode::Tab), true);
+            assert_eq!(launcher(&app).field, field);
+        }
+        handle_key(&mut app, key(KeyCode::BackTab), true);
+        assert_eq!(launcher(&app).field, LauncherField::Prompt);
+        handle_key(&mut app, key(KeyCode::Tab), true);
+        handle_key(&mut app, key(KeyCode::Tab), true);
+        assert_eq!(launcher(&app).field, LauncherField::Folder);
+        let folder = |app: &App| launcher(app).chosen_folder("/home/a").unwrap().path;
+        assert_eq!(folder(&app), "/home/a/alpha");
+        assert_eq!(launcher(&app).name, "alpha");
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(folder(&app), "/home/a/beta");
+        assert_eq!(launcher(&app).name, "beta", "the suggestion follows");
+        handle_key(&mut app, key(KeyCode::Right), true);
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(folder(&app), "/home/a", "no wrap past home");
+        handle_key(&mut app, key(KeyCode::Left), true);
+        assert_eq!(folder(&app), "/home/a/beta");
+        // A typed path no candidate matches is used as is.
+        for character in "~/x".chars() {
+            handle_key(&mut app, key(KeyCode::Char(character)), true);
+        }
+        assert!(launcher(&app).custom_folder("/home/a"));
+        assert_eq!(folder(&app), "/home/a/x");
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        let Action::CreateSession {
+            folder, project, ..
+        } = handle_key(&mut app, key(KeyCode::Enter), true)
+        else {
+            panic!("⏎ on Name creates");
         };
+        assert_eq!(folder, "/home/a/x");
+        assert_eq!(project, None);
+    }
 
+    #[test]
+    fn invalid_launcher_name_keeps_the_overlay_open() {
+        let mut app = app();
+        app.home = "/home/a".into();
+        add_session(&mut app);
+        handle_key(&mut app, key(KeyCode::Char('n')), true);
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.field = LauncherField::Name;
+            state.name = "ab".into();
+            state.name_edited = true;
+        }
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Enter), true),
             Action::None
         );
+        assert_eq!(launcher(&app).name, "ab");
+        assert_eq!(launcher(&app).error.as_deref(), Some(NAME_RULE));
+        // A name already used is refused the same way.
+        if let Overlay::Launcher(state) = &mut app.overlay {
+            state.name = "moon".into();
+        }
         assert_eq!(
-            app.overlay,
-            Overlay::NewName {
-                kind: SessionKind::Hermes,
-                value: "ab".into(),
-            }
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::None
         );
         assert!(
-            app.status
+            launcher(&app)
+                .error
                 .as_deref()
-                .is_some_and(|status| status.contains("3–80"))
+                .is_some_and(|error| error.contains("already used"))
         );
+        // Typing clears the error.
+        handle_key(&mut app, key(KeyCode::Char('x')), true);
+        assert_eq!(launcher(&app).error, None);
     }
 
     #[test]
-    fn settings_theme_is_live_then_cancelled_or_committed() {
+    fn settings_rows_change_live_save_on_enter_and_revert_on_esc() {
+        for row in SettingsRow::ALL {
+            if row == SettingsRow::Agents {
+                continue;
+            }
+            let mut app = app();
+            let preferences = app.preferences.clone();
+            let theme = app.theme;
+            open_settings(&mut app, row, false);
+            handle_key(&mut app, key(KeyCode::Right), true);
+            if app.preferences == preferences && app.theme == theme {
+                handle_key(&mut app, key(KeyCode::Left), true);
+            }
+            assert!(
+                app.preferences != preferences || app.theme != theme,
+                "{row:?} changes live"
+            );
+            assert!(app.settings_unsaved(settings(&app)));
+            assert_eq!(handle_key(&mut app, key(KeyCode::Esc), true), Action::None);
+            assert!(!app.overlay.is_open());
+            assert_eq!(app.preferences, preferences, "{row:?} reverts");
+            assert_eq!(app.theme, theme, "{row:?} reverts");
+        }
+        // ⏎ saves and keeps the overlay open; Esc then has nothing to revert.
         let mut app = app();
-        app.set_view(View::Settings);
-        app.focus = Focus::Detail;
-        let initial = app.theme;
-        handle_key(&mut app, key(KeyCode::Down), true);
-        assert_ne!(app.theme, initial);
-        handle_key(&mut app, key(KeyCode::Esc), true);
-        assert_eq!(app.theme, initial);
-        handle_key(&mut app, key(KeyCode::Down), true);
+        open_settings(&mut app, SettingsRow::Theme, false);
+        handle_key(&mut app, key(KeyCode::Right), true);
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Enter), true),
             Action::PersistPreferences
         );
         assert_eq!(app.committed_theme, app.theme);
+        assert_eq!(app.preferences.theme, app.theme);
+        assert!(!app.settings_unsaved(settings(&app)));
+        let saved = app.theme;
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.theme, saved);
+        // ↑↓ move between rows.
+        open_settings(&mut app, SettingsRow::Theme, false);
+        handle_key(&mut app, key(KeyCode::Down), true);
+        assert_eq!(settings(&app).row, SettingsRow::Rows);
+        handle_key(&mut app, key(KeyCode::Up), true);
+        assert_eq!(settings(&app).row, SettingsRow::Theme);
     }
 
     #[test]
-    fn settings_enter_requests_setup_for_the_selected_provider() {
+    fn saved_midnight_is_a_fifth_theme_choice_and_survives_a_save() {
+        let preferences = Preferences {
+            theme: Theme::Midnight,
+            ..Preferences::default()
+        };
+        let mut app = App::new(preferences);
+        let choices = app.settings_choices(SettingsRow::Theme);
+        assert_eq!(choices.len(), 5, "{choices:?}");
+        assert_eq!(choices[4], "Midnight");
+        open_settings(&mut app, SettingsRow::Theme, false);
+        assert_eq!(app.settings_value(settings(&app), SettingsRow::Theme), 4);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Enter), true),
+            Action::PersistPreferences
+        );
+        assert_eq!(app.preferences.theme, Theme::Midnight);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tui.conf");
+        app.preferences.save_to(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("theme=midnight"), "{written}");
+    }
+
+    #[test]
+    fn settings_agents_enter_sets_up_only_installable_agents() {
         let mut app = app();
         app.set_snapshot(RegistrySnapshot {
             providers: vec![ProviderRecord {
@@ -1678,15 +2505,34 @@ mod tests {
             }],
             ..RegistrySnapshot::default()
         });
-        app.set_view(View::Settings);
-        app.settings_section = 1;
-        app.focus = Focus::Detail;
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Enter), true),
-            Action::InstallProvider {
-                id: "claude".into()
+        for (index, kind) in SessionKind::ALL.iter().enumerate() {
+            open_settings(&mut app, SettingsRow::Agents, false);
+            if let Overlay::Settings(state) = &mut app.overlay {
+                state.agent = index;
             }
-        );
+            app.status = None;
+            let action = handle_key(&mut app, key(KeyCode::Enter), true);
+            match kind {
+                SessionKind::Shell | SessionKind::Unlock => {
+                    assert_eq!(action, Action::None, "{kind:?}");
+                    assert!(app.status.is_some(), "{kind:?} explains itself");
+                }
+                _ => assert_eq!(
+                    action,
+                    Action::InstallProvider {
+                        id: kind.pref_key().into()
+                    },
+                    "{kind:?}"
+                ),
+            }
+        }
+        // ←→ on Agents move the chip.
+        open_settings(&mut app, SettingsRow::Agents, false);
+        if let Overlay::Settings(state) = &mut app.overlay {
+            state.agent = 0;
+        }
+        handle_key(&mut app, key(KeyCode::Right), true);
+        assert_eq!(settings(&app).agent, 1);
     }
 
     #[test]
@@ -1715,18 +2561,19 @@ mod tests {
         assert_eq!(app.view, View::Agents);
         assert_eq!(app.overlay, Overlay::None);
 
-        app.overlay = Overlay::NewKind { selected: 0 };
+        app.set_view(View::Sessions);
+        handle_key_for_layout(&mut app, key(KeyCode::Char('n')), true, true);
+        let before = launcher(&app).kind;
         handle_key_for_layout(&mut app, key(KeyCode::Char('2')), true, true);
-        assert_eq!(app.overlay, Overlay::NewKind { selected: 0 });
-        handle_key_for_layout(&mut app, key(KeyCode::Down), true, true);
-        handle_key_for_layout(&mut app, key(KeyCode::Enter), true, true);
         assert_eq!(
-            app.overlay,
-            Overlay::NewName {
-                kind: SessionKind::Codex,
-                value: String::new(),
-            }
+            launcher(&app).kind,
+            before,
+            "digits never pick when compact"
         );
+        assert_eq!(launcher(&app).field, LauncherField::Agent);
+        handle_key_for_layout(&mut app, key(KeyCode::Char('x')), true, true);
+        assert_eq!(launcher(&app).session_kind(), SessionKind::Codex);
+        assert_eq!(launcher(&app).field, LauncherField::Name);
     }
 
     #[test]
@@ -1891,15 +2738,11 @@ mod tests {
         assert_eq!(app.view, View::Agents);
         assert_eq!(app.focus, Focus::List);
 
-        // In the Settings content they change the value instead; in the
-        // Settings list they leave Settings for the neighbouring view.
-        app.set_view(View::Settings);
-        app.focus = Focus::Detail;
+        // In the Settings overlay they change the value instead.
+        open_settings(&mut app, SettingsRow::Theme, false);
         handle_key(&mut app, key(KeyCode::Right), true);
-        assert_eq!(app.view, View::Settings);
-        app.focus = Focus::List;
-        handle_key(&mut app, key(KeyCode::Right), true);
-        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.view, View::Agents);
+        assert!(app.settings_open());
     }
 
     #[test]
@@ -1933,6 +2776,7 @@ mod tests {
 
         app.overlay = Overlay::None;
         app.snapshot.runtimes.push(RuntimeRecord {
+            archived_at: None,
             id: "runtime-weekly".into(),
             name: "operator-research-agent-weekly".into(),
             title: None,
@@ -1967,78 +2811,6 @@ mod tests {
             Action::EnterTerminal
         );
         assert_eq!(app.view, View::Sessions);
-    }
-
-    #[test]
-    fn settings_sessions_arrows_persist_the_list_order() {
-        let mut app = app();
-        app.set_view(View::Settings);
-        app.settings_section = 2;
-        app.focus = Focus::Detail;
-        assert_eq!(app.settings_section(), SettingsSection::Sessions);
-        // ↑↓ move the row cursor: Live preview, List order, While typing.
-        assert_eq!(app.sessions_row, 0);
-        assert_eq!(handle_key(&mut app, key(KeyCode::Down), true), Action::None);
-        assert_eq!(app.sessions_row, 1);
-        // ←→ and h l change the focused row: the list order.
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Right), true),
-            Action::PersistPreferences
-        );
-        assert_eq!(
-            app.preferences.session_order,
-            crate::theme::SessionOrder::Activity
-        );
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Char('h')), true),
-            Action::PersistPreferences
-        );
-        assert_eq!(
-            app.preferences.session_order,
-            crate::theme::SessionOrder::Created
-        );
-        // Enter on the first row toggles the live preview, not the order.
-        handle_key(&mut app, key(KeyCode::Up), true);
-        assert_eq!(app.sessions_row, 0);
-        let preview = app.preferences.split_preview;
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Enter), true),
-            Action::PersistPreferences
-        );
-        assert_ne!(app.preferences.split_preview, preview);
-        assert_eq!(
-            app.preferences.session_order,
-            crate::theme::SessionOrder::Created
-        );
-    }
-
-    #[test]
-    fn settings_sessions_while_typing_row_toggles_with_enter_or_space() {
-        let mut app = app();
-        app.set_view(View::Settings);
-        app.settings_section = 2;
-        app.focus = Focus::Detail;
-        handle_key(&mut app, key(KeyCode::Down), true);
-        handle_key(&mut app, key(KeyCode::Down), true);
-        handle_key(&mut app, key(KeyCode::Down), true);
-        assert_eq!(app.sessions_row, 2, "the cursor stops on the last row");
-        assert!(!app.preferences.hide_list_while_typing);
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Enter), true),
-            Action::PersistPreferences
-        );
-        assert!(app.preferences.hide_list_while_typing);
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Char(' ')), true),
-            Action::PersistPreferences
-        );
-        assert!(!app.preferences.hide_list_while_typing);
-        // The other rows did not move.
-        assert!(app.preferences.split_preview);
-        assert_eq!(
-            app.preferences.session_order,
-            crate::theme::SessionOrder::Created
-        );
     }
 
     #[test]
@@ -2089,10 +2861,9 @@ mod tests {
     #[test]
     fn appearance_can_customize_the_theme_on_screen_and_cycle_color_depth() {
         let mut app = app();
-        app.set_view(View::Settings);
-        app.settings_section = 0;
-        app.focus = Focus::Detail;
         app.theme = Theme::ClaudeDark;
+        app.committed_theme = Theme::ClaudeDark;
+        open_settings(&mut app, SettingsRow::Theme, false);
 
         assert_eq!(
             handle_key(&mut app, key(KeyCode::Char('c')), true),
@@ -2105,13 +2876,14 @@ mod tests {
             Theme::ClaudeDark.palette().accent
         );
 
-        app.overlay = Overlay::None;
+        open_settings(&mut app, SettingsRow::Theme, false);
         let before = app.preferences.color_mode;
+        handle_key(&mut app, key(KeyCode::Char('d')), true);
+        assert_ne!(app.preferences.color_mode, before, "d changes live");
         assert_eq!(
-            handle_key(&mut app, key(KeyCode::Char('d')), true),
+            handle_key(&mut app, key(KeyCode::Enter), true),
             Action::PersistPreferences
         );
-        assert_ne!(app.preferences.color_mode, before);
     }
 
     #[test]
@@ -2137,23 +2909,25 @@ mod tests {
         );
     }
     #[test]
-    fn launcher_digits_and_letters_pick_the_same_kinds() {
+    fn launcher_letters_and_digits_pick_the_same_kinds_and_move_to_name() {
         for (index, expected) in SessionKind::ALL.iter().enumerate() {
             let digit = char::from(b'1' + index as u8);
             for choice in [digit, LAUNCHER_LETTERS[index]] {
                 let mut app = app();
-                app.overlay = Overlay::NewKind { selected: 0 };
+                handle_key(&mut app, key(KeyCode::Char('n')), true);
                 handle_key(&mut app, key(KeyCode::Char(choice)), true);
-                assert_eq!(
-                    app.overlay,
-                    Overlay::NewName {
-                        kind: *expected,
-                        value: String::new(),
-                    },
-                    "{choice}"
-                );
+                assert_eq!(launcher(&app).session_kind(), *expected, "{choice}");
+                assert_eq!(launcher(&app).field, LauncherField::Name, "{choice}");
             }
         }
+        // On the Name field letters type.
+        let mut app = app();
+        handle_key(&mut app, key(KeyCode::Char('n')), true);
+        handle_key(&mut app, key(KeyCode::Char('h')), true);
+        let name = launcher(&app).name.clone();
+        handle_key(&mut app, key(KeyCode::Char('c')), true);
+        assert_eq!(launcher(&app).session_kind(), SessionKind::Hermes);
+        assert_eq!(launcher(&app).name, format!("{name}c"));
     }
 
     #[test]
@@ -2166,7 +2940,6 @@ mod tests {
             ('5', View::Mcp),
             ('6', View::Skills),
             ('7', View::Rules),
-            ('8', View::Settings),
         ];
         for compact in [false, true] {
             for (character, view) in cases {
@@ -2215,32 +2988,29 @@ mod tests {
             app.preferences.hide_list_while_typing,
         );
         assert_eq!(listing.list.width, 49, "the list stays in LIST mode");
-        // Settings › Sessions toggles it back.
-        app.set_view(View::Settings);
-        app.settings_section = 2;
-        app.focus = Focus::Detail;
+        // Settings toggles it back live; ⏎ saves.
+        open_settings(&mut app, SettingsRow::WhileTyping, false);
+        handle_key(&mut app, key(KeyCode::Char('z')), true);
+        assert!(!app.preferences.hide_list_while_typing);
         assert_eq!(
-            handle_key(&mut app, key(KeyCode::Char('z')), true),
+            handle_key(&mut app, key(KeyCode::Enter), true),
             Action::PersistPreferences
         );
-        assert!(!app.preferences.hide_list_while_typing);
     }
 
     #[test]
     fn r_is_title_everywhere_and_f5_is_the_only_rescan() {
-        for view in [View::Projects, View::Agents, View::Mcp, View::Settings] {
+        for view in [View::Projects, View::Agents, View::Mcp] {
             let mut app = app();
             app.set_view(view);
             assert_eq!(
                 handle_key(&mut app, key(KeyCode::Char('r')), true),
                 Action::None
             );
-            if view != View::Settings {
-                assert_eq!(
-                    app.status.as_deref(),
-                    Some("r sets a session title · F5 rescans")
-                );
-            }
+            assert_eq!(
+                app.status.as_deref(),
+                Some("r sets a session title · F5 rescans")
+            );
         }
         for view in [
             View::Sessions,
@@ -2250,7 +3020,6 @@ mod tests {
             View::Mcp,
             View::Skills,
             View::Rules,
-            View::Settings,
         ] {
             let mut app = app();
             app.set_view(view);
@@ -2266,8 +3035,7 @@ mod tests {
         for letter in ['c', 'C'] {
             let mut app = app();
             app.theme = Theme::AgentikDark;
-            app.set_view(View::Settings);
-            app.focus = Focus::Detail;
+            open_settings(&mut app, SettingsRow::Theme, false);
             handle_key(&mut app, key(KeyCode::Char(letter)), true);
             assert!(
                 matches!(app.overlay, Overlay::CustomTheme { .. }),
@@ -2276,9 +3044,8 @@ mod tests {
         }
         for letter in ['e', 'E'] {
             let mut app = app();
-            app.set_view(View::Settings);
+            open_settings(&mut app, SettingsRow::Theme, false);
             app.theme = Theme::Custom;
-            app.focus = Focus::Detail;
             handle_key(&mut app, key(KeyCode::Char(letter)), true);
             assert!(
                 matches!(app.overlay, Overlay::CustomTheme { .. }),
@@ -2287,13 +3054,9 @@ mod tests {
         }
         for letter in ['d', 'D'] {
             let mut app = app();
-            app.set_view(View::Settings);
-            app.focus = Focus::Detail;
+            open_settings(&mut app, SettingsRow::Theme, false);
             let before = app.preferences.color_mode;
-            assert_eq!(
-                handle_key(&mut app, key(KeyCode::Char(letter)), true),
-                Action::PersistPreferences
-            );
+            handle_key(&mut app, key(KeyCode::Char(letter)), true);
             assert_ne!(app.preferences.color_mode, before, "{letter}");
         }
     }
@@ -2344,44 +3107,19 @@ mod tests {
     }
 
     #[test]
-    fn settings_runtime_no_longer_changes_the_cadence() {
-        let mut app = app();
-        app.set_view(View::Settings);
-        app.settings_section = 3;
-        app.focus = Focus::Detail;
-        let initial = app.preferences.refresh_ms;
-        assert_eq!(handle_key(&mut app, key(KeyCode::Down), true), Action::None);
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Right), true),
-            Action::None
-        );
-        assert_eq!(app.preferences.refresh_ms, initial);
-        assert_eq!(
-            handle_key(&mut app, key(KeyCode::Enter), true),
-            Action::Refresh
-        );
-    }
-
-    #[test]
     fn settings_esc_reverts_a_preview_then_closes() {
         let mut app = app();
         app.set_view(View::Projects);
         handle_key(&mut app, key(KeyCode::Char(',')), true);
-        assert_eq!(app.view, View::Settings);
-        app.focus = Focus::Detail;
+        assert!(app.settings_open());
         let committed = app.committed_theme;
-        handle_key(&mut app, key(KeyCode::Down), true);
+        handle_key(&mut app, key(KeyCode::Right), true);
         assert_ne!(app.theme, committed);
         handle_key(&mut app, key(KeyCode::Esc), true);
         assert_eq!(app.theme, committed);
-        assert_eq!(app.view, View::Settings);
-        handle_key(&mut app, key(KeyCode::Esc), true);
         assert_eq!(app.view, View::Projects);
-        // From the section list Esc closes at once.
-        handle_key(&mut app, key(KeyCode::Char(',')), true);
-        app.focus = Focus::List;
-        handle_key(&mut app, key(KeyCode::Esc), true);
-        assert_eq!(app.view, View::Projects);
+        assert!(!app.overlay.is_open());
+        assert_eq!(app.status.as_deref(), Some("Settings reverted"));
     }
 
     #[test]
@@ -2444,17 +3182,36 @@ mod tests {
         let mut app = app();
         add_session(&mut app);
         let items = palette_items(&app, "");
-        let hint = |label: &str| items.iter().find(|item| item.label == label).unwrap().hint;
+        let hint = |label: &str| {
+            items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap()
+                .hint
+                .clone()
+        };
         assert_eq!(hint("Set title…"), "r");
         assert_eq!(hint("Rescan"), "F5");
         assert_eq!(hint("Keys"), "?");
+        // Themes are not listed for an empty query; "theme" lists them all.
+        assert!(items.iter().all(|item| item.group != "Themes"));
+        let themes = palette_items(&app, "theme");
         assert_eq!(
-            items.iter().filter(|item| item.group == "Theme").count(),
+            themes.iter().filter(|item| item.group == "Themes").count(),
             Theme::ALL.len()
         );
-        // A theme entry previews and commits like Enter in Appearance.
+        // A theme entry commits like ⏎ in Settings.
+        let query = "agentik light";
+        let selected = palette_selectable(&palette_items(&app, query))
+            .iter()
+            .position(|item| item.label == "Theme: Agentik Light")
+            .unwrap();
+        app.overlay = Overlay::Palette {
+            query: query.into(),
+            selected,
+        };
         assert_eq!(
-            run_palette(&mut app, "Theme: Agentik Light"),
+            handle_key(&mut app, key(KeyCode::Enter), true),
             Action::PersistPreferences
         );
         assert_eq!(app.committed_theme, Theme::AgentikLight);
@@ -2464,6 +3221,7 @@ mod tests {
     /// outside input.rs (typing, mouse).
     fn context_app(ctx: u16) -> Option<App> {
         let mut app = app();
+        app.home = "/home/test".into();
         add_two_sessions(&mut app);
         app.theme = Theme::AgentikDark;
         app.committed_theme = Theme::AgentikDark;
@@ -2471,15 +3229,22 @@ mod tests {
             keymap::SESSIONS => {}
             keymap::PROJECTS => app.set_view(View::Projects),
             keymap::LIBRARY => app.set_view(View::Mcp),
+            keymap::ARCHIVE => {
+                let mut rows = app.snapshot.runtimes.clone();
+                for row in &mut rows {
+                    row.live = false;
+                    row.archived_at = Some(1.0);
+                    row.name = format!("old-{}", row.name);
+                }
+                app.set_archived(rows);
+                app.set_view(View::Archive);
+            }
             keymap::SETTINGS => {
-                app.set_view(View::Settings);
-                app.focus = Focus::Detail;
+                open_settings(&mut app, SettingsRow::Theme, false);
             }
-            keymap::SETTINGS_NAV => {
-                app.set_view(View::Settings);
-                app.focus = Focus::List;
+            keymap::LAUNCHER => {
+                open_launcher(&mut app);
             }
-            keymap::PICKER => app.overlay = Overlay::NewKind { selected: 0 },
             keymap::PALETTE => {
                 app.overlay = Overlay::Palette {
                     query: String::new(),
@@ -2508,6 +3273,7 @@ mod tests {
                     selected: 0,
                     value: colors.get(0).hex(),
                     fresh: true,
+                    back: None,
                 };
             }
             _ => return None,
@@ -2523,15 +3289,6 @@ mod tests {
         second.name = "sun".into();
         second.created_at = 0.5;
         snapshot.runtimes.push(second);
-        snapshot.mcp_servers = (0..3)
-            .map(|index| crate::data::CapabilityRecord {
-                name: format!("server-{index}"),
-                sources: Vec::new(),
-                transport: "stdio".into(),
-                status: "configured".into(),
-                toolkits: Vec::new(),
-            })
-            .collect();
         snapshot.providers = vec![crate::data::ProviderRecord {
             id: "codex".into(),
             name: "Codex".into(),
@@ -2540,6 +3297,13 @@ mod tests {
             command: "codex".into(),
         }];
         app.set_snapshot(snapshot);
+        app.set_library(LibrarySnapshot {
+            mcp_servers: (0..3)
+                .map(|index| mcp(&format!("server-{index}"), "configured"))
+                .collect(),
+            read_at: app.now(),
+            ..LibrarySnapshot::default()
+        });
     }
 
     #[test]
@@ -2549,9 +3313,9 @@ mod tests {
             keymap::SESSIONS,
             keymap::PROJECTS,
             keymap::LIBRARY,
+            keymap::ARCHIVE,
             keymap::SETTINGS,
-            keymap::SETTINGS_NAV,
-            keymap::PICKER,
+            keymap::LAUNCHER,
             keymap::PALETTE,
             keymap::SEARCH,
             keymap::CONFIRM,
@@ -2560,6 +3324,7 @@ mod tests {
             keymap::EDITOR,
         ];
         let mut checked = 0;
+        let mut seen = std::collections::HashSet::new();
         for binding in keymap::KEYMAP {
             for ctx in contexts
                 .iter()
@@ -2573,20 +3338,25 @@ mod tests {
                     if binding.cmd == Cmd::ThemeEdit {
                         app.theme = Theme::Custom;
                     }
-                    if ctx == keymap::SETTINGS {
-                        // The first section the binding acts in.
-                        app.settings_section = SettingsSection::ALL
-                            .iter()
-                            .position(|section| keymap::in_settings_section(binding.cmd, *section))
-                            .unwrap_or_default();
+                    if ctx == keymap::SETTINGS && binding.cmd == Cmd::Install {
+                        open_settings(&mut app, SettingsRow::Agents, false);
                     }
-                    let before_scroll = app.detail_scroll;
-                    if binding.cmd == Cmd::Back && ctx & keymap::LIST != 0 {
+                    if ctx == keymap::SETTINGS && binding.cmd == Cmd::HideList {
+                        open_settings(&mut app, SettingsRow::WhileTyping, false);
+                    }
+                    if ctx == keymap::LAUNCHER
+                        && let Overlay::Launcher(state) = &mut app.overlay
+                    {
+                        state.field = match binding.cmd {
+                            Cmd::FolderPick => LauncherField::Folder,
+                            _ => LauncherField::Agent,
+                        };
+                    }
+                    if binding.cmd == Cmd::Back && ctx & keymap::CONTROL != 0 {
                         app.query = "moon".into();
                     }
                     let before_view = app.view;
                     let before_selected = app.selected;
-                    let before_section = app.settings_section;
                     let before_theme = app.theme;
                     let before_overlay = app.overlay.clone();
                     let before_split = app.preferences.split_preview;
@@ -2597,26 +3367,38 @@ mod tests {
                         action = handle_key(&mut app, *key, true);
                     }
                     let label = format!("{:?} {:?} ctx {ctx}", binding.cmd, binding.keys);
+                    let settings_row = match &app.overlay {
+                        Overlay::Settings(state) => Some((state.row, state.scroll)),
+                        _ => None,
+                    };
+                    let launcher = match &app.overlay {
+                        Overlay::Launcher(state) => Some(state.as_ref().clone()),
+                        _ => None,
+                    };
                     let ok = match binding.cmd {
                         Cmd::Open if ctx == keymap::SESSIONS => action == Action::EnterTerminal,
+                        Cmd::Open if ctx == keymap::PROJECTS => {
+                            app.focus == Focus::Detail || app.view == View::Sessions
+                        }
                         Cmd::Open => app.focus == Focus::Detail,
                         Cmd::NextSection => app.view == View::Skills,
-                        Cmd::Select if ctx == keymap::SETTINGS => app.theme != before_theme,
-                        Cmd::Select if ctx == keymap::SETTINGS_NAV => {
-                            app.settings_section != before_section
+                        Cmd::Select if ctx == keymap::SETTINGS => {
+                            settings_row.is_some_and(|(row, _)| row == SettingsRow::Rows)
                         }
                         Cmd::Select if ctx == keymap::PALETTE || ctx == keymap::EDITOR => {
                             app.overlay != before_overlay
                         }
-                        Cmd::Select | Cmd::PickAgent if ctx & keymap::LIST != 0 => {
+                        Cmd::Select if ctx & keymap::CONTROL != 0 => {
                             app.selected != before_selected || app.visible_len() < 2
                         }
-                        Cmd::Scroll if ctx == keymap::SETTINGS => {
-                            app.detail_scroll != before_scroll
+                        Cmd::PickAgent => launcher.is_some() && app.overlay != before_overlay,
+                        Cmd::FolderPick => launcher.is_some_and(|state| state.folder == 1),
+                        Cmd::Field => {
+                            launcher.is_some_and(|state| state.field == LauncherField::Folder)
                         }
-                        Cmd::PickAgent | Cmd::Scroll => app.overlay != before_overlay,
+                        Cmd::Scroll => app.overlay != before_overlay,
                         Cmd::Install => matches!(action, Action::InstallProvider { .. }),
-                        Cmd::New => matches!(app.overlay, Overlay::NewKind { .. }),
+                        Cmd::New => matches!(app.overlay, Overlay::Launcher(_)),
                         Cmd::Title => matches!(app.overlay, Overlay::TitleSession { .. }),
                         Cmd::AutoTitle => matches!(action, Action::AutoTitle { .. }),
                         Cmd::RenameId => matches!(app.overlay, Overlay::RenameSession { .. }),
@@ -2632,12 +3414,15 @@ mod tests {
                         Cmd::ViewLibrary => app.view.is_library(),
                         Cmd::ViewSection => app.view.is_library() && app.view != View::Agents,
                         Cmd::PrevNextView => app.view != before_view,
-                        Cmd::Settings => app.view == View::Settings,
-                        Cmd::Health => {
-                            app.view == View::Settings
-                                && app.settings_section() == SettingsSection::System
+                        Cmd::Settings => {
+                            settings_row.is_some_and(|(row, _)| row == SettingsRow::Theme)
                         }
-                        Cmd::Back if ctx & keymap::ANY_SETTINGS != 0 => app.view != View::Settings,
+                        Cmd::Health => settings_row.is_some_and(|(_, scroll)| scroll == u16::MAX),
+                        Cmd::Archive if ctx == keymap::ARCHIVE => app.view == View::Sessions,
+                        Cmd::Archive => app.view == View::Archive,
+                        Cmd::Copy => matches!(action, Action::Copy { .. }),
+                        Cmd::Restore => matches!(action, Action::RestoreSession { .. }),
+                        Cmd::Back if ctx == keymap::SETTINGS => app.overlay == Overlay::None,
                         Cmd::Back => app.query.is_empty(),
                         Cmd::Reload => action == Action::Reload,
                         Cmd::Quit => action == Action::Quit,
@@ -2652,10 +3437,421 @@ mod tests {
                         _ => true,
                     };
                     assert!(ok, "{label}: action {action:?}, overlay {:?}", app.overlay);
+                    seen.insert(format!("{:?}", binding.cmd));
                     checked += 1;
                 }
             }
         }
-        assert!(checked > 60, "only {checked} bindings checked");
+        // Every step-2 command is driven at least once.
+        for cmd in [
+            "Archive",
+            "Copy",
+            "Restore",
+            "Field",
+            "FolderPick",
+            "Health",
+            "Settings",
+        ] {
+            assert!(seen.contains(cmd), "{cmd} was never driven");
+        }
+        assert!(checked > 70, "only {checked} bindings checked");
+    }
+
+    #[test]
+    fn busy_rows_refuse_a_second_action() {
+        let mut app = app();
+        add_session(&mut app);
+        app.busy.insert("moon".into(), "closing");
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('r'),
+            KeyCode::Char('a'),
+            KeyCode::Char('R'),
+            KeyCode::Enter,
+        ] {
+            app.status = None;
+            app.overlay = Overlay::None;
+            assert_eq!(
+                handle_key(&mut app, key(code), true),
+                Action::None,
+                "{code:?}"
+            );
+            assert_eq!(app.overlay, Overlay::None, "{code:?}");
+            assert_eq!(
+                app.status.as_deref(),
+                Some("moon is still closing"),
+                "{code:?}"
+            );
+        }
+        assert_eq!(run_palette(&mut app, "Set title…"), Action::None);
+        assert_eq!(app.status.as_deref(), Some("moon is still closing"));
+        // A launch placeholder is busy until the real row lands.
+        let mut app = super::tests::app();
+        app.add_launch_placeholder(SessionKind::Shell, "fresh", "/work", None);
+        assert_eq!(app.selected_session_name(), Some("fresh"));
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('x')), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some("fresh is still starting"));
+    }
+
+    fn archived_app() -> App {
+        let mut app = app();
+        add_two_sessions(&mut app);
+        let mut first = app.snapshot.runtimes[0].clone();
+        first.id = "runtime-old".into();
+        first.name = "old".into();
+        first.rmux_session = "mission-old-claude".into();
+        first.native_session = Some("abc".into());
+        first.live = false;
+        first.archived_at = Some(10.0);
+        let mut second = first.clone();
+        second.id = "runtime-older".into();
+        second.name = "older".into();
+        second.rmux_session = "mission-older".into();
+        second.native_session = None;
+        app.snapshot.archived_count = 2;
+        app.set_archived(vec![first, second]);
+        app
+    }
+
+    #[test]
+    fn capital_a_toggles_the_archive_and_esc_leaves_it() {
+        let mut app = archived_app();
+        app.select_index(1);
+        let selected = app.selected_session_name().map(str::to_owned);
+        handle_key(&mut app, key(KeyCode::Char('A')), true);
+        assert_eq!(app.view, View::Archive);
+        handle_key(&mut app, key(KeyCode::Char('A')), true);
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected_session_name().map(str::to_owned), selected);
+        // Esc clears a filter first, then leaves.
+        handle_key(&mut app, key(KeyCode::Char('A')), true);
+        app.query = "old".into();
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.view, View::Archive);
+        assert!(app.query.is_empty());
+        handle_key(&mut app, key(KeyCode::Esc), true);
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected_session_name().map(str::to_owned), selected);
+    }
+
+    #[test]
+    fn archive_refuses_actions_that_need_a_live_row() {
+        let mut app = archived_app();
+        app.set_view(View::Archive);
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('x')), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some("Already archived"));
+        for letter in ['r', 'a', 'R'] {
+            app.status = None;
+            assert_eq!(
+                handle_key(&mut app, key(KeyCode::Char(letter)), true),
+                Action::None
+            );
+            assert_eq!(
+                app.status.as_deref(),
+                Some("Restore the session first (⏎)"),
+                "{letter}"
+            );
+            assert_eq!(app.overlay, Overlay::None);
+        }
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('y')), true),
+            Action::Copy {
+                text: "mission-old-claude".into()
+            }
+        );
+        let Action::RestoreSession { target } = handle_key(&mut app, key(KeyCode::Enter), true)
+        else {
+            panic!("⏎ restores");
+        };
+        assert_eq!(target.name, "old");
+        assert_eq!(target.id, "runtime-old");
+    }
+
+    #[test]
+    fn y_copies_the_selected_library_name() {
+        let mut app = app();
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('3')), true),
+            Action::None
+        );
+        assert_eq!(
+            handle_key(&mut app, key(KeyCode::Char('y')), true),
+            Action::None
+        );
+        assert_eq!(app.status.as_deref(), Some("Nothing selected"));
+        add_os_agent(&mut app);
+        let mut library = app.library.clone().unwrap();
+        library.mcp_servers = vec![mcp("dashlane", "configured")];
+        library.skills = vec![crate::data::SkillEntry {
+            name: "triage".into(),
+            sources: Vec::new(),
+            description: None,
+        }];
+        library.rules = vec![crate::data::RuleRecord {
+            id: "no-force-push".into(),
+            title: "No force push".into(),
+            content: String::new(),
+            providers: Vec::new(),
+            enabled: true,
+            source: String::new(),
+        }];
+        app.set_library(library);
+        for (view, text) in [
+            (View::Agents, "research-agent"),
+            (View::Os, "research-os@1.0.0"),
+            (View::Mcp, "dashlane"),
+            (View::Skills, "triage"),
+            (View::Rules, "no-force-push"),
+        ] {
+            app.set_view(view);
+            for focus in [Focus::List, Focus::Detail] {
+                app.focus = focus;
+                assert_eq!(
+                    handle_key(&mut app, key(KeyCode::Char('y')), true),
+                    Action::Copy { text: text.into() },
+                    "{view:?}"
+                );
+                assert_eq!(app.status, Some(format!("Copied {text}")));
+            }
+        }
+    }
+
+    #[test]
+    fn projects_enter_goes_to_the_live_session() {
+        let mut app = app();
+        add_session(&mut app);
+        let mut snapshot = app.snapshot.clone();
+        snapshot.objects = vec![project("work", "/work"), project("idle", "/idle")];
+        app.set_snapshot(snapshot);
+        app.set_view(View::Projects);
+        let index = app
+            .filtered_objects()
+            .position(|object| object.name == "work")
+            .unwrap();
+        app.select_index(index);
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(app.view, View::Sessions);
+        assert_eq!(app.selected_session_name(), Some("moon"));
+        // No live session there: the detail, and a hint to start one.
+        app.set_view(View::Projects);
+        let index = app
+            .filtered_objects()
+            .position(|object| object.name == "idle")
+            .unwrap();
+        app.select_index(index);
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(app.view, View::Projects);
+        assert_eq!(app.focus, Focus::Detail);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("No live session in idle · n starts one")
+        );
+    }
+
+    #[test]
+    fn palette_empty_query_never_invents_a_needs_you_group() {
+        let mut app = app();
+        add_session(&mut app);
+        let items = palette_items(&app, "");
+        assert!(items.iter().all(|item| item.group != "Needs you"));
+        assert!(items[0].group.starts_with("This session · "));
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[0].status = "waiting".into();
+        app.set_snapshot(snapshot);
+        let items = palette_items(&app, "");
+        assert_eq!(items[0].group, "Needs you");
+    }
+
+    #[test]
+    fn palette_searches_sessions_projects_library_settings_and_themes() {
+        let mut app = app();
+        add_session(&mut app);
+        let mut snapshot = app.snapshot.clone();
+        snapshot.objects = vec![project("moon-site", "/moon-site")];
+        app.set_snapshot(snapshot);
+        app.set_library(LibrarySnapshot {
+            mcp_servers: (0..10)
+                .map(|index| mcp(&format!("moon-{index}"), "configured"))
+                .collect(),
+            read_at: app.now(),
+            ..LibrarySnapshot::default()
+        });
+        let items = palette_items(&app, "moon");
+        let mut groups: Vec<&str> = Vec::new();
+        for item in items.iter() {
+            if groups.last() != Some(&item.group.as_str()) {
+                groups.push(&item.group);
+            }
+        }
+        let position = |group: &str| groups.iter().position(|seen| *seen == group);
+        assert!(position("Sessions") < position("Projects"), "{groups:?}");
+        assert!(position("Projects") < position("Library"), "{groups:?}");
+        let library: Vec<_> = items
+            .iter()
+            .filter(|item| item.group == "Library")
+            .collect();
+        assert_eq!(library.len(), 7, "six rows and a more note");
+        assert!(library[6].command.is_none());
+        assert!(library[6].label.starts_with("4 more"));
+        // Settings rows and themes answer their own words.
+        let items = palette_items(&app, "theme");
+        assert!(items.iter().any(|item| item.group == "Settings"));
+        assert!(items.iter().any(|item| item.group == "Themes"));
+        // The Library is read before it can be searched.
+        app.library = None;
+        let items = palette_items(&app, "moon");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.group == "Library" && item.command.is_none())
+        );
+    }
+
+    #[test]
+    fn palette_session_entries_open_resume_or_select() {
+        let mut app = app();
+        add_two_sessions(&mut app);
+        let run = |app: &mut App, name: &str| {
+            let items = palette_items(app, name);
+            let selected = palette_selectable(&items)
+                .iter()
+                .position(|item| item.group == "Sessions")
+                .unwrap();
+            app.overlay = Overlay::Palette {
+                query: name.into(),
+                selected,
+            };
+            handle_key(app, key(KeyCode::Enter), true)
+        };
+        assert_eq!(run(&mut app, "moon"), Action::EnterTerminal);
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[1].live = false;
+        snapshot.runtimes[1].kind = "claude".into();
+        snapshot.runtimes[1].native_session = Some("abc".into());
+        app.set_snapshot(snapshot);
+        assert!(matches!(
+            run(&mut app, "sun"),
+            Action::ResumeConversation { .. }
+        ));
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[1].native_session = None;
+        snapshot.runtimes[1].kind = "shell".into();
+        app.set_snapshot(snapshot);
+        assert_eq!(run(&mut app, "sun"), Action::None);
+        assert_eq!(app.selected_session_name(), Some("sun"));
+    }
+
+    #[test]
+    fn palette_results_are_cached_per_query_and_generation() {
+        let mut app = app();
+        add_session(&mut app);
+        let first = palette_items(&app, "moon");
+        let second = palette_items(&app, "moon");
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        let other = palette_items(&app, "mo");
+        assert!(!std::rc::Rc::ptr_eq(&first, &other));
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes[0].title = Some("Moon landing".into());
+        app.set_snapshot(snapshot);
+        let third = palette_items(&app, "moon");
+        assert!(!std::rc::Rc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn a_refresh_under_the_palette_keeps_the_selected_item() {
+        let mut app = app();
+        add_two_sessions(&mut app);
+        let query = "n";
+        let items = palette_items(&app, query);
+        let selected = palette_selectable(&items)
+            .iter()
+            .position(|item| item.command == Some(PaletteCommand::Session("runtime-sun".into())))
+            .expect("sun is listed");
+        assert!(selected > 0);
+        app.overlay = Overlay::Palette {
+            query: query.into(),
+            selected,
+        };
+        settle_palette(&mut app);
+        // moon leaves while the palette is open: every index after it moves.
+        let mut snapshot = app.snapshot.clone();
+        snapshot.runtimes.retain(|runtime| runtime.name != "moon");
+        app.set_snapshot(snapshot);
+        settle_palette(&mut app);
+        let Overlay::Palette { selected, .. } = &app.overlay else {
+            panic!("open");
+        };
+        let items = palette_items(&app, query);
+        assert_eq!(
+            palette_selectable(&items)[*selected].command,
+            Some(PaletteCommand::Session("runtime-sun".into()))
+        );
+        handle_key(&mut app, key(KeyCode::Enter), true);
+        assert_eq!(app.selected_session_name(), Some("sun"));
+        // A shorter list clamps the index.
+        app.overlay = Overlay::Palette {
+            query: "zzqx-nothing".into(),
+            selected: 40,
+        };
+        settle_palette(&mut app);
+        assert!(matches!(app.overlay, Overlay::Palette { selected: 0, .. }));
+    }
+
+    #[test]
+    fn a_typed_parent_folder_is_used_as_is() {
+        let mut state = LauncherState {
+            kind: 0,
+            field: LauncherField::Folder,
+            folders: vec![
+                crate::model::FolderChoice {
+                    path: "/home/a/Projects/agk".into(),
+                    label: "~/Projects/agk".into(),
+                    project: Some("agk".into()),
+                },
+                crate::model::FolderChoice {
+                    path: "/home/a".into(),
+                    label: "~".into(),
+                    project: None,
+                },
+            ],
+            folder: 0,
+            folder_filter: String::new(),
+            folder_stepped: false,
+            name: String::new(),
+            name_edited: false,
+            prompt: String::new(),
+            error: None,
+        };
+        let chosen = |state: &LauncherState| state.chosen_folder("/home/a").unwrap().path;
+        state.folder_filter = "~/Projects".into();
+        state.settle_folder();
+        assert_eq!(chosen(&state), "/home/a/Projects");
+        assert!(state.custom_folder("/home/a"));
+        state.folder_filter = "~/Projects/".into();
+        state.settle_folder();
+        assert_eq!(chosen(&state), "/home/a/Projects");
+        // A partial word still filters the candidates.
+        state.folder_filter = "~/Proj".into();
+        state.settle_folder();
+        assert_eq!(chosen(&state), "/home/a/Projects/agk");
+        // An exact candidate path is that candidate.
+        state.folder_filter = "~".into();
+        state.settle_folder();
+        assert_eq!(chosen(&state), "/home/a");
+        state.folder_filter = "/home/a/Projects/agk".into();
+        state.settle_folder();
+        assert_eq!(chosen(&state), "/home/a/Projects/agk");
+        assert!(!state.custom_folder("/home/a"));
+        // ←→ after typing picks a candidate.
+        state.folder_filter = "~/Projects".into();
+        state.settle_folder();
+        state.step_folder(true);
+        assert_eq!(chosen(&state), "/home/a/Projects/agk");
     }
 }

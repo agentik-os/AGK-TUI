@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     data::{
-        AgentRecord, CapabilityRecord, ControlObject, OsPackage, PaneFacts, ProviderRecord,
-        RegistrySnapshot, RuleRecord, RuntimeRecord, SkillRecord,
+        AgentRecord, CapabilityRecord, ControlObject, LibrarySnapshot, OsPackage, PaneFacts,
+        RegistrySnapshot, RuleRecord, RuntimeRecord, SkillEntry, attach_agent_state,
     },
+    input::PaletteItem,
     selection::{PreviewGrid, Selection},
     system_info::FooterSnapshot,
     theme::{
-        CustomColors, Palette, Preferences, ResolvedPalette, SessionOrder, TerminalProfile, Theme,
+        ColorMode, CustomColors, Palette, Preferences, ResizePolicy, ResolvedPalette, RowLines,
+        SessionOrder, TerminalProfile, Theme,
     },
 };
 use ratatui::layout::Rect;
@@ -22,7 +24,8 @@ pub enum View {
     Mcp,
     Skills,
     Rules,
-    Settings,
+    /// Sessions `agk close` archived; hosted by the Sessions tab.
+    Archive,
 }
 
 impl View {
@@ -35,7 +38,7 @@ impl View {
         Self::Mcp,
         Self::Skills,
         Self::Rules,
-        Self::Settings,
+        Self::Archive,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -47,7 +50,7 @@ impl View {
             Self::Mcp => "MCP",
             Self::Skills => "Skills",
             Self::Rules => "Rules",
-            Self::Settings => "Settings",
+            Self::Archive => "Archive",
         }
     }
 
@@ -65,12 +68,11 @@ impl View {
         )
     }
 
-    /// The header tab this view belongs to; Settings has none.
+    /// The header tab this view belongs to.
     pub const fn top(self) -> Option<TopView> {
         match self {
-            Self::Sessions => Some(TopView::Sessions),
+            Self::Sessions | Self::Archive => Some(TopView::Sessions),
             Self::Projects => Some(TopView::Projects),
-            Self::Settings => None,
             _ => Some(TopView::Library),
         }
     }
@@ -123,44 +125,323 @@ pub fn density(width: u16, height: u16) -> Density {
     }
 }
 
-/// The rows of Settings › Sessions, in order. ↑↓ move between them; ⏎,
-/// space and ←→ change the focused one.
-pub const SESSIONS_ROWS: [&str; 3] = ["Live preview", "List order", "While typing"];
-
+/// The rows of the Settings overlay, in order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SettingsSection {
-    Appearance,
-    Providers,
-    Sessions,
-    Runtime,
-    System,
-    Help,
-    About,
+pub enum SettingsRow {
+    Theme,
+    Rows,
+    ColourDepth,
+    ListOrder,
+    Preview,
+    WhileTyping,
+    ResizeSession,
+    Agents,
 }
 
-impl SettingsSection {
-    pub const ALL: [Self; 7] = [
-        Self::Appearance,
-        Self::Providers,
-        Self::Sessions,
-        Self::Runtime,
-        Self::System,
-        Self::Help,
-        Self::About,
+impl SettingsRow {
+    pub const ALL: [Self; 8] = [
+        Self::Theme,
+        Self::Rows,
+        Self::ColourDepth,
+        Self::ListOrder,
+        Self::Preview,
+        Self::WhileTyping,
+        Self::ResizeSession,
+        Self::Agents,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
-            Self::Providers => "Providers",
-            Self::Sessions => "Sessions",
-            Self::Runtime => "Runtime",
-            Self::System => "System",
-            Self::Help => "Help",
-            Self::About => "About",
+            Self::Theme => "Theme",
+            Self::Rows => "Rows",
+            Self::ColourDepth => "Colour depth",
+            Self::ListOrder => "List order",
+            Self::Preview => "Preview",
+            Self::WhileTyping => "While typing",
+            Self::ResizeSession => "Resize session",
+            Self::Agents => "Agents",
+        }
+    }
+
+    pub const fn group(self) -> &'static str {
+        match self {
+            Self::Theme | Self::Rows | Self::ColourDepth => "Appearance",
+            Self::ListOrder | Self::Preview | Self::WhileTyping | Self::ResizeSession => "Sessions",
+            Self::Agents => "Agents",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|row| *row == self).unwrap_or(0)
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1).min(Self::ALL.len() - 1)]
+    }
+
+    pub fn previous(self) -> Self {
+        Self::ALL[self.index().saturating_sub(1)]
+    }
+}
+
+/// The Settings overlay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsState {
+    pub row: SettingsRow,
+    /// The chip on the Agents row, an index into `SessionKind::ALL`.
+    pub agent: usize,
+    /// First content line shown; `u16::MAX` asks the renderer to show the
+    /// Health group (the `s` key).
+    pub scroll: u16,
+    /// Preferences at the last save; Esc reverts to them.
+    pub original: Preferences,
+}
+
+/// The field of the launcher that has the focus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LauncherField {
+    Agent,
+    Folder,
+    Name,
+    Prompt,
+}
+
+impl LauncherField {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Agent => Self::Folder,
+            Self::Folder => Self::Name,
+            Self::Name => Self::Prompt,
+            Self::Prompt => Self::Agent,
+        }
+    }
+
+    pub const fn previous(self) -> Self {
+        match self {
+            Self::Agent => Self::Prompt,
+            Self::Folder => Self::Agent,
+            Self::Name => Self::Folder,
+            Self::Prompt => Self::Name,
         }
     }
 }
+
+/// A folder the launcher offers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderChoice {
+    /// Absolute path.
+    pub path: String,
+    /// Home-relative label.
+    pub label: String,
+    /// Project slug passed as `--project`.
+    pub project: Option<String>,
+}
+
+/// The one-step launcher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LauncherState {
+    /// Index into `SessionKind::ALL`.
+    pub kind: usize,
+    pub field: LauncherField,
+    /// Candidates, computed once on open.
+    pub folders: Vec<FolderChoice>,
+    /// Index into `folders`.
+    pub folder: usize,
+    pub folder_filter: String,
+    /// ←→ picked a candidate after the last filter edit: the selection
+    /// wins over a typed parent folder.
+    pub folder_stepped: bool,
+    pub name: String,
+    pub name_edited: bool,
+    pub prompt: String,
+    /// Last validation or agk error, shown in the tail.
+    pub error: Option<String>,
+}
+
+impl LauncherState {
+    pub fn session_kind(&self) -> SessionKind {
+        SessionKind::ALL[self.kind.min(SessionKind::ALL.len() - 1)]
+    }
+
+    /// Indices of the folders that match the typed filter.
+    pub fn matching_folders(&self) -> Vec<usize> {
+        let filter = self.folder_filter.trim().to_ascii_lowercase();
+        self.folders
+            .iter()
+            .enumerate()
+            .filter(|(_, folder)| {
+                filter.is_empty()
+                    || folder.label.to_ascii_lowercase().contains(&filter)
+                    || folder.path.to_ascii_lowercase().contains(&filter)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Keeps the selected folder among the matching ones.
+    pub fn settle_folder(&mut self) {
+        self.folder_stepped = false;
+        let matching = self.matching_folders();
+        if !matching.contains(&self.folder)
+            && let Some(first) = matching.first()
+        {
+            self.folder = *first;
+        }
+    }
+
+    /// Next or previous matching candidate, no wrap.
+    pub fn step_folder(&mut self, forwards: bool) {
+        self.folder_stepped = true;
+        let matching = self.matching_folders();
+        let Some(position) = matching.iter().position(|index| *index == self.folder) else {
+            if let Some(first) = matching.first() {
+                self.folder = *first;
+            }
+            return;
+        };
+        let next = if forwards {
+            (position + 1).min(matching.len() - 1)
+        } else {
+            position.saturating_sub(1)
+        };
+        self.folder = matching[next];
+    }
+
+    /// The typed filter as an absolute path, when it is one (`/…`, `~…`).
+    fn typed_path(&self, home: &str) -> Option<String> {
+        let filter = self.folder_filter.trim();
+        let path = match filter.strip_prefix('~') {
+            Some(rest) => format!("{home}{rest}"),
+            None if filter.starts_with('/') => filter.to_owned(),
+            None => return None,
+        };
+        let trimmed = path.trim_end_matches('/');
+        Some(if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        })
+    }
+
+    /// The selected candidate among the matching ones.
+    fn selected_candidate(&self) -> Option<&FolderChoice> {
+        let matching = self.matching_folders();
+        let index = if matching.contains(&self.folder) {
+            self.folder
+        } else {
+            *matching.first()?
+        };
+        self.folders.get(index)
+    }
+
+    /// The typed path used as is: it matches no candidate, or it names a
+    /// whole parent folder of the selected candidate (`~/Projects` while
+    /// `~/Projects/AGK-TUI` is offered) and ←→ did not pick since. A typed
+    /// path equal to a candidate is that candidate.
+    fn custom_path(&self, home: &str) -> Option<String> {
+        let path = self.typed_path(home)?;
+        if self.folders.iter().any(|folder| folder.path == path) {
+            return None;
+        }
+        match self.selected_candidate() {
+            None => Some(path),
+            Some(_) if self.folder_stepped => None,
+            Some(candidate) => {
+                let parent = if path == "/" {
+                    path.clone()
+                } else {
+                    format!("{path}/")
+                };
+                candidate.path.starts_with(&parent).then_some(path)
+            }
+        }
+    }
+
+    /// The folder a create would use. A custom typed path is used as is
+    /// (`agk new` checks it).
+    pub fn chosen_folder(&self, home: &str) -> Option<FolderChoice> {
+        if let Some(path) = self.custom_path(home) {
+            return Some(FolderChoice {
+                label: home_relative_label(&path, home),
+                path,
+                project: None,
+            });
+        }
+        if let Some(path) = self.typed_path(home)
+            && let Some(exact) = self.folders.iter().find(|folder| folder.path == path)
+        {
+            return Some(exact.clone());
+        }
+        self.selected_candidate().cloned()
+    }
+
+    /// True when the filter is a typed path used as is.
+    pub fn custom_folder(&self, home: &str) -> bool {
+        self.custom_path(home).is_some()
+    }
+}
+
+/// `~/x` for a path under `home`.
+pub fn home_relative_label(path: &str, home: &str) -> String {
+    if !home.is_empty() {
+        if path == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(home)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+/// A free session name: the base lowered to `[a-z0-9-]`, else the agent
+/// key, then `base-2` … `base-99`.
+pub fn suggest_name(base: &str, agent_key: &str, taken: &HashSet<String>) -> String {
+    let mut clean = String::new();
+    for character in base.chars() {
+        if character.is_ascii_alphanumeric() {
+            clean.push(character.to_ascii_lowercase());
+        } else if !clean.is_empty() && !clean.ends_with('-') {
+            clean.push('-');
+        }
+    }
+    let mut clean = clean.trim_matches('-').to_owned();
+    clean.truncate(70);
+    let clean = clean.trim_end_matches('-');
+    let base = if clean.len() < 3 { agent_key } else { clean };
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    (2..100)
+        .map(|index| format!("{base}-{index}"))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_default()
+}
+
+/// What a MCP row shows. AGK has no connection result, so nothing reads
+/// connected: a configured server is `not checked`.
+pub fn mcp_display(record: &CapabilityRecord) -> (StateKind, &'static str) {
+    match record.status.as_str() {
+        "disabled" => (StateKind::Ended, "disabled"),
+        "connected" => (StateKind::Other, "signed in"),
+        "setup-required" => (StateKind::Failed, "needs sign-in"),
+        _ => (StateKind::Other, "not checked"),
+    }
+}
+
+/// MCP order: needs sign-in first, then by name, disabled last.
+fn mcp_rank(record: &CapabilityRecord) -> u8 {
+    match mcp_display(record).0 {
+        StateKind::Failed => 0,
+        StateKind::Ended => 2,
+        _ => 1,
+    }
+}
+
+/// How long a Library read stays fresh when the Library is re-entered.
+pub const LIBRARY_TTL: f64 = 60.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionKind {
@@ -172,13 +453,6 @@ pub enum SessionKind {
     Shell,
     /// Hermes on the local `unlock-agent` profile (abliterated local model).
     Unlock,
-}
-
-/// The project a new session is being created in.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionOrigin {
-    pub project: String,
-    pub cwd: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -254,6 +528,28 @@ impl SessionKind {
         }
     }
 
+    /// Key in tui.conf and in the provider records. Unlike `slug`, it
+    /// tells Unlock Agent and Terminal apart.
+    pub const fn pref_key(self) -> &'static str {
+        match self {
+            Self::Hermes => "hermes",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenRouter => "openrouter",
+            Self::OpenCode => "opencode",
+            Self::Shell => "terminal",
+            Self::Unlock => "unlock",
+        }
+    }
+
+    pub fn from_pref_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.pref_key() == key)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|kind| *kind == self).unwrap_or(0)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Hermes => "Hermes",
@@ -278,13 +574,8 @@ pub enum Overlay {
         query: String,
         selected: usize,
     },
-    NewKind {
-        selected: usize,
-    },
-    NewName {
-        kind: SessionKind,
-        value: String,
-    },
+    Launcher(Box<LauncherState>),
+    Settings(Box<SettingsState>),
     NewAgentConversation {
         agent_id: String,
         runtime_prefix: String,
@@ -314,6 +605,8 @@ pub enum Overlay {
         selected: usize,
         value: String,
         fresh: bool,
+        /// The Settings overlay the editor returns to.
+        back: Option<Box<SettingsState>>,
     },
 }
 
@@ -417,10 +710,6 @@ pub struct App {
     pub preferences: Preferences,
     pub theme: Theme,
     pub committed_theme: Theme,
-    pub settings_section: usize,
-    pub provider_selected: usize,
-    /// Focused row of Settings › Sessions: see `SESSIONS_ROWS`.
-    pub sessions_row: usize,
     pub detail_scroll: u16,
     pub status: Option<String>,
     pub footer: FooterSnapshot,
@@ -444,12 +733,33 @@ pub struct App {
     pub preview_grid: Option<PreviewGrid>,
     /// What RMUX reports for each live session's primary pane.
     pub pane_facts: HashMap<String, PaneFacts>,
-    /// Set while the new-session dialog was opened from a project.
-    pub session_origin: Option<SessionOrigin>,
     /// The last Library section used; `3` and the header open it.
     pub library_view: View,
-    /// The view Settings returns to when it closes.
-    pub view_before_settings: View,
+    /// The Library, read on a background job while it is shown.
+    pub library: Option<LibrarySnapshot>,
+    pub library_loading: bool,
+    /// Archived sessions, read each time the Archive opens. `None` until
+    /// read once.
+    pub archived: Option<Vec<RuntimeRecord>>,
+    pub archive_loading: bool,
+    /// Names `agk new` refused as already registered; the launcher never
+    /// suggests them again, even before the archive is read again.
+    pub refused_names: HashSet<String>,
+    /// Placeholder rows for sessions that are starting.
+    pub launching: Vec<RuntimeRecord>,
+    /// Bumped when data the palette searches changes.
+    pub generation: u64,
+    /// Palette rows by query, view, selection and generation.
+    pub palette_cache: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<PaletteItem>>)>>,
+    /// The palette rows the selection index last referred to: query,
+    /// index and rows. A rebuild keeps the selected item, not the index.
+    pub palette_settled: Option<(String, usize, std::rc::Rc<Vec<PaletteItem>>)>,
+    /// `$HOME`, read once.
+    pub home: String,
+    /// Session names with a job running, and its pending word.
+    pub busy: HashMap<String, &'static str>,
+    /// First Settings line drawn, published by the renderer.
+    pub settings_scroll: std::cell::Cell<u16>,
     /// `RuntimeRecord.id` of the selected session. The selection follows
     /// it across refreshes, falling back to the session name.
     pub selected_id: Option<String>,
@@ -494,9 +804,6 @@ impl App {
             preferences,
             theme,
             committed_theme: theme,
-            settings_section: 0,
-            provider_selected: 0,
-            sessions_row: 0,
             detail_scroll: 0,
             status: None,
             footer: FooterSnapshot::default(),
@@ -511,9 +818,19 @@ impl App {
             selection: None,
             preview_grid: None,
             pane_facts: HashMap::new(),
-            session_origin: None,
             library_view: View::Agents,
-            view_before_settings: View::Sessions,
+            library: None,
+            library_loading: false,
+            archived: None,
+            refused_names: HashSet::new(),
+            archive_loading: false,
+            launching: Vec::new(),
+            generation: 0,
+            palette_cache: std::cell::RefCell::new(None),
+            palette_settled: None,
+            home: std::env::var("HOME").unwrap_or_default(),
+            busy: HashMap::new(),
+            settings_scroll: std::cell::Cell::new(0),
             selected_id: None,
             list_offset: std::cell::Cell::new(0),
             key_sheet_max_scroll: std::cell::Cell::new(u16::MAX),
@@ -602,27 +919,11 @@ impl App {
         self.set_view(View::LIBRARY[next]);
     }
 
-    /// Closes Settings and returns to the view it was opened from.
-    pub fn close_settings(&mut self) {
-        let back = self.view_before_settings;
-        self.set_view(if back == View::Settings {
-            View::Sessions
-        } else {
-            back
-        });
-    }
-
     pub fn set_view(&mut self, view: View) {
         if self.view == View::Sessions
             && let Some(id) = self.current_session().map(|item| item.id.clone())
         {
             self.last_session = Some(id);
-        }
-        if self.view == View::Settings && view != View::Settings {
-            self.cancel_theme_preview();
-        }
-        if view == View::Settings && self.view != View::Settings {
-            self.view_before_settings = self.view;
         }
         if view.is_library() {
             self.library_view = view;
@@ -638,7 +939,7 @@ impl App {
         self.selected = if view == View::Sessions {
             self.last_session
                 .as_deref()
-                .and_then(|id| self.snapshot.runtimes.iter().position(|item| item.id == id))
+                .and_then(|id| self.filtered_sessions().position(|item| item.id == id))
                 .unwrap_or_default()
         } else {
             0
@@ -662,17 +963,11 @@ impl App {
     }
 
     fn current_top_index(&self) -> usize {
-        let view = if self.view == View::Settings {
-            self.view_before_settings
-        } else {
-            self.view
-        };
-        let top = view.top().unwrap_or(TopView::Sessions);
+        let top = self.view.top().unwrap_or(TopView::Sessions);
         View::TABS.iter().position(|tab| *tab == top).unwrap_or(0)
     }
 
-    /// Next of the three header views, wrapping. From Settings it moves
-    /// relative to the view Settings was opened from.
+    /// Next of the three header views, wrapping.
     pub fn next_view(&mut self) {
         let index = self.current_top_index();
         self.set_top_view(View::TABS[(index + 1) % View::TABS.len()]);
@@ -696,14 +991,35 @@ impl App {
             return self.pending_marks.len() != marks;
         }
         let identity = self.current_key();
-        let selected_id = (self.view == View::Sessions)
+        let mut selected_id = (self.view == View::Sessions)
             .then(|| self.selected_id.clone())
             .flatten();
+        // A placeholder leaves as soon as its real row exists, and hands
+        // over the highlight.
+        let landed: Vec<(String, String)> = self
+            .launching
+            .iter()
+            .filter_map(|placeholder| {
+                snapshot
+                    .runtimes
+                    .iter()
+                    .find(|runtime| runtime.name == placeholder.name)
+                    .map(|runtime| (placeholder.id.clone(), runtime.id.clone()))
+            })
+            .collect();
+        for (placeholder, real) in &landed {
+            if selected_id.as_deref() == Some(placeholder.as_str()) {
+                selected_id = Some(real.clone());
+            }
+        }
+        self.launching
+            .retain(|placeholder| !landed.iter().any(|(id, _)| *id == placeholder.id));
         self.snapshot = snapshot;
         self.counts = count_states(&self.snapshot.runtimes);
-        self.provider_selected = self
-            .provider_selected
-            .min(self.snapshot.providers.len().saturating_sub(1));
+        if let Some(library) = self.library.as_mut() {
+            attach_agent_state(&mut library.agents, &self.snapshot.runtimes);
+        }
+        self.generation = self.generation.wrapping_add(1);
         let by_id = selected_id.as_deref().and_then(|id| {
             self.filtered_sessions()
                 .position(|runtime| runtime.id == id)
@@ -778,16 +1094,11 @@ impl App {
             View::Mcp => self.filtered_mcp().count(),
             View::Skills => self.filtered_skills().count(),
             View::Rules => self.filtered_rules().count(),
-            View::Settings => SettingsSection::ALL.len(),
+            View::Archive => self.filtered_archived().count(),
         }
     }
 
     pub fn select_next(&mut self) {
-        if self.view == View::Settings && self.focus == Focus::List {
-            self.settings_section =
-                (self.settings_section + 1).min(SettingsSection::ALL.len().saturating_sub(1));
-            return;
-        }
         let len = self.visible_len();
         if len > 0 {
             self.selected = (self.selected + 1).min(len - 1);
@@ -799,10 +1110,6 @@ impl App {
     }
 
     pub fn select_previous(&mut self) {
-        if self.view == View::Settings && self.focus == Focus::List {
-            self.settings_section = self.settings_section.saturating_sub(1);
-            return;
-        }
         self.selected = self.selected.saturating_sub(1);
         self.detail_scroll = 0;
         self.preview_scroll = 0;
@@ -869,8 +1176,7 @@ impl App {
     pub fn current_agent(&self) -> Option<&AgentRecord> {
         if let Some(context) = &self.agent_conversations {
             return self
-                .snapshot
-                .agents
+                .agents()
                 .iter()
                 .find(|agent| agent.id == context.agent_id);
         }
@@ -935,8 +1241,7 @@ impl App {
     pub fn current_os_agent(&self) -> Option<&AgentRecord> {
         let package = self.current_os()?;
         let versioned = format!("{}@{}", package.id, package.version);
-        self.snapshot
-            .agents
+        self.agents()
             .iter()
             .find(|agent| {
                 agent
@@ -945,7 +1250,7 @@ impl App {
                     .any(|reference| reference == &versioned || reference == &package.id)
             })
             .or_else(|| {
-                self.snapshot.agents.iter().find(|agent| {
+                self.agents().iter().find(|agent| {
                     package
                         .agents
                         .iter()
@@ -953,8 +1258,7 @@ impl App {
                 })
             })
             .or_else(|| {
-                self.snapshot
-                    .agents
+                self.agents()
                     .iter()
                     .find(|agent| agent.id == "master-os-builder")
             })
@@ -1014,8 +1318,7 @@ impl App {
 
     pub fn os_context_package(&self) -> Option<&OsPackage> {
         let reference = &self.os_conversations.as_ref()?.reference;
-        self.snapshot
-            .os_packages
+        self.os_packages()
             .iter()
             .find(|package| format!("{}@{}", package.id, package.version) == *reference)
     }
@@ -1024,7 +1327,7 @@ impl App {
         self.filtered_mcp().nth(self.selected)
     }
 
-    pub fn current_skill(&self) -> Option<&SkillRecord> {
+    pub fn current_skill(&self) -> Option<&SkillEntry> {
         self.filtered_skills().nth(self.selected)
     }
 
@@ -1032,35 +1335,428 @@ impl App {
         self.filtered_rules().nth(self.selected)
     }
 
-    pub fn current_provider(&self) -> Option<&ProviderRecord> {
-        self.snapshot.providers.get(self.provider_selected)
+    pub fn agents(&self) -> &[AgentRecord] {
+        self.library.as_ref().map_or(&[], |library| &library.agents)
     }
 
-    pub fn select_next_provider(&mut self) {
-        self.provider_selected =
-            (self.provider_selected + 1).min(self.snapshot.providers.len().saturating_sub(1));
+    pub fn os_packages(&self) -> &[OsPackage] {
+        self.library
+            .as_ref()
+            .map_or(&[], |library| &library.os_packages)
     }
 
-    pub fn select_previous_provider(&mut self) {
-        self.provider_selected = self.provider_selected.saturating_sub(1);
+    pub fn mcp_servers(&self) -> &[CapabilityRecord] {
+        self.library
+            .as_ref()
+            .map_or(&[], |library| &library.mcp_servers)
+    }
+
+    pub fn skills(&self) -> &[SkillEntry] {
+        self.library.as_ref().map_or(&[], |library| &library.skills)
+    }
+
+    pub fn rules(&self) -> &[RuleRecord] {
+        self.library.as_ref().map_or(&[], |library| &library.rules)
+    }
+
+    /// Applies a Library read: agent state attached, MCP sorted, the
+    /// selection kept by key.
+    pub fn set_library(&mut self, mut library: LibrarySnapshot) {
+        attach_agent_state(&mut library.agents, &self.snapshot.runtimes);
+        library.mcp_servers.sort_by(|left, right| {
+            mcp_rank(left)
+                .cmp(&mcp_rank(right))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let identity = self.current_key();
+        self.library = Some(library);
+        self.library_loading = false;
+        self.generation = self.generation.wrapping_add(1);
+        if self.view.is_library() {
+            self.selected = identity
+                .and_then(|key| self.visible_keys().iter().position(|item| *item == key))
+                .unwrap_or_else(|| self.selected.min(self.visible_len().saturating_sub(1)));
+        }
+    }
+
+    /// Applies an archive read.
+    pub fn set_archived(&mut self, archived: Vec<RuntimeRecord>) {
+        let identity = self.current_key();
+        self.archived = Some(archived);
+        self.archive_loading = false;
+        self.generation = self.generation.wrapping_add(1);
+        if self.view == View::Archive {
+            self.selected = identity
+                .and_then(|key| self.visible_keys().iter().position(|item| *item == key))
+                .unwrap_or_else(|| self.selected.min(self.visible_len().saturating_sub(1)));
+        }
+    }
+
+    pub fn filtered_archived(&self) -> impl Iterator<Item = &RuntimeRecord> {
+        self.archived
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|item| session_matches(&self.query, item))
+    }
+
+    pub fn current_archived(&self) -> Option<&RuntimeRecord> {
+        self.filtered_archived().nth(self.selected)
+    }
+
+    /// Adds the placeholder row of a session that is starting and selects
+    /// it.
+    pub fn add_launch_placeholder(
+        &mut self,
+        kind: SessionKind,
+        name: &str,
+        folder: &str,
+        project: Option<&str>,
+    ) {
+        let now = self.now();
+        self.launching.retain(|item| item.name != name);
+        self.launching.insert(
+            0,
+            RuntimeRecord {
+                id: format!("launch:{name}"),
+                name: name.to_owned(),
+                title: None,
+                kind: kind.pref_key().to_owned(),
+                environment: String::new(),
+                client: None,
+                project: project.map(str::to_owned),
+                mission: None,
+                native_session: None,
+                hermes_profile: kind.hermes_profile().map(str::to_owned),
+                rmux_session: name.to_owned(),
+                cwd: folder.to_owned(),
+                status: "starting".to_owned(),
+                created_at: now,
+                last_activity: now,
+                archived_at: None,
+                tokens: 0,
+                model_usage: Vec::new(),
+                managed: false,
+                live: false,
+            },
+        );
+        self.generation = self.generation.wrapping_add(1);
+        if self.view == View::Sessions {
+            self.query.clear();
+            self.selected = 0;
+            self.selected_id = Some(format!("launch:{name}"));
+            self.last_session = self.selected_id.clone();
+        }
+    }
+
+    /// Removes a placeholder after a failed create.
+    pub fn remove_launch_placeholder(&mut self, name: &str) {
+        let before = self.launching.len();
+        self.launching.retain(|item| item.name != name);
+        if self.launching.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+            self.selected = self.selected.min(self.visible_len().saturating_sub(1));
+            self.remember_current_session();
+        }
+    }
+
+    /// The pending word of a row that refuses a second action: a
+    /// placeholder, or a session with a job running.
+    pub fn busy_word(&self, name: &str) -> Option<&'static str> {
+        if self.launching.iter().any(|item| item.name == name) {
+            return Some("starting");
+        }
+        self.busy.get(name).copied()
+    }
+
+    /// True for a placeholder row.
+    pub fn is_placeholder(runtime: &RuntimeRecord) -> bool {
+        runtime.id.starts_with("launch:")
     }
 
     pub fn filtered_sessions(&self) -> impl Iterator<Item = &RuntimeRecord> {
-        self.snapshot.runtimes.iter().filter(|item| {
-            matches_query(
-                &self.query,
-                &[
-                    &item.name,
-                    item.title.as_deref().unwrap_or(""),
-                    &item.kind,
-                    &item.status,
-                    item.project.as_deref().unwrap_or(""),
-                    item.client.as_deref().unwrap_or(""),
-                    item.mission.as_deref().unwrap_or(""),
-                    &item.cwd,
-                ],
-            )
-        })
+        self.launching
+            .iter()
+            .chain(self.snapshot.runtimes.iter())
+            .filter(|item| session_matches(&self.query, item))
+    }
+
+    /// Every session name a new session must not take: live, placeholder
+    /// and archived.
+    pub fn taken_names(&self) -> HashSet<String> {
+        self.snapshot
+            .runtimes
+            .iter()
+            .chain(self.launching.iter())
+            .chain(self.archived.as_deref().unwrap_or(&[]).iter())
+            .map(|runtime| runtime.name.clone())
+            .chain(self.refused_names.iter().cloned())
+            .collect()
+    }
+
+    /// The launcher for the current context: last agent, origin folder,
+    /// suggested name.
+    pub fn new_launcher(&self) -> LauncherState {
+        let kind = self
+            .preferences
+            .last_agent
+            .as_deref()
+            .and_then(SessionKind::from_pref_key)
+            .unwrap_or(SessionKind::Claude);
+        let projects: Vec<&ControlObject> = {
+            let mut projects: Vec<&ControlObject> = self
+                .snapshot
+                .objects
+                .iter()
+                .filter(|object| {
+                    object.kind.eq_ignore_ascii_case("project")
+                        && object.path.as_deref().is_some_and(|path| !path.is_empty())
+                })
+                .collect();
+            projects.sort_by(|left, right| left.name.cmp(&right.name));
+            projects
+        };
+        let project_of = |path: &str| {
+            projects
+                .iter()
+                .find(|object| object.path.as_deref() == Some(path))
+                .map(|object| object.slug.clone())
+        };
+        let origin = if self.view == View::Projects {
+            self.current_object()
+                .filter(|object| object.kind.eq_ignore_ascii_case("project"))
+                .and_then(|object| object.path.clone())
+                .filter(|path| !path.is_empty())
+        } else if self.view == View::Sessions {
+            self.current_session()
+                .map(|runtime| runtime.cwd.clone())
+                .filter(|cwd| cwd.starts_with('/'))
+        } else {
+            None
+        };
+        let mut paths: Vec<String> = Vec::new();
+        paths.extend(origin);
+        paths.extend(projects.iter().filter_map(|object| object.path.clone()));
+        if !self.home.is_empty() {
+            paths.push(self.home.clone());
+        }
+        let mut folders: Vec<FolderChoice> = Vec::new();
+        for path in paths {
+            if folders.iter().any(|folder| folder.path == path) {
+                continue;
+            }
+            folders.push(FolderChoice {
+                label: home_relative_label(&path, &self.home),
+                project: project_of(&path),
+                path,
+            });
+        }
+        let mut state = LauncherState {
+            kind: kind.index(),
+            field: LauncherField::Agent,
+            folders,
+            folder: 0,
+            folder_filter: String::new(),
+            folder_stepped: false,
+            name: String::new(),
+            name_edited: false,
+            prompt: String::new(),
+            error: None,
+        };
+        self.refresh_launcher_name(&mut state);
+        state
+    }
+
+    /// The launcher reopened after a failed create, with every value kept
+    /// and the error in its tail (§3.7).
+    pub fn launcher_with(
+        &self,
+        kind: SessionKind,
+        name: &str,
+        folder: &str,
+        project: Option<&str>,
+        prompt: Option<&str>,
+        error: &str,
+    ) -> LauncherState {
+        let mut state = self.new_launcher();
+        state.kind = kind.index();
+        match state
+            .folders
+            .iter()
+            .position(|choice| choice.path == folder)
+        {
+            Some(index) => state.folder = index,
+            None => {
+                state.folders.insert(
+                    0,
+                    FolderChoice {
+                        path: folder.to_owned(),
+                        label: home_relative_label(folder, &self.home),
+                        project: project.map(str::to_owned),
+                    },
+                );
+                state.folder = 0;
+            }
+        }
+        state.name = name.to_owned();
+        state.name_edited = true;
+        state.prompt = prompt.unwrap_or_default().to_owned();
+        state.field = if error.contains("folder") {
+            LauncherField::Folder
+        } else {
+            LauncherField::Name
+        };
+        state.error = Some(error.to_owned());
+        state
+    }
+
+    /// Recomputes the suggested name until the user types one.
+    pub fn refresh_launcher_name(&self, state: &mut LauncherState) {
+        if state.name_edited {
+            return;
+        }
+        let base = state
+            .chosen_folder(&self.home)
+            .map(|folder| {
+                folder.project.clone().unwrap_or_else(|| {
+                    std::path::Path::new(&folder.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+            })
+            .unwrap_or_default();
+        state.name = suggest_name(&base, state.session_kind().pref_key(), &self.taken_names());
+    }
+
+    /// The choices of a Settings row, in order.
+    pub fn settings_choices(&self, row: SettingsRow) -> Vec<String> {
+        let words: &[&str] = match row {
+            SettingsRow::Theme => {
+                return self
+                    .picker_themes()
+                    .into_iter()
+                    .map(|theme| {
+                        if theme == Theme::Custom {
+                            "Custom…".to_owned()
+                        } else {
+                            theme.picker_label().to_owned()
+                        }
+                    })
+                    .collect();
+            }
+            SettingsRow::Agents => {
+                return SessionKind::ALL
+                    .iter()
+                    .map(|kind| kind.label().to_owned())
+                    .collect();
+            }
+            SettingsRow::Rows => &["Two lines", "One line"],
+            SettingsRow::ColourDepth => &["Auto", "24-bit", "256", "16"],
+            SettingsRow::ListOrder => &["Fixed", "By activity"],
+            SettingsRow::Preview => &["Beside the list", "Off"],
+            SettingsRow::WhileTyping => &["Keep the list", "Hide the list"],
+            SettingsRow::ResizeSession => &["Only while I type", "Never"],
+        };
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// Index of the current choice of a row.
+    pub fn settings_value(&self, state: &SettingsState, row: SettingsRow) -> usize {
+        let preferences = &self.preferences;
+        match row {
+            SettingsRow::Theme => self
+                .picker_themes()
+                .iter()
+                .position(|theme| *theme == self.theme)
+                .unwrap_or(0),
+            SettingsRow::Rows => usize::from(preferences.row_lines == RowLines::One),
+            SettingsRow::ColourDepth => ColorMode::ALL
+                .iter()
+                .position(|mode| *mode == preferences.color_mode)
+                .unwrap_or(0),
+            SettingsRow::ListOrder => {
+                usize::from(preferences.session_order == SessionOrder::Activity)
+            }
+            SettingsRow::Preview => usize::from(!preferences.split_preview),
+            SettingsRow::WhileTyping => usize::from(preferences.hide_list_while_typing),
+            SettingsRow::ResizeSession => {
+                usize::from(preferences.resize_session == ResizePolicy::Never)
+            }
+            SettingsRow::Agents => state.agent.min(SessionKind::ALL.len() - 1),
+        }
+    }
+
+    /// Sets a row's choice, live.
+    pub fn settings_set(&mut self, state: &mut SettingsState, row: SettingsRow, index: usize) {
+        let count = self.settings_choices(row).len();
+        if count == 0 {
+            return;
+        }
+        let index = index.min(count - 1);
+        match row {
+            SettingsRow::Theme => self.theme = self.picker_themes()[index],
+            SettingsRow::Rows => {
+                self.preferences.row_lines = if index == 1 {
+                    RowLines::One
+                } else {
+                    RowLines::Two
+                };
+            }
+            SettingsRow::ColourDepth => self.preferences.color_mode = ColorMode::ALL[index],
+            SettingsRow::ListOrder => {
+                let wanted = if index == 1 {
+                    SessionOrder::Activity
+                } else {
+                    SessionOrder::Created
+                };
+                if self.preferences.session_order != wanted {
+                    self.toggle_session_order();
+                }
+            }
+            SettingsRow::Preview => self.preferences.split_preview = index == 0,
+            SettingsRow::WhileTyping => self.preferences.hide_list_while_typing = index == 1,
+            SettingsRow::ResizeSession => {
+                self.preferences.resize_session = if index == 1 {
+                    ResizePolicy::Never
+                } else {
+                    ResizePolicy::Typing
+                };
+            }
+            SettingsRow::Agents => state.agent = index,
+        }
+    }
+
+    /// Moves a row's choice one step, no wrap.
+    pub fn settings_step(&mut self, state: &mut SettingsState, forwards: bool) {
+        let row = state.row;
+        let current = self.settings_value(state, row);
+        let next = if forwards {
+            current + 1
+        } else {
+            current.saturating_sub(1)
+        };
+        self.settings_set(state, row, next);
+    }
+
+    /// True while the overlay holds changes that are not saved.
+    pub fn settings_unsaved(&self, state: &SettingsState) -> bool {
+        self.preferences != state.original || self.theme != self.committed_theme
+    }
+
+    /// Reverts every change since the last save.
+    pub fn revert_settings(&mut self, state: &SettingsState) {
+        if self.preferences.session_order != state.original.session_order {
+            self.toggle_session_order();
+        }
+        self.preferences = state.original.clone();
+        self.theme = self.committed_theme;
+    }
+
+    /// True while the Settings overlay is open (it gates the host metrics).
+    pub fn settings_open(&self) -> bool {
+        matches!(self.overlay, Overlay::Settings(_))
+            || matches!(self.overlay, Overlay::CustomTheme { back: Some(_), .. })
     }
 
     pub fn filtered_objects(&self) -> impl Iterator<Item = &ControlObject> {
@@ -1080,7 +1776,7 @@ impl App {
     }
 
     pub fn filtered_agents(&self) -> impl Iterator<Item = &AgentRecord> {
-        self.snapshot.agents.iter().filter(|item| {
+        self.agents().iter().filter(|item| {
             matches_query(
                 &self.query,
                 &[
@@ -1095,7 +1791,7 @@ impl App {
     }
 
     pub fn filtered_os(&self) -> impl Iterator<Item = &OsPackage> {
-        self.snapshot.os_packages.iter().filter(|item| {
+        self.os_packages().iter().filter(|item| {
             matches_query(
                 &self.query,
                 &[&item.id, &item.name, &item.version, &item.description],
@@ -1104,7 +1800,7 @@ impl App {
     }
 
     pub fn filtered_mcp(&self) -> impl Iterator<Item = &CapabilityRecord> {
-        self.snapshot.mcp_servers.iter().filter(|item| {
+        self.mcp_servers().iter().filter(|item| {
             let sources = item.sources.join(" ");
             matches_query(
                 &self.query,
@@ -1113,15 +1809,27 @@ impl App {
         })
     }
 
-    pub fn filtered_skills(&self) -> impl Iterator<Item = &SkillRecord> {
-        self.snapshot
-            .skills
-            .iter()
-            .filter(|item| matches_query(&self.query, &[&item.name, &item.source, &item.status]))
+    pub fn filtered_skills(&self) -> impl Iterator<Item = &SkillEntry> {
+        self.skills().iter().filter(|item| {
+            let sources = item
+                .sources
+                .iter()
+                .map(|source| source.source.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            matches_query(
+                &self.query,
+                &[
+                    &item.name,
+                    &sources,
+                    item.description.as_deref().unwrap_or(""),
+                ],
+            )
+        })
     }
 
     pub fn filtered_rules(&self) -> impl Iterator<Item = &RuleRecord> {
-        self.snapshot.rules.iter().filter(|item| {
+        self.rules().iter().filter(|item| {
             matches_query(
                 &self.query,
                 &[
@@ -1159,11 +1867,13 @@ impl App {
                 .current_skill()
                 .map(|item| format!("skill:{}", item.name)),
             View::Rules => self.current_rule().map(|item| format!("rule:{}", item.id)),
-            _ => None,
+            View::Archive => self
+                .current_archived()
+                .map(|item| format!("archived:{}", item.id)),
         }
     }
 
-    fn visible_keys(&self) -> Vec<String> {
+    pub fn visible_keys(&self) -> Vec<String> {
         match self.view {
             View::Sessions => self
                 .filtered_sessions()
@@ -1201,7 +1911,10 @@ impl App {
                 .filtered_rules()
                 .map(|item| format!("rule:{}", item.id))
                 .collect(),
-            _ => Vec::new(),
+            View::Archive => self
+                .filtered_archived()
+                .map(|item| format!("archived:{}", item.id))
+                .collect(),
         }
     }
 
@@ -1218,31 +1931,6 @@ impl App {
             (_, _, true) => Focus::Detail,
             _ => Focus::List,
         };
-    }
-
-    pub fn settings_section(&self) -> SettingsSection {
-        SettingsSection::ALL[self.settings_section.min(SettingsSection::ALL.len() - 1)]
-    }
-
-    /// Previews the next row of the Appearance picker, wrapping.
-    pub fn preview_next_theme(&mut self) {
-        self.step_picker_theme(true);
-    }
-    pub fn preview_previous_theme(&mut self) {
-        self.step_picker_theme(false);
-    }
-
-    fn step_picker_theme(&mut self, forwards: bool) {
-        let themes = self.picker_themes();
-        let len = themes.len();
-        let index = themes.iter().position(|theme| *theme == self.theme);
-        let next = match (index, forwards) {
-            (Some(index), true) => (index + 1) % len,
-            (Some(index), false) => (index + len - 1) % len,
-            (None, true) => 0,
-            (None, false) => len - 1,
-        };
-        self.theme = themes[next];
     }
 
     /// The active theme adapted to the real terminal behind AGK.
@@ -1269,58 +1957,8 @@ impl App {
         self.status = Some(format!("Theme saved: {}", self.theme.name()));
     }
 
-    pub fn cancel_theme_preview(&mut self) {
-        self.theme = self.committed_theme;
-    }
-
-    /// The selected project, when a new session should start inside it.
-    pub fn project_origin(&self) -> Option<SessionOrigin> {
-        if self.view != View::Projects {
-            return None;
-        }
-        let object = self
-            .current_object()
-            .filter(|object| object.kind.eq_ignore_ascii_case("project"))?;
-        Some(SessionOrigin {
-            project: object.slug.clone(),
-            cwd: object.path.clone().filter(|path| !path.is_empty())?,
-        })
-    }
-
-    /// A free session name derived from the project being opened.
-    pub fn suggested_session_name(&self) -> String {
-        let Some(origin) = &self.session_origin else {
-            return String::new();
-        };
-        let mut base = String::new();
-        for character in origin.project.chars() {
-            if character.is_ascii_alphanumeric() {
-                base.push(character.to_ascii_lowercase());
-            } else if !base.is_empty() && !base.ends_with('-') {
-                base.push('-');
-            }
-        }
-        let base = base.trim_end_matches('-');
-        if base.len() < 3 {
-            return String::new();
-        }
-        let base = &base[..base.len().min(70)];
-        let taken = |name: &str| self.snapshot.runtimes.iter().any(|item| item.name == name);
-        if !taken(base) {
-            return base.to_owned();
-        }
-        (2..100)
-            .map(|index| format!("{base}-{index}"))
-            .find(|name| !taken(name))
-            .unwrap_or_default()
-    }
-
     /// Selects the visible list row `index` (clamped), as a click does.
     pub fn select_index(&mut self, index: usize) {
-        if self.view == View::Settings {
-            self.settings_section = index.min(SettingsSection::ALL.len() - 1);
-            return;
-        }
         let len = self.visible_len();
         if len == 0 {
             return;
@@ -1337,18 +1975,15 @@ impl App {
 
     pub fn select_session_by_name(&mut self, name: &str) -> bool {
         self.query.clear();
-        if self.view == View::Settings {
-            self.cancel_theme_preview();
+        if self.view == View::Sessions {
+            self.view = View::Sessions;
+        } else {
+            self.set_view(View::Sessions);
         }
-        self.view = View::Sessions;
         self.focus = Focus::List;
         self.expanded = false;
-        if let Some(index) = self
-            .snapshot
-            .runtimes
-            .iter()
-            .position(|item| item.name == name)
-        {
+        let index = self.filtered_sessions().position(|item| item.name == name);
+        if let Some(index) = index {
             self.selected = index;
             self.remember_current_session();
             true
@@ -1448,7 +2083,23 @@ fn short_hostname() -> Option<String> {
     Some(name.split('.').next().unwrap_or_default().to_owned())
 }
 
-fn matches_query(query: &str, values: &[&str]) -> bool {
+fn session_matches(query: &str, item: &RuntimeRecord) -> bool {
+    matches_query(
+        query,
+        &[
+            &item.name,
+            item.title.as_deref().unwrap_or(""),
+            &item.kind,
+            &item.status,
+            item.project.as_deref().unwrap_or(""),
+            item.client.as_deref().unwrap_or(""),
+            item.mission.as_deref().unwrap_or(""),
+            &item.cwd,
+        ],
+    )
+}
+
+pub fn matches_query(query: &str, values: &[&str]) -> bool {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return true;
@@ -1467,6 +2118,7 @@ mod tests {
 
     fn runtime(name: &str) -> RuntimeRecord {
         RuntimeRecord {
+            archived_at: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,
@@ -1555,13 +2207,21 @@ mod tests {
         app.next_view();
         assert_eq!(app.view, View::Projects);
         assert_eq!(app.focus, Focus::List);
-        app.set_view(View::Settings);
+        // A Settings theme change previews live; Esc reverts it.
         let original = app.theme;
-        app.preview_next_theme();
+        let mut state = SettingsState {
+            row: SettingsRow::Theme,
+            agent: 0,
+            scroll: 0,
+            original: app.preferences.clone(),
+        };
+        let next = app.settings_value(&state, SettingsRow::Theme) + 1;
+        app.settings_set(&mut state, SettingsRow::Theme, next);
         assert_ne!(app.theme, original);
-        app.cancel_theme_preview();
+        assert!(app.settings_unsaved(&state));
+        app.revert_settings(&state);
         assert_eq!(app.theme, original);
-        app.preview_next_theme();
+        app.settings_set(&mut state, SettingsRow::Theme, next);
         app.commit_theme();
         assert_eq!(app.preferences.theme, app.theme);
     }
@@ -1615,19 +2275,89 @@ mod tests {
     #[test]
     fn selected_os_resolves_its_explicit_profile_agent_before_fallbacks() {
         let mut app = app();
-        app.set_snapshot(RegistrySnapshot {
+        app.set_library(LibrarySnapshot {
             agents: vec![
                 agent("master-os-builder", &[]),
                 agent("mission-specialist", &["mission-os@2.1.0"]),
             ],
             os_packages: vec![os_package("mission-os", "2.1.0")],
-            ..RegistrySnapshot::default()
+            ..LibrarySnapshot::default()
         });
         app.set_view(View::Os);
 
         let owner = app.current_os_agent().expect("OS owner");
         assert_eq!(owner.id, "mission-specialist");
         assert_eq!(owner.profile.as_deref(), Some("mission-os"));
+    }
+
+    #[test]
+    fn a_launch_placeholder_hands_its_selection_to_the_real_row() {
+        for order in [SessionOrder::Created, SessionOrder::Activity] {
+            let mut app = app();
+            if app.preferences.session_order != order {
+                app.toggle_session_order();
+            }
+            let mut older = runtime("older");
+            older.created_at = 1.0;
+            older.last_activity = 50.0;
+            let mut newer = runtime("newer");
+            newer.created_at = 2.0;
+            newer.last_activity = 40.0;
+            app.set_snapshot(RegistrySnapshot {
+                runtimes: vec![older.clone(), newer.clone()],
+                ..RegistrySnapshot::default()
+            });
+            app.add_launch_placeholder(SessionKind::Claude, "fresh", "/work", None);
+            assert_eq!(app.selected_session_name(), Some("fresh"), "{order:?}");
+            assert_eq!(app.visible_len(), 3);
+            assert!(app.launching.iter().any(|row| row.name == "fresh"));
+            // The real row lands with a registry id; the highlight follows.
+            let mut fresh = runtime("fresh");
+            fresh.created_at = 0.5;
+            fresh.last_activity = 10.0;
+            app.set_snapshot(RegistrySnapshot {
+                runtimes: vec![older, newer, fresh],
+                ..RegistrySnapshot::default()
+            });
+            assert!(app.launching.is_empty(), "{order:?}");
+            assert_eq!(app.visible_len(), 3);
+            assert_eq!(app.selected_session_name(), Some("fresh"), "{order:?}");
+            assert_eq!(
+                app.current_session().map(|row| row.id.as_str()),
+                Some("runtime-fresh")
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_suggests_a_name_free_among_live_placeholder_and_archived_sessions() {
+        let taken: HashSet<String> = ["agk-tui", "agk-tui-2"]
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        assert_eq!(suggest_name("AGK-TUI", "claude", &taken), "agk-tui-3");
+        assert_eq!(suggest_name("My Project!", "claude", &taken), "my-project");
+        // Too short a folder name falls back to the agent's key.
+        assert_eq!(suggest_name("x", "codex", &taken), "codex");
+        assert_eq!(suggest_name("", "terminal", &HashSet::new()), "terminal");
+        // Taken covers live rows, placeholders and the archive.
+        let mut app = app();
+        app.set_snapshot(RegistrySnapshot {
+            runtimes: vec![runtime("live-one")],
+            ..RegistrySnapshot::default()
+        });
+        app.add_launch_placeholder(SessionKind::Shell, "starting-one", "/work", None);
+        let mut archived = runtime("archived-one");
+        archived.archived_at = Some(1.0);
+        app.set_archived(vec![archived]);
+        let taken = app.taken_names();
+        for name in ["live-one", "starting-one", "archived-one"] {
+            assert!(taken.contains(name), "{name}");
+        }
+        assert_eq!(
+            suggest_name("archived-one", "claude", &taken),
+            "archived-one-2"
+        );
     }
 }
 
@@ -1638,6 +2368,7 @@ mod session_order_tests {
 
     fn timed(name: &str, created_at: f64, last_activity: f64) -> RuntimeRecord {
         RuntimeRecord {
+            archived_at: None,
             id: format!("runtime-{name}"),
             name: name.into(),
             title: None,

@@ -103,6 +103,9 @@ pub struct RuntimeRecord {
     pub managed: bool,
     /// Current process truth supplied by RMUX, independent of stored status.
     pub live: bool,
+    /// When `agk close` archived the row; `None` for every active session.
+    #[serde(default)]
+    pub archived_at: Option<f64>,
 }
 
 impl RuntimeRecord {
@@ -213,6 +216,20 @@ pub struct CapabilityRecord {
     pub status: String,
     #[serde(default)]
     pub toolkits: Vec<CapabilityToolkitRecord>,
+    /// Where each provider declares the server: file and key only. Commands,
+    /// arguments, URLs, headers and environment never leave the config.
+    #[serde(default)]
+    pub configs: Vec<McpConfig>,
+}
+
+/// One declaration of an MCP server: `Claude`, `~/.claude.json`,
+/// `mcpServers.dashlane`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    pub source: String,
+    /// Home-relative path of the config file.
+    pub file: String,
+    pub key: String,
 }
 
 /// A redacted Composio toolkit connection summary nested under its MCP entry.
@@ -223,12 +240,31 @@ pub struct CapabilityToolkitRecord {
     pub connections: u64,
 }
 
-/// An installed skill identity.  Skill contents are intentionally not read.
+/// An installed skill, one row per name. Only the frontmatter description is
+/// read; the rest of the skill stays unread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillRecord {
+pub struct SkillEntry {
     pub name: String,
+    /// Ordered C X H S.
+    pub sources: Vec<SkillSource>,
+    pub description: Option<String>,
+}
+
+/// One folder that provides a skill.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSource {
+    /// `C` claude, `X` codex, `H` hermes, `S` shared.
+    pub letter: char,
     pub source: String,
-    pub status: String,
+    /// Path of the skill's manifest.
+    pub path: String,
+}
+
+/// A skill manifest found in one source folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillRecord {
+    name: String,
+    manifest: PathBuf,
 }
 
 /// One operator rule projected into every supported provider runtime.
@@ -279,11 +315,6 @@ pub struct ProfileRecord {
 pub struct RegistrySnapshot {
     pub runtimes: Vec<RuntimeRecord>,
     pub objects: Vec<ControlObject>,
-    pub agents: Vec<AgentRecord>,
-    pub os_packages: Vec<OsPackage>,
-    pub mcp_servers: Vec<CapabilityRecord>,
-    pub skills: Vec<SkillRecord>,
-    pub rules: Vec<RuleRecord>,
     pub providers: Vec<ProviderRecord>,
     pub profiles: Vec<ProfileRecord>,
     /// Sum of input + output tokens from unique attributed Hermes sessions.
@@ -292,6 +323,23 @@ pub struct RegistrySnapshot {
     /// sessions and ordered by most recently used model.
     pub model_usage: Vec<ModelUsageRecord>,
     pub warnings: Vec<String>,
+    /// Rows `agk close` archived; read with one COUNT on the refresh.
+    pub archived_count: usize,
+}
+
+/// The Library: catalog data read only while a Library screen or the palette
+/// needs it, never by the per-second refresh.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibrarySnapshot {
+    /// Catalog only; runtime fields are filled by `attach_agent_state`.
+    pub agents: Vec<AgentRecord>,
+    pub os_packages: Vec<OsPackage>,
+    pub mcp_servers: Vec<CapabilityRecord>,
+    pub skills: Vec<SkillEntry>,
+    pub rules: Vec<RuleRecord>,
+    pub warnings: Vec<String>,
+    /// Unix seconds.
+    pub read_at: f64,
 }
 
 /// All filesystem inputs.  Keeping them explicit makes the adapters hermetic
@@ -529,7 +577,11 @@ impl RegistryClient {
     pub fn load(&self, live_rmux_names: &[String]) -> RegistrySnapshot {
         let mut snapshot = RegistrySnapshot::default();
 
-        snapshot.runtimes = match self.load_runtimes(live_rmux_names, &mut snapshot.warnings) {
+        snapshot.runtimes = match self.load_runtimes(
+            live_rmux_names,
+            &mut snapshot.warnings,
+            &mut snapshot.archived_count,
+        ) {
             Ok(records) => records,
             Err(error) => {
                 warn(&mut snapshot.warnings, "runtime registry", error);
@@ -578,35 +630,6 @@ impl RegistryClient {
             }
         };
         merge_detected_projects(&mut snapshot.objects, self.detected_projects());
-        snapshot.agents = match self.load_agents(&snapshot.runtimes, &mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "agent catalog", error);
-                Vec::new()
-            }
-        };
-        snapshot.os_packages = match self.load_os_packages(&mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "OS registry", error);
-                Vec::new()
-            }
-        };
-        snapshot.mcp_servers = self.load_mcp_servers(&mut snapshot.warnings);
-        snapshot.skills = match self.load_skills(&mut snapshot.warnings) {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "skill inventory", error);
-                Vec::new()
-            }
-        };
-        snapshot.rules = match self.load_rules() {
-            Ok(records) => records,
-            Err(error) => {
-                warn(&mut snapshot.warnings, "rules registry", error);
-                Vec::new()
-            }
-        };
         snapshot.providers = self.load_providers();
         snapshot.profiles = match self.load_profiles() {
             Ok(records) => records,
@@ -621,10 +644,117 @@ impl RegistryClient {
         snapshot
     }
 
+    /// Read the Library: agent catalog, OS packages, MCP servers, skills and
+    /// rules. Runs on a background job only while the Library is shown.
+    pub fn load_library(&self) -> LibrarySnapshot {
+        let mut library = LibrarySnapshot {
+            read_at: std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64())
+                .unwrap_or_default(),
+            ..LibrarySnapshot::default()
+        };
+        library.agents = match self.load_agents(&[], &mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "agent catalog", error);
+                Vec::new()
+            }
+        };
+        library.os_packages = match self.load_os_packages(&mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "OS registry", error);
+                Vec::new()
+            }
+        };
+        library.mcp_servers = self.load_mcp_servers(&mut library.warnings);
+        library.skills = match self.load_skills(&mut library.warnings) {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "skill inventory", error);
+                Vec::new()
+            }
+        };
+        library.rules = match self.load_rules() {
+            Ok(records) => records,
+            Err(error) => {
+                warn(&mut library.warnings, "rules registry", error);
+                Vec::new()
+            }
+        };
+        library.warnings.sort();
+        library.warnings.dedup();
+        library
+    }
+
+    /// Archived rows (`archived_at IS NOT NULL`), newest first. A legacy
+    /// schema without `archived_at` has an empty archive.
+    pub fn load_archived(&self) -> Result<Vec<RuntimeRecord>> {
+        let Some(connection) = open_read_only(&self.paths.runtime_db)? else {
+            return Ok(Vec::new());
+        };
+        let columns = table_columns(&connection, "runtime_sessions")?;
+        if !columns.contains("archived_at") {
+            return Ok(Vec::new());
+        }
+        let optional = |name: &str| {
+            if columns.contains(name) {
+                name.to_owned()
+            } else {
+                format!("NULL AS {name}")
+            }
+        };
+        let sql = format!(
+            "SELECT id,name,type,environment,client,project,mission,{},{},rmux_session,cwd,\
+             status,created_at,last_activity,{},archived_at FROM runtime_sessions \
+             WHERE environment=?1 AND archived_at IS NOT NULL ORDER BY archived_at DESC,name",
+            optional("native_session"),
+            optional("hermes_profile"),
+            optional("title"),
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([&self.environment], |row| {
+            Ok(RuntimeRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                environment: row.get(3)?,
+                client: row.get(4)?,
+                project: row.get(5)?,
+                mission: row.get(6)?,
+                native_session: row.get(7)?,
+                hermes_profile: row.get(8)?,
+                rmux_session: row.get(9)?,
+                cwd: row.get(10)?,
+                status: row.get(11)?,
+                created_at: row.get(12)?,
+                last_activity: row.get(13)?,
+                title: row
+                    .get::<_, Option<String>>(14)?
+                    .filter(|title| !title.trim().is_empty()),
+                archived_at: row.get(15)?,
+                tokens: 0,
+                model_usage: Vec::new(),
+                managed: true,
+                live: false,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let row = row?;
+            if visible_rmux_name(&row.name) {
+                records.push(row);
+            }
+        }
+        Ok(records)
+    }
+
     fn load_runtimes(
         &self,
         live_rmux_names: &[String],
         warnings: &mut Vec<String>,
+        archived_count: &mut usize,
     ) -> Result<Vec<RuntimeRecord>> {
         let live: BTreeSet<String> = live_rmux_names
             .iter()
@@ -669,6 +799,15 @@ impl RegistryClient {
             "NULL AS title"
         };
         let archive_clause = if columns.contains("archived_at") {
+            *archived_count = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM runtime_sessions \
+                     WHERE environment=?1 AND archived_at IS NOT NULL",
+                    [&self.environment],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| usize::try_from(count).unwrap_or_default())
+                .unwrap_or_default();
             " AND archived_at IS NULL"
         } else {
             ""
@@ -730,6 +869,7 @@ impl RegistryClient {
                 model_usage: Vec::new(),
                 managed: true,
                 live: is_live,
+                archived_at: None,
             });
         }
 
@@ -870,6 +1010,7 @@ impl RegistryClient {
                     model_usage: Vec::new(),
                     managed: false,
                     live: false,
+                    archived_at: None,
                 });
             }
         }
@@ -1069,30 +1210,6 @@ impl RegistryClient {
                 continue;
             }
             let runtime_name = format!("{}-{}", self.environment, manifest.id);
-            let mut conversations = runtimes
-                .iter()
-                .filter(|record| {
-                    record.name == runtime_name
-                        || record.name.starts_with(&format!("{runtime_name}-"))
-                })
-                .collect::<Vec<_>>();
-            conversations.sort_by(|left, right| {
-                right
-                    .live
-                    .cmp(&left.live)
-                    .then_with(|| right.last_activity.total_cmp(&left.last_activity))
-            });
-            let running = conversations
-                .iter()
-                .copied()
-                // An unmanaged RMUX name must not impersonate an installed
-                // agent. Synced Hermes conversations are allowed only when
-                // they carry a canonical native_session.
-                .find(|record| record.managed || record.native_session.is_some());
-            let synced = conversations
-                .iter()
-                .filter(|record| record.native_session.is_some())
-                .count();
             agents.push(AgentRecord {
                 id: manifest.id,
                 name: manifest.name,
@@ -1112,20 +1229,13 @@ impl RegistryClient {
                     .to_string_lossy()
                     .into_owned(),
                 runtime_name,
-                runtime_id: running.map(|record| record.id.clone()),
-                status: running
-                    .map(|record| record.status.clone())
-                    .unwrap_or_else(|| {
-                        if synced > 0 {
-                            format!("{synced} synced")
-                        } else {
-                            "not-started".into()
-                        }
-                    }),
-                live: running.is_some_and(|record| record.live),
+                runtime_id: None,
+                status: "not-started".into(),
+                live: false,
             });
         }
         agents.sort_by(|left, right| left.id.cmp(&right.id));
+        attach_agent_state(&mut agents, runtimes);
         Ok(agents)
     }
 
@@ -1305,22 +1415,54 @@ impl RegistryClient {
 
     fn read_mcp_servers(&self, warnings: &mut Vec<String>) -> Vec<CapabilityRecord> {
         let mut records = BTreeMap::new();
-        for (source, result) in [
-            ("Hermes", load_hermes_mcp_servers(&self.paths.hermes_config)),
-            ("Claude", load_claude_mcp_servers(&self.paths.claude_config)),
-            ("Codex", load_codex_mcp_servers(&self.paths.codex_config)),
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let home_relative = |path: &Path| match home
+            .as_deref()
+            .and_then(|home| path.strip_prefix(home).ok())
+        {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => path.display().to_string(),
+        };
+        for (source, file, section, result) in [
+            (
+                "Hermes",
+                &self.paths.hermes_config,
+                "mcp_servers",
+                load_hermes_mcp_servers(&self.paths.hermes_config),
+            ),
+            (
+                "Claude",
+                &self.paths.claude_config,
+                "mcpServers",
+                load_claude_mcp_servers(&self.paths.claude_config),
+            ),
+            (
+                "Codex",
+                &self.paths.codex_config,
+                "mcp_servers",
+                load_codex_mcp_servers(&self.paths.codex_config),
+            ),
             (
                 "OpenCode",
+                &self.paths.opencode_config,
+                "mcp",
                 load_json_mcp_servers(&self.paths.opencode_config, "OpenCode", "mcp"),
             ),
             (
                 "OpenCode",
+                &self.paths.opencode_config_fallback,
+                "mcp",
                 load_json_mcp_servers(&self.paths.opencode_config_fallback, "OpenCode", "mcp"),
             ),
         ] {
             match result {
                 Ok(source_records) => {
-                    for record in source_records {
+                    for mut record in source_records {
+                        record.configs = vec![McpConfig {
+                            source: source.into(),
+                            file: home_relative(file),
+                            key: format!("{section}.{}", record.name),
+                        }];
                         merge_mcp_record(&mut records, record);
                     }
                 }
@@ -1355,6 +1497,7 @@ impl RegistryClient {
                             }
                             .into(),
                             toolkits,
+                            configs: Vec::new(),
                         },
                     );
                 }
@@ -1404,6 +1547,17 @@ impl RegistryClient {
                 true,
                 "opencode",
             ),
+            ("terminal", "Terminal", login_shell_exists(), true, "$SHELL"),
+            (
+                "unlock",
+                "Unlock Agent",
+                hermes,
+                self.paths
+                    .hermes_config
+                    .parent()
+                    .is_some_and(|root| root.join("profiles/unlock-agent").is_dir()),
+                "unlock-agent",
+            ),
         ]
         .into_iter()
         .map(
@@ -1446,20 +1600,36 @@ impl RegistryClient {
         Ok(records)
     }
 
-    fn load_skills(&self, warnings: &mut Vec<String>) -> Result<Vec<SkillRecord>> {
+    fn load_skills(&self, warnings: &mut Vec<String>) -> Result<Vec<SkillEntry>> {
+        // Ordered C X H S: the letters column reads the same everywhere.
         let roots = [
+            (&self.paths.claude_skills, 'C', "claude", false),
+            (&self.paths.codex_skills, 'X', "codex", true),
             // Hermes groups its skills in category folders.
-            (&self.paths.hermes_skills, "hermes", true),
-            (&self.paths.claude_skills, "claude", false),
-            (&self.paths.codex_skills, "codex", true),
-            (&self.paths.shared_skills, "shared", false),
+            (&self.paths.hermes_skills, 'H', "hermes", true),
+            (&self.paths.shared_skills, 'S', "shared", false),
         ];
-        let mut found = BTreeMap::new();
-        for (root, source, nested) in roots {
-            match scan_skill_root(root, source, nested) {
+        let mut found: BTreeMap<String, SkillEntry> = BTreeMap::new();
+        for (root, letter, source, nested) in roots {
+            match scan_skill_root(root, nested) {
                 Ok(records) => {
                     for record in records {
-                        found.insert((record.name.clone(), record.source.clone()), record);
+                        let entry =
+                            found
+                                .entry(record.name.clone())
+                                .or_insert_with(|| SkillEntry {
+                                    name: record.name.clone(),
+                                    sources: Vec::new(),
+                                    description: None,
+                                });
+                        if entry.description.is_none() {
+                            entry.description = skill_description(&record.manifest);
+                        }
+                        entry.sources.push(SkillSource {
+                            letter,
+                            source: source.into(),
+                            path: record.manifest.to_string_lossy().into_owned(),
+                        });
                     }
                 }
                 Err(error) => warnings.push(format!(
@@ -1519,6 +1689,47 @@ struct RuleDocument {
     rules: Vec<RuleRecord>,
 }
 
+/// Fill each agent's runtime fields from the current sessions: the newest
+/// managed (or synced) conversation gives `runtime_id`, `status` and `live`.
+/// Pure and in memory, so it runs on every refresh without reading the catalog.
+pub fn attach_agent_state(agents: &mut [AgentRecord], runtimes: &[RuntimeRecord]) {
+    for agent in agents {
+        let prefix = format!("{}-", agent.runtime_name);
+        let mut conversations = runtimes
+            .iter()
+            .filter(|record| record.name == agent.runtime_name || record.name.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        conversations.sort_by(|left, right| {
+            right
+                .live
+                .cmp(&left.live)
+                .then_with(|| right.last_activity.total_cmp(&left.last_activity))
+        });
+        // An unmanaged RMUX name must not impersonate an installed agent.
+        // Synced Hermes conversations are allowed only when they carry a
+        // canonical native_session.
+        let running = conversations
+            .iter()
+            .copied()
+            .find(|record| record.managed || record.native_session.is_some());
+        let synced = conversations
+            .iter()
+            .filter(|record| record.native_session.is_some())
+            .count();
+        agent.runtime_id = running.map(|record| record.id.clone());
+        agent.status = running
+            .map(|record| record.status.clone())
+            .unwrap_or_else(|| {
+                if synced > 0 {
+                    format!("{synced} synced")
+                } else {
+                    "not-started".into()
+                }
+            });
+        agent.live = running.is_some_and(|record| record.live);
+    }
+}
+
 fn executable_in_paths(paths: &[PathBuf], name: &str) -> bool {
     paths.iter().any(|directory| {
         let Ok(metadata) = fs::metadata(directory.join(name)) else {
@@ -1529,6 +1740,28 @@ fn executable_in_paths(paths: &[PathBuf], name: &str) -> bool {
         #[cfg(not(unix))]
         return metadata.is_file();
     })
+}
+
+/// True when `$SHELL` (else `/bin/zsh`, then `/bin/bash`) is an executable
+/// file: the Terminal launch target can start a login shell.
+fn login_shell_exists() -> bool {
+    let executable = |path: &Path| {
+        fs::metadata(path).is_ok_and(|meta| {
+            #[cfg(unix)]
+            {
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        })
+    };
+    env::var_os("SHELL")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/bin/zsh"), PathBuf::from("/bin/bash")])
+        .any(|path| executable(&path))
 }
 
 fn configured_env_key(path: &Path, key: &str) -> bool {
@@ -1976,6 +2209,7 @@ fn unmanaged_runtime(name: String, environment: &str) -> RuntimeRecord {
         model_usage: Vec::new(),
         managed: false,
         live: true,
+        archived_at: None,
     }
 }
 
@@ -2660,6 +2894,7 @@ fn mcp_declaration(name: &str, source: &str, transport: &str, disabled: bool) ->
         transport: transport.to_owned(),
         status: if disabled { "disabled" } else { "configured" }.into(),
         toolkits: Vec::new(),
+        configs: Vec::new(),
     }
 }
 
@@ -2686,6 +2921,11 @@ fn merge_mcp_record(
     existing
         .toolkits
         .dedup_by(|left, right| left.name == right.name);
+    for config in incoming.configs {
+        if !existing.configs.contains(&config) {
+            existing.configs.push(config);
+        }
+    }
 }
 
 fn merge_mcp_label(existing: &str, incoming: &str, mixed: &str) -> String {
@@ -2807,7 +3047,63 @@ fn yaml_value_is_configured(value: &YamlValue) -> bool {
     }
 }
 
-fn scan_skill_root(root: &Path, source: &str, nested: bool) -> Result<Vec<SkillRecord>> {
+/// The `description:` of a skill's leading frontmatter, read from the first
+/// 4 KiB only; a Hermes `DESCRIPTION.md` gives its first non-empty line.
+/// Single line, cut at 200 characters.
+pub fn skill_description(manifest: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buffer = Vec::with_capacity(4096);
+    fs::File::open(manifest)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buffer);
+    let found = if manifest
+        .file_name()
+        .is_some_and(|name| name == "DESCRIPTION.md")
+    {
+        text.lines()
+            .map(|line| line.trim().trim_start_matches('#').trim())
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    } else {
+        frontmatter_description(&text)
+    }?;
+    let single = found.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!single.is_empty()).then(|| single.chars().take(200).collect())
+}
+
+fn frontmatter_description(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut lines = lines.take_while(|line| line.trim() != "---").peekable();
+    while let Some(line) = lines.next() {
+        let Some(value) = line.strip_prefix("description:") else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value == "|" || value == ">" || value == ">-" || value == "|-" {
+            // A folded or literal block: the indented lines that follow.
+            let mut parts = Vec::new();
+            while let Some(next) = lines.peek() {
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    parts.push(next.trim().to_owned());
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            return (!parts.is_empty()).then(|| parts.join(" "));
+        }
+        return Some(value.trim_matches('"').trim_matches('\'').to_owned());
+    }
+    None
+}
+
+fn scan_skill_root(root: &Path, nested: bool) -> Result<Vec<SkillRecord>> {
     if !path_is_file_or_directory(root, false)? {
         return Ok(Vec::new());
     }
@@ -2855,8 +3151,7 @@ fn scan_skill_root(root: &Path, source: &str, nested: bool) -> Result<Vec<SkillR
         let name = name.to_string_lossy().into_owned();
         records.entry(name.clone()).or_insert_with(|| SkillRecord {
             name,
-            source: source.into(),
-            status: "installed".into(),
+            manifest: manifest.clone(),
         });
     }
     Ok(records.into_values().collect())

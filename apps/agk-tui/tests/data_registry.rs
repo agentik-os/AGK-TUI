@@ -9,6 +9,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+/// The per-second snapshot and the Library, with agent state attached as
+/// the app does.
+fn load_all(
+    client: &RegistryClient,
+    live: &[String],
+) -> (data::RegistrySnapshot, data::LibrarySnapshot) {
+    let snapshot = client.load(live);
+    let mut library = client.load_library();
+    data::attach_agent_state(&mut library.agents, &snapshot.runtimes);
+    (snapshot, library)
+}
+
 fn paths(temp: &TempDir) -> RegistryPaths {
     RegistryPaths::for_home(
         temp.path(),
@@ -35,7 +47,7 @@ fn global_rules_are_loaded_with_provider_scope_and_safe_defaults() {
         &paths.rules_config,
         "rules:\n  - id: verify-runtime\n    title: Verify runtime\n    content: Test the real flow.\n    providers: ['*']\n  - id: codex-only\n    title: Codex only\n    content: Keep Codex focused.\n    providers: [codex]\n    enabled: false\n",
     );
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     assert_eq!(snapshot.rules.len(), 2);
     assert_eq!(snapshot.rules[0].providers, vec!["*"]);
     assert!(snapshot.rules[0].enabled);
@@ -237,7 +249,7 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
         .unwrap();
     drop(research);
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let (snapshot, library) = load_all(&RegistryClient::new("operator", paths), &[]);
     let main_chat = snapshot
         .runtimes
         .iter()
@@ -267,7 +279,7 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
             .all(|runtime| runtime.native_session.as_deref() != Some("ended-chat"))
     );
 
-    let agent = snapshot
+    let agent = library
         .agents
         .iter()
         .find(|agent| agent.id == "research-agent")
@@ -282,11 +294,14 @@ fn active_profile_chats_are_resumable_in_sessions_and_agent_views() {
 fn missing_stores_are_empty_and_never_created() {
     let temp = TempDir::new().unwrap();
     let paths = paths(&temp);
-    let snapshot = RegistryClient::new("operator", paths.clone()).load(&[
-        "operator-control".into(),
-        "loose-session".into(),
-        "loose-session".into(),
-    ]);
+    let (snapshot, library) = load_all(
+        &RegistryClient::new("operator", paths.clone()),
+        &[
+            "operator-control".into(),
+            "loose-session".into(),
+            "loose-session".into(),
+        ],
+    );
 
     assert_eq!(snapshot.runtimes.len(), 2);
     assert_eq!(snapshot.runtimes[0].name, "loose-session");
@@ -294,10 +309,10 @@ fn missing_stores_are_empty_and_never_created() {
     assert!(snapshot.runtimes.iter().all(|runtime| !runtime.managed));
     assert!(snapshot.runtimes.iter().all(|runtime| runtime.live));
     assert!(snapshot.objects.is_empty());
-    assert!(snapshot.agents.is_empty());
-    assert!(snapshot.os_packages.is_empty());
-    assert!(snapshot.mcp_servers.is_empty());
-    assert!(snapshot.skills.is_empty());
+    assert!(library.agents.is_empty());
+    assert!(library.os_packages.is_empty());
+    assert!(library.mcp_servers.is_empty());
+    assert!(library.skills.is_empty());
     assert_eq!(snapshot.token_total, 0);
     assert!(snapshot.warnings.is_empty());
     assert!(!paths.runtime_db.exists());
@@ -788,10 +803,12 @@ fn agent_catalog_validates_prompts_scopes_and_runtime_status() {
     );
     drop(runtime);
 
-    let snapshot =
-        RegistryClient::new("collective", paths).load(&["collective-master-builder".into()]);
-    assert_eq!(snapshot.agents.len(), 2);
-    let builder = snapshot
+    let (_, library) = load_all(
+        &RegistryClient::new("collective", paths),
+        &["collective-master-builder".into()],
+    );
+    assert_eq!(library.agents.len(), 2);
+    let builder = library
         .agents
         .iter()
         .find(|agent| agent.id == "master-builder")
@@ -803,7 +820,7 @@ fn agent_catalog_validates_prompts_scopes_and_runtime_status() {
     assert_eq!(builder.profile.as_deref(), Some("research"));
     assert_eq!(builder.os, ["research-os@1.0.0"]);
     assert_eq!(builder.runtime_id.as_deref(), Some("RT-AGENT"));
-    let private = snapshot
+    let private = library
         .agents
         .iter()
         .find(|agent| agent.id == "private-agent")
@@ -812,13 +829,13 @@ fn agent_catalog_validates_prompts_scopes_and_runtime_status() {
     assert!(!private.live);
     assert!(!private.available);
     assert!(
-        snapshot
+        library
             .warnings
             .iter()
             .any(|warning| warning.contains("missing-prompt") && warning.contains("prompt"))
     );
     assert!(
-        snapshot
+        library
             .warnings
             .iter()
             .any(|warning| warning.contains("invalid id"))
@@ -835,12 +852,15 @@ fn unmanaged_rmux_name_does_not_impersonate_a_catalog_agent() {
     );
     write(paths.agent_catalog.join("helper/prompt.md"), "prompt");
 
-    let snapshot = RegistryClient::new("operator", paths).load(&["operator-helper-agent".into()]);
+    let (snapshot, library) = load_all(
+        &RegistryClient::new("operator", paths),
+        &["operator-helper-agent".into()],
+    );
     assert_eq!(snapshot.runtimes.len(), 1);
     assert!(!snapshot.runtimes[0].managed);
-    assert_eq!(snapshot.agents[0].status, "not-started");
-    assert!(!snapshot.agents[0].live);
-    assert_eq!(snapshot.agents[0].runtime_id, None);
+    assert_eq!(library.agents[0].status, "not-started");
+    assert!(!library.agents[0].live);
+    assert_eq!(library.agents[0].runtime_id, None);
 }
 
 #[test]
@@ -873,7 +893,7 @@ fn os_registry_preserves_manifest_fields_and_attaches_assignments() {
         "schema_version: 1\nassignments:\n  - os: mission-control@2.0.0\n    scope: environment\n    target: mission\n  - os: mission-control@2.0.0\n    scope: project\n    target: PRJ-1\n  - private-kit@1.0.0\n",
     );
 
-    let snapshot = RegistryClient::new("collective", paths).load(&[]);
+    let snapshot = RegistryClient::new("collective", paths).load_library();
     assert_eq!(snapshot.os_packages.len(), 2);
     let mission = snapshot
         .os_packages
@@ -913,7 +933,7 @@ fn malformed_os_assignments_do_not_hide_valid_installed_packages() {
     );
     write(&paths.os_assignments, "assignments: [unterminated");
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     assert_eq!(snapshot.os_packages.len(), 1);
     assert_eq!(snapshot.os_packages[0].id, "base-os");
     assert!(
@@ -944,7 +964,7 @@ fn mcp_inventory_is_redacted_and_reports_only_identity_transport_and_status() {
 "#,
     );
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     assert_eq!(snapshot.mcp_servers.len(), 3);
     assert_eq!(snapshot.mcp_servers[0].name, "local");
     assert_eq!(snapshot.mcp_servers[0].sources, vec!["Hermes"]);
@@ -961,6 +981,257 @@ fn mcp_inventory_is_redacted_and_reports_only_identity_transport_and_status() {
     assert!(!public_json.contains("secret-mcp"));
     assert!(!public_json.contains("Authorization"));
     assert!(!public_json.contains("API_KEY"));
+}
+
+#[test]
+fn mcp_records_name_their_config_without_arguments() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    write(
+        &paths.hermes_config,
+        "mcp_servers:\n  local:\n    command: [secret-mcp, --password, TOP_SECRET]\n",
+    );
+    let library = RegistryClient::new("operator", paths).load_library();
+    let local = &library.mcp_servers[0];
+    assert_eq!(local.configs.len(), 1);
+    assert_eq!(local.configs[0].source, "Hermes");
+    assert!(
+        local.configs[0].file.ends_with("config.yaml"),
+        "{:?}",
+        local.configs
+    );
+    assert_eq!(local.configs[0].key, "mcp_servers.local");
+    let json = serde_json::to_string(&local.configs).unwrap();
+    for secret in ["TOP_SECRET", "secret-mcp", "--password"] {
+        assert!(!json.contains(secret), "leaked {secret}");
+    }
+}
+
+#[test]
+fn skill_descriptions_come_from_bounded_frontmatter_only() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    write(
+        paths.claude_skills.join("framed/SKILL.md"),
+        "---\nname: framed\ndescription: Writes   release notes\n---\nbody: description: not this\n",
+    );
+    write(
+        paths.claude_skills.join("unframed/SKILL.md"),
+        "description: outside the frontmatter\n",
+    );
+    write(
+        paths.claude_skills.join("late/SKILL.md"),
+        &format!(
+            "---\n{}\ndescription: past the first 4 KiB\n---\n",
+            "x: y\n".repeat(1000)
+        ),
+    );
+    let library = RegistryClient::new("operator", paths).load_library();
+    let description = |name: &str| {
+        library
+            .skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .unwrap()
+            .description
+            .clone()
+    };
+    assert_eq!(
+        description("framed").as_deref(),
+        Some("Writes release notes")
+    );
+    assert_eq!(description("unframed"), None);
+    assert_eq!(description("late"), None);
+}
+
+#[test]
+fn agent_state_is_attached_from_the_session_snapshot() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    write(
+        paths.agent_catalog.join("builder/agent.yaml"),
+        "id: builder\nname: Builder\nversion: 1.0.0\ndescription: Builds\nscope: [operator]\nprompt: prompt.md\n",
+    );
+    write(paths.agent_catalog.join("builder/prompt.md"), "prompt");
+    let connection = runtime_db(&paths.runtime_db, true);
+    insert_runtime(
+        &connection,
+        "rt-builder",
+        "operator-builder",
+        "hermes",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    drop(connection);
+    let client = RegistryClient::new("operator", paths);
+    let mut library = client.load_library();
+    assert_eq!(library.agents.len(), 1);
+    // The Library alone knows no runtime.
+    assert!(!library.agents[0].live);
+    let snapshot = client.load(&[library.agents[0].runtime_name.clone()]);
+    data::attach_agent_state(&mut library.agents, &snapshot.runtimes);
+    assert!(library.agents[0].live, "{:?}", library.agents[0]);
+    assert_eq!(library.agents[0].runtime_id.as_deref(), Some("rt-builder"));
+}
+
+#[test]
+fn archived_sessions_are_read_only_on_request() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    insert_runtime(
+        &connection,
+        "live",
+        "operator-live",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    insert_runtime(
+        &connection,
+        "old",
+        "operator-old",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "archived",
+        3.0,
+        Some(10.0),
+        Some("abc"),
+    );
+    insert_runtime(
+        &connection,
+        "older",
+        "operator-older",
+        "shell",
+        "operator",
+        None,
+        None,
+        None,
+        "archived",
+        2.0,
+        Some(5.0),
+        None,
+    );
+    insert_runtime(
+        &connection,
+        "elsewhere",
+        "mission-old",
+        "claude",
+        "mission",
+        None,
+        None,
+        None,
+        "archived",
+        2.0,
+        Some(20.0),
+        None,
+    );
+    drop(connection);
+    let client = RegistryClient::new("operator", paths.clone());
+    let archived = client.load_archived().unwrap();
+    assert_eq!(
+        archived
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["operator-old", "operator-older"],
+        "newest first, this environment only"
+    );
+    assert_eq!(archived[0].archived_at, Some(10.0));
+    assert_eq!(archived[0].native_session.as_deref(), Some("abc"));
+    assert!(archived.iter().all(|row| !row.live));
+    let snapshot = client.load(&[]);
+    assert!(
+        snapshot
+            .runtimes
+            .iter()
+            .all(|row| row.archived_at.is_none())
+    );
+    assert!(
+        snapshot
+            .runtimes
+            .iter()
+            .all(|row| row.name != "operator-old")
+    );
+
+    // A legacy schema without the column has an empty archive.
+    let legacy = TempDir::new().unwrap();
+    let legacy_paths = self::paths(&legacy);
+    let connection = Connection::open({
+        parent(&legacy_paths.runtime_db);
+        &legacy_paths.runtime_db
+    })
+    .unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE runtime_sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, \
+             environment TEXT NOT NULL, client TEXT, project TEXT, mission TEXT, rmux_session TEXT NOT NULL, \
+             cwd TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, last_activity REAL NOT NULL);",
+        )
+        .unwrap();
+    drop(connection);
+    let client = RegistryClient::new("operator", legacy_paths);
+    assert!(client.load_archived().unwrap().is_empty());
+}
+
+#[test]
+fn archived_count_comes_from_the_same_registry_read() {
+    let temp = TempDir::new().unwrap();
+    let paths = paths(&temp);
+    let connection = runtime_db(&paths.runtime_db, true);
+    insert_runtime(
+        &connection,
+        "live",
+        "operator-live",
+        "claude",
+        "operator",
+        None,
+        None,
+        None,
+        "running",
+        5.0,
+        None,
+        None,
+    );
+    for index in 0..3 {
+        insert_runtime(
+            &connection,
+            &format!("old-{index}"),
+            &format!("operator-old-{index}"),
+            "claude",
+            "operator",
+            None,
+            None,
+            None,
+            "archived",
+            1.0,
+            Some(f64::from(index)),
+            None,
+        );
+    }
+    drop(connection);
+    let client = RegistryClient::new("operator", paths);
+    let snapshot = client.load(&[]);
+    assert_eq!(snapshot.archived_count, 3);
+    assert_eq!(
+        snapshot.archived_count,
+        client.load_archived().unwrap().len()
+    );
 }
 
 #[test]
@@ -1005,7 +1276,7 @@ url = "https://secret.invalid/mcp?token=TOP_SECRET"
         }"#,
     );
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     let shared = snapshot
         .mcp_servers
         .iter()
@@ -1051,14 +1322,14 @@ fn loading_again_reflects_replaced_mcp_configuration() {
         &paths.hermes_config,
         "mcp_servers:\n  before-refresh:\n    command: [server]\n",
     );
-    let first = client.load(&[]);
+    let first = client.load_library();
     assert_eq!(first.mcp_servers[0].name, "before-refresh");
 
     write(
         &paths.hermes_config,
         "mcp_servers:\n  after-refresh:\n    url: https://example.invalid/mcp\n",
     );
-    let refreshed = client.load(&[]);
+    let refreshed = client.load_library();
     assert_eq!(refreshed.mcp_servers[0].name, "after-refresh");
     assert_eq!(refreshed.mcp_servers[0].transport, "http");
     assert!(
@@ -1079,7 +1350,7 @@ fn malformed_provider_mcp_source_does_not_hide_healthy_sources() {
         "mcp_servers:\n  healthy:\n    command: [server]\n",
     );
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     assert_eq!(snapshot.mcp_servers[0].name, "healthy");
     assert!(
         snapshot
@@ -1090,7 +1361,7 @@ fn malformed_provider_mcp_source_does_not_hide_healthy_sources() {
 }
 
 #[test]
-fn installed_skills_are_deduplicated_by_name_and_source_with_codex_namespaces() {
+fn skills_are_one_row_per_name_with_merged_sources() {
     let temp = TempDir::new().unwrap();
     let paths = paths(&temp);
     write(
@@ -1112,27 +1383,41 @@ fn installed_skills_are_deduplicated_by_name_and_source_with_codex_namespaces() 
         "too deep",
     );
 
-    let snapshot = RegistryClient::new("operator", paths).load(&[]);
+    let snapshot = RegistryClient::new("operator", paths).load_library();
     let identities: Vec<_> = snapshot
         .skills
         .iter()
         .map(|skill| {
             (
                 skill.name.as_str(),
-                skill.source.as_str(),
-                skill.status.as_str(),
+                skill
+                    .sources
+                    .iter()
+                    .map(|source| source.letter)
+                    .collect::<String>(),
             )
         })
         .collect();
+    // One row per name; the letters are ordered C X H S.
     assert_eq!(
         identities,
         vec![
-            ("direct", "codex", "installed"),
-            ("nested", "codex", "installed"),
-            ("shared", "claude", "installed"),
-            ("shared", "hermes", "installed"),
+            ("direct", "X".into()),
+            ("nested", "X".into()),
+            ("shared", "CH".into())
         ]
     );
+    // Only the frontmatter is read: a SKILL.md without one has no
+    // description; a Hermes DESCRIPTION.md gives its first line.
+    let description = |name: &str| {
+        snapshot
+            .skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .and_then(|skill| skill.description.clone())
+    };
+    assert_eq!(description("direct").as_deref(), Some("codex"));
+    assert_eq!(description("nested"), None);
 }
 
 #[test]
@@ -1146,12 +1431,15 @@ fn malformed_present_sources_are_isolated_as_warnings() {
         "still discovered",
     );
 
-    let snapshot = RegistryClient::new("operator", paths).load(&["live-anyway".into()]);
+    let (snapshot, library) = load_all(
+        &RegistryClient::new("operator", paths),
+        &["live-anyway".into()],
+    );
     assert_eq!(snapshot.runtimes.len(), 1);
     assert_eq!(snapshot.runtimes[0].name, "live-anyway");
-    assert_eq!(snapshot.skills.len(), 1);
-    assert_eq!(snapshot.skills[0].name, "healthy");
-    assert!(snapshot.mcp_servers.is_empty());
+    assert_eq!(library.skills.len(), 1);
+    assert_eq!(library.skills[0].name, "healthy");
+    assert!(library.mcp_servers.is_empty());
     assert!(
         snapshot
             .warnings
@@ -1159,7 +1447,7 @@ fn malformed_present_sources_are_isolated_as_warnings() {
             .any(|warning| warning.starts_with("runtime registry:"))
     );
     assert!(
-        snapshot
+        library
             .warnings
             .iter()
             .any(|warning| warning.starts_with("MCP inventory (Hermes):"))
@@ -1183,9 +1471,9 @@ fn injected_paths_are_used_instead_of_process_home() {
     );
     write(injected.agent_catalog.join("custom/prompt.md"), "prompt");
 
-    let snapshot = RegistryClient::new("operator", injected).load(&[]);
-    assert_eq!(snapshot.mcp_servers[0].name, "injected");
-    assert_eq!(snapshot.agents[0].id, "custom-agent");
+    let (_, library) = load_all(&RegistryClient::new("operator", injected), &[]);
+    assert_eq!(library.mcp_servers[0].name, "injected");
+    assert_eq!(library.agents[0].id, "custom-agent");
 }
 
 #[test]
@@ -1196,6 +1484,11 @@ fn public_mcp_record_has_no_place_for_secret_configuration() {
         transport: "stdio".into(),
         status: "configured".into(),
         toolkits: Vec::new(),
+        configs: vec![data::McpConfig {
+            source: "Hermes".into(),
+            file: "~/.hermes/config.yaml".into(),
+            key: "mcp_servers.example".into(),
+        }],
     })
     .unwrap();
     let keys: Vec<_> = fields
@@ -1206,8 +1499,22 @@ fn public_mcp_record_has_no_place_for_secret_configuration() {
         .collect();
     assert_eq!(
         keys,
-        vec!["name", "sources", "status", "toolkits", "transport"]
+        vec![
+            "configs",
+            "name",
+            "sources",
+            "status",
+            "toolkits",
+            "transport"
+        ]
     );
+    let config: Vec<_> = fields["configs"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(config, vec!["file", "key", "source"]);
 }
 
 #[test]
@@ -1285,14 +1592,16 @@ fn provider_and_composio_readiness_use_injected_paths() {
         "{\"schema_version\":1,\"authenticated\":true,\"toolkits\":[{\"name\":\"github\",\"status\":\"active\",\"connections\":1}]}\n",
     );
 
-    let snapshot = RegistryClient::new("operator", paths.clone()).load(&[]);
+    let (snapshot, library) = load_all(&RegistryClient::new("operator", paths.clone()), &[]);
+    // The unlock agent needs its Hermes profile, which this home lacks.
     assert!(
         snapshot
             .providers
             .iter()
+            .filter(|provider| provider.id != "unlock")
             .all(|provider| provider.installed && provider.configured)
     );
-    assert!(snapshot.mcp_servers.iter().any(|record| {
+    assert!(library.mcp_servers.iter().any(|record| {
         record.name == "Composio"
             && record.transport == "CLI · link/tools list"
             && record.status == "connected"
@@ -1301,9 +1610,9 @@ fn provider_and_composio_readiness_use_injected_paths() {
     }));
 
     write(&paths.composio_auth, "{\"api_key\":null,\"org_id\":null}\n");
-    let snapshot = RegistryClient::new("mission", paths).load(&[]);
+    let (_, library) = load_all(&RegistryClient::new("mission", paths), &[]);
     assert!(
-        snapshot
+        library
             .mcp_servers
             .iter()
             .any(|record| { record.name == "Composio" && record.status == "setup-required" })
@@ -1453,7 +1762,8 @@ fn live_pane_facts_identify_unmanaged_sessions_and_replace_stale_status() {
 
     assert_eq!(PANE_FACTS_FORMAT.split('\t').count(), 11);
     // Current listings carry the pane id; it survives a start command with tabs.
-    let current = parse_pane_facts("fresh\t0\t10\t9\t/tmp\tclaude\t0\t0\t0\t%42\t\"claude\targ\"\n");
+    let current =
+        parse_pane_facts("fresh\t0\t10\t9\t/tmp\tclaude\t0\t0\t0\t%42\t\"claude\targ\"\n");
     assert_eq!(current["fresh"].pane_id, "%42");
     assert_eq!(current["fresh"].start_command, "claude\targ");
     let listing = concat!(
@@ -1700,11 +2010,11 @@ fn hermes_skill_categories_and_linked_skills_are_listed_as_skills() {
     )
     .unwrap();
 
-    let snapshot = RegistryClient::new("agentik", paths).load(&[]);
+    let snapshot = RegistryClient::new("agentik", paths).load_library();
     let skills = snapshot
         .skills
         .iter()
-        .map(|skill| (skill.name.as_str(), skill.source.as_str()))
+        .map(|skill| (skill.name.as_str(), skill.sources[0].source.as_str()))
         .collect::<Vec<_>>();
     assert_eq!(
         skills,

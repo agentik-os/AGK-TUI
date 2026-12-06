@@ -1297,6 +1297,64 @@ pub struct Preferences {
     pub hide_list_while_typing: bool,
     /// Name shown at the right of the header, e.g. `OLED`.
     pub host_label: Option<String>,
+    /// Pref key of the agent last launched (`claude`, `terminal`, …).
+    pub last_agent: Option<String>,
+    /// Session rows: two lines (default) or one.
+    pub row_lines: RowLines,
+    /// When AGK may resize a session's RMUX window.
+    pub resize_session: ResizePolicy,
+}
+
+/// The agent keys `last_agent` accepts.
+pub const AGENT_KEYS: [&str; 7] = [
+    "hermes",
+    "codex",
+    "claude",
+    "opencode",
+    "openrouter",
+    "terminal",
+    "unlock",
+];
+
+/// Height of one Sessions row.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RowLines {
+    #[default]
+    Two,
+    One,
+}
+
+impl RowLines {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Two => "2",
+            Self::One => "1",
+        }
+    }
+
+    pub const fn height(self) -> u16 {
+        match self {
+            Self::Two => 2,
+            Self::One => 1,
+        }
+    }
+}
+
+/// Whether AGK resizes a session's window to the pane while typing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResizePolicy {
+    #[default]
+    Typing,
+    Never,
+}
+
+impl ResizePolicy {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Typing => "typing",
+            Self::Never => "never",
+        }
+    }
 }
 
 impl Default for Preferences {
@@ -1310,6 +1368,9 @@ impl Default for Preferences {
             session_order: SessionOrder::default(),
             hide_list_while_typing: false,
             host_label: None,
+            last_agent: None,
+            row_lines: RowLines::default(),
+            resize_session: ResizePolicy::default(),
         }
     }
 }
@@ -1361,6 +1422,19 @@ impl Preferences {
             .filter(|label| !label.is_empty())
         {
             contents.push_str(&format!("host_label={label}\n"));
+        }
+        if let Some(agent) = self
+            .last_agent
+            .as_deref()
+            .filter(|agent| AGENT_KEYS.contains(agent))
+        {
+            contents.push_str(&format!("last_agent={agent}\n"));
+        }
+        if self.row_lines != RowLines::default() {
+            contents.push_str(&format!("row_lines={}\n", self.row_lines.slug()));
+        }
+        if self.resize_session != ResizePolicy::default() {
+            contents.push_str(&format!("resize_session={}\n", self.resize_session.slug()));
         }
         for index in 0..CustomColors::LEN {
             contents.push_str(&format!(
@@ -1420,6 +1494,22 @@ impl Preferences {
                         preferences.host_label = Some(label.trim().to_owned());
                     }
                 }
+                "last_agent" => {
+                    let agent = value.to_ascii_lowercase();
+                    if AGENT_KEYS.contains(&agent.as_str()) {
+                        preferences.last_agent = Some(agent);
+                    }
+                }
+                "row_lines" => match value {
+                    "1" => preferences.row_lines = RowLines::One,
+                    "2" => preferences.row_lines = RowLines::Two,
+                    _ => {}
+                },
+                "resize_session" => match value.to_ascii_lowercase().as_str() {
+                    "typing" => preferences.resize_session = ResizePolicy::Typing,
+                    "never" => preferences.resize_session = ResizePolicy::Never,
+                    _ => {}
+                },
                 "refresh_ms" => {
                     if let Ok(refresh_ms) = value.parse::<u64>()
                         && refresh_ms > 0
@@ -1569,11 +1659,17 @@ mod tests {
             refresh_ms: 2_500,
             hide_list_while_typing: true,
             host_label: Some("OLED".into()),
+            last_agent: Some("unlock".into()),
+            row_lines: RowLines::One,
+            resize_session: ResizePolicy::Never,
             ..Preferences::default()
         };
 
         expected.save_to(&path).expect("save preferences");
         let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("last_agent=unlock"), "{contents}");
+        assert!(contents.contains("row_lines=1"), "{contents}");
+        assert!(contents.contains("resize_session=never"), "{contents}");
         assert!(
             contents.contains("hide_list_while_typing=true"),
             "{contents}"
@@ -1598,6 +1694,14 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("refresh_ms=250"), "{contents}");
         assert!(!contents.contains("host_label"), "{contents}");
+        assert!(!contents.contains("last_agent"), "{contents}");
+        assert!(!contents.contains("row_lines"), "{contents}");
+        assert!(!contents.contains("resize_session"), "{contents}");
+        // Unknown agent keys are ignored.
+        fs::write(&path, "last_agent=gemini\nrow_lines=7\n").unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.last_agent, None);
+        assert_eq!(loaded.row_lines, RowLines::Two);
         // The owner's saved theme keeps loading.
         fs::write(&path, "theme=midnight\n").unwrap();
         assert_eq!(

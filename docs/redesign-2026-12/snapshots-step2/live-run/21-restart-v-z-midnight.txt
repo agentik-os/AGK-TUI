@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 6 working   ○ 0 idle   altreality
+
+ ● tui                                                                                                              now
+   agk-tui · home · working
+ ● gamma-shell                                                                                                       1m
+   shell · alpha · working
+ ● alpha                                                                                                             1m
+   shell · alpha · working
+ ● old-shell                                                                                                        now
+   shell · alpha · working
+ ● Beta work                                                                                                         1m
+   shell · alpha · working
+ ● alpha-shell                                                                                                       1m
+   shell · alpha · working
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1 archived                                                                                                           A
+
+ LIST  ⏎ type   n new   r title   a auto-title   x close   / filter   ctrl-p commands   ? keys

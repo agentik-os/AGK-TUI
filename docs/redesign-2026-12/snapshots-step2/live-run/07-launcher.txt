@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 3 working   ○ 0 idle   altreality
+
+ ● tui                                       now │ Beta work  beta-shell                                 preview · 69×25
+   agk-tui · home · working                      │ x@altreality alpha %
+ ● Beta work                                 now │
+   shell · alpha · working                       │
+ ● alpha-shell             ╭────────────────────────────────────────────────────────────────╮
+   shell · alpha · working │                                                                │
+                           │  New session                                                   │
+                           │                                                                │
+                           │  Agent                                                         │
+                           │   h   Hermes                                   setup required  │
+                           │   x   Codex                                     not installed  │
+                           │   c   Claude                                   setup required  │
+                           │   o   OpenCode                                  not installed  │
+                           │   r   OpenRouter                               setup required  │
+                           │   t   Terminal                                    login shell  │
+                           │   u   Unlock Agent                             setup required  │
+                           │                                                                │
+                           │  Folder   /private/var/folders/3m/3z2kj51x4sg7dsr8tl5s5q8m00…  │
+                           │  Name     alpha                           a-z 0-9 - · 3 to 80  │
+                           │  Prompt   optional · sent once the pane is live                │
+                           │                                                                │
+                           ╰────────────────────────────────────────────────────────────────╯
+                                                 │
+                                                 │
+                                                 │
+ 2 archived                                    A │
+
+ LIST  ↑↓ or letter picks agent   ⏎ next, then create and open   tab field   esc cancel    n ⏎ ⏎ repeats the last agent

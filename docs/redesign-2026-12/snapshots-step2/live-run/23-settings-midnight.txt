@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                ● 6 working   ○ 0 idle   altreality
+
+ ● tui       ╭────────────────────────────────────────────────────────────────────────────────────────────╮         now
+   agk-tui · │                                                                                            │
+ ● gamma-shel│  Settings                                                 saved to ~/.config/agk/tui.conf  │          1m
+   shell · al│  Appearance                                                                                │
+ ● alpha     │    Theme            Auto  Dark  Light  Custom…  Midnight                                   │          1m
+   shell · al│                     Deep blue control room with cool el… · 14 older themes stay in ctrl-p  │
+ ● old-shell │    Rows             Two lines  One line                                                    │         now
+   shell · al│    Colour depth     Auto  24-bit  256  16                                                  │
+ ● Beta work │                                                                                            │          1m
+   shell · al│  Sessions                                                                                  │
+ ● alpha-shel│    List order       Fixed  By activity                                                     │          1m
+   shell · al│    Preview          Beside the list  Off                                                   │
+             │    While typing     Keep the list  Hide the list                                           │
+             │    Resize session   Only while I type  Never                                               │
+             │                                                                                            │
+             │  Agents                                                                                    │
+             │    Agents           Hermes setup required  Codex not installed  Claude setup required      │
+             │                     OpenCode not installed                                                 │
+             │                     OpenRouter setup required  Terminal login shell                        │
+             │                     Unlock Agent setup required                                 ⏎ sets up  │
+             │                                                                                            │
+             │  Health                                                                                    │
+             │    Host      CPU 18%   RAM 81%   disk 29%   read only while this page is open              │
+             │    Library   not read yet                                                                  │
+             │                                                                                            │
+ 1 archived  ╰────────────────────────────────────────────────────────────────────────────────────────────╯           A
+
+ LIST  ↑↓ row   ←→ change, live preview   ⏎ save   esc revert and close   C customize   D depth

@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                      ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook╭────────────────────────────────────────────────────────────────────────────╮      preview · 69×25
+   claude · mbc-api ·│                                                                            │
+ ○ Ship Dusty 1.2 rel│  › ▌Search sessions, actions, projects, library, settings                  │
+   claude · dusty · c│                                                                            │
+ ● AGK-TUI input thre│  This session · Ship Dusty 1.2 release notes                               │
+   codex · AGK-TUI · │   Set title…                                                            r  │
+ ● Nova episode 4 sho│   Auto-title with the local model                                       a  │
+   hermes · altrealit│   Rename session id…                                                    R  │
+ ○ Sort Agentik and M│   Close and archive…                                                    x  │
+   claude · email · i│   Copy session id                                                          │
+ ● video-ops mirror c│   Open and type                                                         ⏎  │
+   codex · video-ops │                                                                            │
+ ○ Wave 3 checkpoint │  Create                                                                    │
+   hermes · Agentik-H│   New session…                                                          n  │
+ ○ unlock-notes      │   New Claude session in dusty-release                                      │
+   unlock · ~ · idle │                                                                            │
+ ⊘ Raycast audio rout│  Go to                                                                     │
+   claude · raycast ·│   Sessions                                                              1  │
+                     │   Projects                                                              2  │
+                     │   Library                                                               3  │
+                     │   Archive · 14 sessions                                                 A  │
+                     │   Settings                                                              ,  │
+                     │   Health                                                                s  │
+                     │   Keys                                                                  ?  │
+                     │                                                                            │
+ 14 archived         ╰────────────────────────────────────────────────────────────────────────────╯
+
+ LIST  ↑↓ move   ⏎ run   esc close                       searches 9 sessions · 1 project · 141 library items · settings

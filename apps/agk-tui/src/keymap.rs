@@ -1,8 +1,8 @@
-//! The one keymap table. The hint line, the palette shortcut column, the `?`
-//! key sheet and Settings › Help are all generated from it. Dispatch stays in
-//! input.rs; the test `keymap_matches_dispatch` ties the two together.
+//! The one keymap table. The hint line, the palette shortcut column and the
+//! `?` key sheet are all generated from it. Dispatch stays in input.rs; the
+//! test `keymap_matches_dispatch` ties the two together.
 
-use crate::model::SettingsSection;
+use crate::model::{LauncherField, SettingsRow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -49,31 +49,38 @@ pub enum Cmd {
     ClickRow,
     ClickPane,
     Wheel,
+    Archive,
+    Copy,
+    Restore,
+    Field,
+    FolderPick,
 }
 
 pub const SESSIONS: u16 = 1;
 pub const PROJECTS: u16 = 1 << 1;
 pub const LIBRARY: u16 = 1 << 2;
-/// Settings with the focus on the content.
+/// The Settings overlay.
 pub const SETTINGS: u16 = 1 << 3;
-/// Settings with the focus on the section list.
-pub const SETTINGS_NAV: u16 = 1 << 4;
+/// Shown on the hint line only on a compact terminal.
+pub const COMPACT_ONLY: u16 = 1 << 4;
 pub const TYPING: u16 = 1 << 5;
 /// Dropped from the hint line on a compact terminal.
 pub const COMPACT_HIDE: u16 = 1 << 6;
 pub const MOUSE: u16 = 1 << 7;
-pub const PICKER: u16 = 1 << 8;
+pub const LAUNCHER: u16 = 1 << 8;
 pub const PALETTE: u16 = 1 << 9;
 pub const SEARCH: u16 = 1 << 10;
 pub const CONFIRM: u16 = 1 << 11;
 pub const FIELD: u16 = 1 << 12;
 pub const KEYSHEET: u16 = 1 << 13;
 pub const EDITOR: u16 = 1 << 14;
+/// The archived sessions list.
+pub const ARCHIVE: u16 = 1 << 15;
 
 pub const LIST: u16 = SESSIONS | PROJECTS | LIBRARY;
-pub const ANY_SETTINGS: u16 = SETTINGS | SETTINGS_NAV;
-pub const CONTROL: u16 = LIST | ANY_SETTINGS;
-pub const OVERLAYS: u16 = PICKER | PALETTE | SEARCH | CONFIRM | FIELD | KEYSHEET | EDITOR;
+pub const CONTROL: u16 = LIST | ARCHIVE;
+pub const OVERLAYS: u16 =
+    LAUNCHER | PALETTE | SEARCH | CONFIRM | FIELD | KEYSHEET | EDITOR | SETTINGS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -112,11 +119,11 @@ const fn bind(
 pub const KEYMAP: &[Binding] = &[
     // The list views.
     bind(Cmd::Open, "⏎", "type", "Open the selected session and type into it", SESSIONS, 1),
-    bind(Cmd::Open, "⏎", "open", "Open the selected item", PROJECTS, 1),
-    bind(Cmd::Open, "⏎", "open", "Open the selected item", LIBRARY, 3),
+    bind(Cmd::Open, "⏎", "open", "Open the selected item; in Projects, the live session there", PROJECTS, 1),
+    bind(Cmd::Open, "⏎", "", "Open the selected item", LIBRARY, 3),
     bind(Cmd::NextSection, "tab", "section", "Next Library section; shift-tab goes back", LIBRARY, 1),
     bind(Cmd::Select, "↑↓", "move", "Move the selection; j and k work too", LIBRARY, 2),
-    bind(Cmd::Select, "↑↓", "", "Move the selection; j and k work too", SESSIONS | PROJECTS, 90),
+    bind(Cmd::Select, "↑↓", "", "Move the selection; j and k work too", SESSIONS | PROJECTS | ARCHIVE, 90),
     bind(Cmd::New, "n", "new", "New session, from the launcher", SESSIONS, 2),
     bind(Cmd::New, "n", "new here", "New session in the selected project", PROJECTS, 2),
     bind(Cmd::Title, "r", "title", "Set a title; it is never overwritten", SESSIONS | COMPACT_HIDE, 3),
@@ -124,22 +131,29 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::RenameId, "R", "", "Rename the RMUX session id", SESSIONS, 90),
     bind(Cmd::Close, "x", "close", "Close the session and archive it, after a confirmation", SESSIONS | COMPACT_HIDE, 5),
     bind(Cmd::Filter, "/", "filter", "Filter the list; ⏎ keeps the filter, esc restores it", LIST | COMPACT_HIDE, 6),
+    bind(Cmd::Copy, "y", "copy name", "Copy the selected name; in the Archive, the session id", LIBRARY, 6),
     bind(Cmd::Rescan, "F5", "rescan", "Rescan sessions, projects and the library", PROJECTS | LIBRARY | COMPACT_HIDE, 7),
     bind(Cmd::Palette, "ctrl-p", "commands", "Command palette", LIST | COMPACT_HIDE, 8),
     bind(Cmd::Keys, "?", "keys", "This key sheet", SESSIONS | PROJECTS | COMPACT_HIDE, 9),
     bind(Cmd::TogglePreview, "v", "", "Show or hide the preview beside the list", SESSIONS, 90),
     bind(Cmd::HideList, "z", "", "Hide or keep the list while typing", SESSIONS, 90),
+    bind(Cmd::Archive, "A", "", "Show or hide archived sessions; ⏎ resumes one", SESSIONS | ARCHIVE, 90),
     bind(Cmd::ViewSessions, "1", "", "Sessions", CONTROL, 90),
     bind(Cmd::ViewProjects, "2", "", "Projects", CONTROL, 90),
     bind(Cmd::ViewLibrary, "3", "", "Library, at the last section used", CONTROL, 90),
     bind(Cmd::ViewSection, "4 5 6 7", "", "Library at OS, MCP, Skills or Rules", LIST, 90),
-    bind(Cmd::PrevNextView, "←→", "", "Previous or next view", LIST | SETTINGS_NAV, 90),
-    bind(Cmd::Settings, ",", "", "Settings; 8 works too", LIST, 90),
-    bind(Cmd::Health, "s", "", "Settings at System: host metrics and health", LIST, 90),
-    bind(Cmd::Back, "esc", "", "Leave a conversation list, collapse, or clear the filter", LIST, 90),
+    bind(Cmd::PrevNextView, "←→", "", "Previous or next view", CONTROL, 90),
+    bind(Cmd::Settings, ",", "", "Settings; 8 works too", CONTROL, 90),
+    bind(Cmd::Health, "s", "", "Settings at Health: host metrics, read only while open", CONTROL, 90),
+    bind(Cmd::Back, "esc", "", "Close the overlay, then clear the filter, then leave the archive or a conversation list; never quits", LIST, 90),
     bind(Cmd::Rescan, "F5", "", "Rescan sessions, projects and the library", SESSIONS, 90),
     bind(Cmd::Reload, "ctrl-r", "", "Reload AGK; sessions keep running", CONTROL, 90),
     bind(Cmd::Quit, "q q", "", "Quit AGK; sessions keep running", LIST, 90),
+    // The archive.
+    bind(Cmd::Restore, "⏎", "resume", "Start the archived session again and open it", ARCHIVE, 1),
+    bind(Cmd::Filter, "/", "filter", "", ARCHIVE, 2),
+    bind(Cmd::Copy, "y", "copy id", "", ARCHIVE, 3),
+    bind(Cmd::Back, "esc", "back", "", ARCHIVE, 4),
     // Typing.
     bind(Cmd::Forward, "keys", "go to", "Every key goes to the agent, Tab and ctrl-r included", TYPING, 1),
     bind(Cmd::LeaveTyping, "ctrl-g", "back to list", "Back to the list; the only key AGK keeps", TYPING, 2),
@@ -147,23 +161,30 @@ pub const KEYMAP: &[Binding] = &[
     bind(Cmd::History, "pgup", "history", "Scroll back through history; pgdn and end return", TYPING, 4),
     bind(Cmd::CopyDrag, "drag", "copy", "Drag over the pane to copy; a double click copies a word", TYPING, 5),
     bind(Cmd::Paste, "paste", "arrives whole", "Pasted text arrives in one piece", TYPING, 6),
-    // Settings.
-    bind(Cmd::Select, "↑↓", "row", "Move between rows", ANY_SETTINGS, 1),
-    bind(Cmd::Scroll, "↑↓", "scroll", "Scroll the section text", SETTINGS, 1),
-    bind(Cmd::Change, "←→", "change", "Change the value, with a live preview", SETTINGS, 2),
-    bind(Cmd::Save, "⏎", "save", "Save the value to tui.conf", SETTINGS, 3),
-    bind(Cmd::Install, "⏎", "install", "Install or repair the selected provider", SETTINGS, 3),
-    bind(Cmd::Rescan, "⏎", "rescan", "Rescan now, like F5 (Runtime and System)", SETTINGS, 3),
-    bind(Cmd::Open, "⏎", "open", "Open the section", SETTINGS_NAV, 3),
-    bind(Cmd::Back, "esc", "revert and close", "Revert a preview, or close Settings", ANY_SETTINGS, 4),
-    bind(Cmd::ThemeCustomize, "C", "customize", "Copy the theme on screen into Custom and edit it", SETTINGS, 5),
-    bind(Cmd::ThemeEdit, "E", "edit", "Edit the custom colours", SETTINGS, 6),
-    bind(Cmd::ColorDepth, "D", "depth", "Cycle the colour depth", SETTINGS, 7),
-    bind(Cmd::HideList, "z", "", "While typing: keep or hide the list (Sessions section)", SETTINGS, 90),
+    // Settings (an overlay).
+    bind(Cmd::Select, "↑↓", "row", "Move between rows", SETTINGS, 1),
+    bind(Cmd::Change, "←→", "change, live preview", "Change the value, with a live preview; h and l work too", SETTINGS | COMPACT_HIDE, 2),
+    bind(Cmd::Change, "←→", "change", "", SETTINGS | COMPACT_ONLY, 2),
+    bind(Cmd::Save, "⏎", "save", "Save every change to tui.conf; space works too", SETTINGS, 3),
+    bind(Cmd::Install, "⏎", "sets up", "On Agents: set up the chosen agent", SETTINGS | COMPACT_HIDE, 3),
+    // Shorter on a phone width, so `esc revert` still fits (spec 5.5).
+    bind(Cmd::Install, "⏎", "setup", "", SETTINGS | COMPACT_ONLY, 3),
+    bind(Cmd::Back, "esc", "revert and close", "Revert the changes since the last save, then close; , works too", SETTINGS | COMPACT_HIDE, 4),
+    bind(Cmd::Back, "esc", "revert", "", SETTINGS | COMPACT_ONLY, 4),
+    bind(Cmd::ThemeCustomize, "C", "customize", "Copy the theme on screen into Custom and edit it", SETTINGS | COMPACT_HIDE, 5),
+    bind(Cmd::ThemeEdit, "E", "edit custom colours", "Edit the custom colours", SETTINGS | COMPACT_HIDE, 6),
+    bind(Cmd::ColorDepth, "D", "depth", "Cycle the colour depth", SETTINGS | COMPACT_HIDE, 7),
+    bind(Cmd::HideList, "z", "", "While typing: keep or hide the list", SETTINGS, 90),
     // Overlays.
-    bind(Cmd::PickAgent, "↑↓", "or letter picks agent", "Pick an agent: h x c o r t u, or 1 to 7", PICKER, 1),
-    bind(Cmd::Confirm, "⏎", "next", "Go on to the name", PICKER, 2),
-    bind(Cmd::Cancel, "esc", "cancel", "Close without creating anything", PICKER, 3),
+    bind(Cmd::PickAgent, "↑↓", "or letter picks agent", "Pick an agent: h x c o r t u, or 1 to 7", LAUNCHER, 1),
+    bind(Cmd::FolderPick, "←→", "folder", "On Folder: previous or next folder; type to filter or a path", LAUNCHER, 1),
+    bind(Cmd::Filter, "type", "to filter", "", LAUNCHER, 2),
+    bind(Cmd::Confirm, "⏎", "next, then create and open", "Go on to the name, then create the session and open it", LAUNCHER, 3),
+    bind(Cmd::Confirm, "⏎", "next", "", LAUNCHER, 3),
+    bind(Cmd::Confirm, "⏎", "create and open", "", LAUNCHER, 3),
+    bind(Cmd::Paste, "paste", "arrives whole", "", LAUNCHER, 4),
+    bind(Cmd::Field, "tab", "field", "Next field in the launcher; shift-tab goes back", LAUNCHER, 5),
+    bind(Cmd::Cancel, "esc", "cancel", "Close without creating anything", LAUNCHER, 6),
     bind(Cmd::Select, "↑↓", "move", "Move through the commands", PALETTE, 1),
     bind(Cmd::Confirm, "⏎", "run", "Run the selected command", PALETTE, 2),
     bind(Cmd::Cancel, "esc", "close", "Close the palette", PALETTE, 3),
@@ -181,22 +202,31 @@ pub const KEYMAP: &[Binding] = &[
     // Mouse.
     bind(Cmd::ClickRow, "click", "", "A row selects it; a second click opens it; while typing it switches session", MOUSE, 90),
     bind(Cmd::ClickPane, "click pane", "", "Start typing into the session", MOUSE, 90),
-    bind(Cmd::ViewSessions, "click header", "", "A view name opens that view", MOUSE, 90),
-    bind(Cmd::Wheel, "wheel", "", "Scroll the list, the preview or the detail under the pointer", MOUSE, 90),
+    bind(Cmd::ViewSessions, "click header", "", "A view name opens that view; a Library section name opens it", MOUSE, 90),
+    bind(Cmd::Wheel, "wheel", "", "Scroll the list, the preview, the detail or an overlay under the pointer", MOUSE, 90),
 ];
 
-/// True when a Settings binding acts in `section`. The Settings hint line
-/// shows only these, so each section lists the keys it really handles.
-pub fn in_settings_section(cmd: Cmd, section: SettingsSection) -> bool {
-    use SettingsSection::{About, Appearance, Help, Providers, Runtime, Sessions, System};
+/// True when a Settings binding acts on `row`. The hint line shows only
+/// these: C, E and D on Theme, "sets up" on Agents, "save" elsewhere.
+pub fn in_settings_row(cmd: Cmd, row: SettingsRow) -> bool {
     match cmd {
-        Cmd::Select => matches!(section, Appearance | Providers | Sessions),
-        Cmd::Scroll => matches!(section, System | Help | About),
-        Cmd::Change => matches!(section, Appearance | Sessions),
-        Cmd::Save | Cmd::ThemeCustomize | Cmd::ThemeEdit | Cmd::ColorDepth => section == Appearance,
-        Cmd::Install => section == Providers,
-        Cmd::Rescan => matches!(section, Runtime | System),
-        Cmd::HideList => section == Sessions,
+        Cmd::Save => row != SettingsRow::Agents,
+        Cmd::Install => row == SettingsRow::Agents,
+        Cmd::ThemeCustomize | Cmd::ThemeEdit | Cmd::ColorDepth => row == SettingsRow::Theme,
+        _ => true,
+    }
+}
+
+/// True when a launcher binding belongs on the hint line for `field`.
+pub fn in_launcher_field(binding: &Binding, field: LauncherField) -> bool {
+    use LauncherField::{Agent, Folder, Name, Prompt};
+    match (binding.cmd, binding.hint) {
+        (Cmd::PickAgent, _) => field == Agent,
+        (Cmd::FolderPick, _) | (Cmd::Filter, _) => field == Folder,
+        (Cmd::Confirm, "next, then create and open") => field == Agent,
+        (Cmd::Confirm, "next") => field == Folder,
+        (Cmd::Confirm, _) => matches!(field, Name | Prompt),
+        (Cmd::Paste, _) => field == Prompt,
         _ => true,
     }
 }
@@ -209,6 +239,7 @@ pub fn hints(ctx: u16, compact: bool) -> impl Iterator<Item = &'static Binding> 
             !binding.hint.is_empty()
                 && binding.ctx & ctx != 0
                 && !(compact && binding.ctx & COMPACT_HIDE != 0)
+                && !(!compact && binding.ctx & COMPACT_ONLY != 0)
         })
         .collect::<Vec<_>>();
     rows.sort_by_key(|binding| binding.rank);
@@ -230,10 +261,10 @@ fn sheet_section(binding: &Binding) -> &'static str {
         "Mouse"
     } else if binding.ctx & TYPING != 0 {
         "Typing"
+    } else if binding.ctx & SETTINGS != 0 && binding.ctx & CONTROL == 0 {
+        "Settings"
     } else if binding.ctx & OVERLAYS != 0 {
         "Overlays"
-    } else if binding.ctx & LIST == 0 && binding.ctx & ANY_SETTINGS != 0 {
-        "Settings"
     } else {
         "List"
     }
@@ -313,7 +344,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hint_lines_match_the_step_one_screens() {
+    fn hint_lines_match_the_step_two_screens() {
         let labels = |ctx| {
             hints(ctx, false)
                 .map(|binding| format!("{} {}", binding.keys, binding.hint))
@@ -348,50 +379,103 @@ mod tests {
             [
                 "tab section",
                 "↑↓ move",
-                "⏎ open",
                 "/ filter",
+                "y copy name",
                 "F5 rescan",
                 "ctrl-p commands"
             ]
         );
-        let settings = |section| {
-            hints(SETTINGS, false)
-                .filter(|binding| in_settings_section(binding.cmd, section))
+        assert_eq!(
+            labels(ARCHIVE),
+            ["⏎ resume", "/ filter", "y copy id", "esc back"]
+        );
+        assert_eq!(labels(PALETTE), ["↑↓ move", "⏎ run", "esc close"]);
+        let settings = |row, compact| {
+            hints(SETTINGS, compact)
+                .filter(|binding| in_settings_row(binding.cmd, row))
                 .map(|binding| format!("{} {}", binding.keys, binding.hint))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            settings(SettingsSection::Appearance),
+            settings(SettingsRow::Theme, false),
             [
                 "↑↓ row",
-                "←→ change",
+                "←→ change, live preview",
                 "⏎ save",
                 "esc revert and close",
                 "C customize",
-                "E edit",
+                "E edit custom colours",
                 "D depth"
             ]
         );
-        // Every other section lists only the keys it handles.
         assert_eq!(
-            settings(SettingsSection::Sessions),
-            ["↑↓ row", "←→ change", "esc revert and close"]
+            settings(SettingsRow::Preview, false),
+            [
+                "↑↓ row",
+                "←→ change, live preview",
+                "⏎ save",
+                "esc revert and close"
+            ]
         );
         assert_eq!(
-            settings(SettingsSection::Providers),
-            ["↑↓ row", "⏎ install", "esc revert and close"]
+            settings(SettingsRow::Agents, false),
+            [
+                "↑↓ row",
+                "←→ change, live preview",
+                "⏎ sets up",
+                "esc revert and close"
+            ]
         );
         assert_eq!(
-            settings(SettingsSection::Runtime),
-            ["⏎ rescan", "esc revert and close"]
+            settings(SettingsRow::Theme, true),
+            ["↑↓ row", "←→ change", "⏎ save", "esc revert"]
         );
         assert_eq!(
-            settings(SettingsSection::Help),
-            ["↑↓ scroll", "esc revert and close"]
+            settings(SettingsRow::Agents, true),
+            ["↑↓ row", "←→ change", "⏎ setup", "esc revert"]
+        );
+        let launcher = |field| {
+            hints(LAUNCHER, false)
+                .filter(|binding| in_launcher_field(binding, field))
+                .map(|binding| format!("{} {}", binding.keys, binding.hint))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            launcher(LauncherField::Agent),
+            [
+                "↑↓ or letter picks agent",
+                "⏎ next, then create and open",
+                "tab field",
+                "esc cancel"
+            ]
+        );
+        assert_eq!(
+            launcher(LauncherField::Folder),
+            [
+                "←→ folder",
+                "type to filter",
+                "⏎ next",
+                "tab field",
+                "esc cancel"
+            ]
+        );
+        assert_eq!(
+            launcher(LauncherField::Name),
+            ["⏎ create and open", "tab field", "esc cancel"]
+        );
+        assert_eq!(
+            launcher(LauncherField::Prompt),
+            [
+                "⏎ create and open",
+                "paste arrives whole",
+                "tab field",
+                "esc cancel"
+            ]
         );
         assert_eq!(key_for(Cmd::Title), Some("r"));
         assert_eq!(key_for(Cmd::Rescan), Some("F5"));
         assert_eq!(key_for(Cmd::Quit), Some("q q"));
+        assert_eq!(key_for(Cmd::Archive), Some("A"));
     }
 
     #[test]

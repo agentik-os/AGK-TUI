@@ -1,0 +1,30 @@
+ agk   Sessions   Projects   Library                                                      ● 4 working   ○ 3 idle   OLED
+
+ ● Fix Stripe webhook retries                now │ Ship Dusty 1.2 release notes  dusty-release           preview · 69×25
+   claude · mbc-api · working                    │ ⏺ Update(docs/releases/1.2.md)
+ ○ Ship Dusty 1.2 release notes               2m │   ⎿  Updated with 18 additions and 2 removals
+   claude · dusty · complete                     │
+ ● AGK-TUI input thread rew╭────────────────────────────────────────────────────────────────╮
+   codex · AGK-TUI · workin│                                                                │
+ ● Nova episode 4 shot list│  New session                                                   │
+   hermes · altreality · wo│                                                                │
+ ○ Sort Agentik and MoonBas│  Agent                                                         │
+   claude · email · idle   │   h   Hermes                                            ready  │
+ ● video-ops mirror check  │   x   Codex                                             ready  │
+   codex · video-ops · work│   c   Claude                                ready · last used  │
+ ○ Wave 3 checkpoint review│   o   OpenCode                                  not installed  │
+   hermes · Agentik-Hub · i│   r   OpenRouter                               setup required  │
+ ○ unlock-notes            │   t   Terminal                                    login shell  │
+   unlock · ~ · idle · loca│   u   Unlock Agent                      local Qwen · no cloud  │
+ ⊘ Raycast audio routing   │                                                                │
+   claude · raycast · inter│  Folder   /work/dusty-release                     1 live here  │
+                           │  Name     dusty-release-2                 a-z 0-9 - · 3 to 80  │
+                           │  Prompt   optional · sent once the pane is live                │
+                           │                                                                │
+                           ╰────────────────────────────────────────────────────────────────╯
+                                                 │
+                                                 │
+                                                 │
+ 14 archived                                   A │
+
+ LIST  ↑↓ or letter picks agent   ⏎ next, then create and open   tab field   esc cancel    n ⏎ ⏎ repeats the last agent
