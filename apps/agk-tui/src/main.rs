@@ -195,6 +195,7 @@ fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
                 folder,
                 project,
                 prompt,
+                delegated,
             },
             JobOutcome::Done(result),
         ) => match result {
@@ -209,8 +210,17 @@ fn apply_job(app: &mut App, kind: JobKind, outcome: JobOutcome) -> JobEffects {
             Err(error) => {
                 app.remove_launch_placeholder(&name);
                 app.pending_marks.remove(&name);
-                app.status = Some(format!("Session creation failed: {error}"));
-                if !app.overlay.is_open() {
+                if delegated {
+                    // A provider command never lands in the launcher: Enter
+                    // there would remember Shell as the last agent and show
+                    // the command line with its address.
+                    app.status = Some(providers::mask_text(&format!(
+                        "Session creation failed: {error}"
+                    )));
+                } else {
+                    app.status = Some(format!("Session creation failed: {error}"));
+                }
+                if !delegated && !app.overlay.is_open() {
                     let mut state = app.launcher_with(
                         kind,
                         &name,
@@ -1243,8 +1253,20 @@ async fn run(
                 {
                     sizes.send(previous.release(jobs::should_resize(app)));
                 }
+                // The floor is the resized session's own kind, not the
+                // one typed into now (the typed session may have changed
+                // while the resize was in flight).
+                let kind = app
+                    .snapshot
+                    .runtimes
+                    .iter()
+                    .find(|runtime| runtime.rmux_session == resized.session)
+                    .map_or_else(
+                        || app.pane_kind(),
+                        |runtime| identity::ProviderFamily::of_runtime(runtime).pane_kind(),
+                    );
                 held_lease = Some(lease::HeldLease {
-                    kind: app.pane_kind(),
+                    kind,
                     session: resized.session,
                     size: resized.size,
                 });
@@ -1729,11 +1751,16 @@ fn give_up_text(app: &mut App, kind: SessionKind, text: &str, why: &str) {
         ));
     } else {
         let failure = app.status.take().unwrap_or_default();
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        app.status = Some(format!(
-            "{label} {why}; {failure}, so the first prompt was not kept: {flat}"
-        ));
+        app.status = Some(not_kept_status(label, why, &failure, text));
     }
+}
+
+/// The status of a first prompt the clipboard did not take. Addresses stay
+/// masked even here: a delegated provider command carries one in its
+/// command line.
+fn not_kept_status(label: &str, why: &str, failure: &str, text: &str) -> String {
+    let flat = providers::mask_text(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    format!("{label} {why}; {failure}, so the first prompt was not kept: {flat}")
 }
 
 /// Replaces the single pending-session slot; a prompt the old one still
@@ -1848,6 +1875,7 @@ fn provider_session_job(app: &mut App, command: &providers::ProviderCommand) -> 
         folder,
         project: None,
         prompt: Some(providers::shell_line(&argv)),
+        delegated: true,
     })
 }
 
@@ -1973,6 +2001,7 @@ fn action_job(app: &mut App, jobs: &mut Jobs, action: Action) -> Option<JobKind>
                 folder,
                 project,
                 prompt,
+                delegated: false,
             }
         }
         Action::OpenAgent { id, session } => {
@@ -3721,9 +3750,14 @@ fn handle_mouse(
     }
     if mouse.row == frame.header.y {
         if click {
-            let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
-                .into_iter()
-                .find(|(range, _)| range.contains(&mouse.column));
+            let hit = layout::header_hits(
+                terminal_size.width,
+                app.view,
+                frame.compact,
+                app.counts.needs_you,
+            )
+            .into_iter()
+            .find(|(range, _)| range.contains(&mouse.column));
             if let Some((_, top)) = hit {
                 app.set_top_view(top);
             } else if frame.compact {
@@ -3821,7 +3855,10 @@ fn overlay_mouse(
                     scroll.saturating_add(3)
                 };
             }
-            Overlay::Palette { .. } | Overlay::Launcher(_) | Overlay::KeySheet { .. } => {
+            Overlay::Palette { .. }
+            | Overlay::Launcher(_)
+            | Overlay::KeySheet { .. }
+            | Overlay::ProviderSheet { .. } => {
                 if matches!(&app.overlay, Overlay::Launcher(state) if state.field != model::LauncherField::Agent)
                 {
                     return;
@@ -3957,9 +3994,14 @@ fn typing_mouse(
         if !click {
             return TypingMouse::Ignore;
         }
-        let hit = layout::header_hits(terminal_size.width, app.view, frame.compact)
-            .into_iter()
-            .find(|(range, _)| range.contains(&mouse.column));
+        let hit = layout::header_hits(
+            terminal_size.width,
+            app.view,
+            frame.compact,
+            app.counts.needs_you,
+        )
+        .into_iter()
+        .find(|(range, _)| range.contains(&mouse.column));
         leave_typing(app);
         if let Some((_, top)) = hit {
             app.set_top_view(top);
@@ -4342,7 +4384,9 @@ fn lease_still_held(app: &App, held: &lease::HeldLease) -> bool {
 }
 
 /// Before quit and reload: the lease is released now, on this thread (the
-/// one blocking rmux call AGK makes on purpose, after the last frame).
+/// one blocking rmux call AGK makes on purpose, after the last frame,
+/// each step bounded by the lease deadline so a dead server cannot freeze
+/// the quit).
 fn release_at_exit(app: &App, held: Option<lease::HeldLease>) {
     if let Some(held) = held {
         lease::run_job(&held.release(jobs::should_resize(app)));
@@ -4736,7 +4780,7 @@ mod tests {
     #[test]
     fn click_maps_rows_and_view_names() {
         let size = ratatui::layout::Size::new(120, 30);
-        let hits = layout::header_hits(120, View::Sessions, false);
+        let hits = layout::header_hits(120, View::Sessions, false, 0);
         assert_eq!(
             hits.iter()
                 .map(|(range, _)| range.clone())
@@ -6770,6 +6814,7 @@ mod tests {
                 folder: "/nope".into(),
                 project: None,
                 prompt: Some("fix it".into()),
+                delegated: false,
             },
             JobOutcome::Done(Err("folder does not exist: /nope".into())),
         );
@@ -6794,6 +6839,7 @@ mod tests {
                 folder: "/home/a".into(),
                 project: None,
                 prompt: None,
+                delegated: false,
             },
             JobOutcome::Done(Err("session zz-fail is already registered".into())),
         );
@@ -6848,6 +6894,7 @@ mod tests {
                 folder: "/tmp".into(),
                 project: None,
                 prompt: None,
+                delegated: false,
             },
             || {
                 std::thread::sleep(Duration::from_millis(50));
@@ -7229,6 +7276,7 @@ mod tests {
                 folder: "/home/a".into(),
                 project: None,
                 prompt: None,
+                delegated: false,
             },
             JobOutcome::Done(Err("session already registered: terminal".into())),
         );
@@ -7395,6 +7443,7 @@ mod tests {
                     "ssh -t agk-shell 'BROWSER=/usr/bin/true ~/.local/bin/claude-add-account cc13@agentik-os.com cc13'"
                         .into()
                 ),
+                delegated: true,
             }
         );
         // The launcher's remembered agent is untouched.
@@ -7533,5 +7582,116 @@ mod tests {
         };
         handle_mouse(&mut app, wheel, size);
         assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn providers_group_hits_match_the_drawn_labels_at_every_width() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for width in [48u16, 72, 80, 90, 100, 120] {
+            let mut app = App::new(Preferences::default());
+            app.set_providers(providers::fixtures::snapshot());
+            app.set_view(View::Providers);
+            let size = ratatui::layout::Size::new(width, 24);
+            let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
+            terminal
+                .draw(|frame| ui::draw(frame, &mut app, ui::SessionPreview::Unavailable(None)))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let groups = app
+                .provider_hits
+                .borrow()
+                .iter()
+                .filter_map(|hit| match hit {
+                    model::ProviderHit::Group {
+                        row,
+                        columns,
+                        group,
+                    } => Some((*row, columns.clone(), *group)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if width >= 72 {
+                // Every group is drawn and clickable at standard density.
+                assert_eq!(groups.len(), providers::ProviderGroup::ALL.len(), "{width}");
+            }
+            for (row, columns, group) in groups {
+                let drawn = columns
+                    .clone()
+                    .map(|x| buffer[(x, row)].symbol().to_owned())
+                    .collect::<String>();
+                assert!(
+                    drawn.starts_with(group.label()),
+                    "{width}: {group:?} hit over {drawn:?}"
+                );
+                // A click on a label selects its group, never anything else.
+                handle_mouse(&mut app, click(columns.start, row), size);
+                assert_eq!(app.providers_group, group, "{width}");
+                app.providers_group = providers::ProviderGroup::All;
+            }
+        }
+    }
+
+    #[test]
+    fn provider_sheet_rows_answer_clicks_and_the_wheel() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(Preferences::default());
+        app.set_providers(providers::fixtures::snapshot());
+        app.set_view(View::Providers);
+        app.overlay = Overlay::ProviderSheet {
+            id: "claude:cc9".into(),
+            selected: 0,
+        };
+        let size = ratatui::layout::Size::new(120, 30);
+        let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app, ui::SessionPreview::Unavailable(None)))
+            .unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+        let rows = ui::overlay_rows(area, &app);
+        let (rect, index) = rows
+            .iter()
+            .find(|(_, index)| *index == 1)
+            .cloned()
+            .expect("a second sheet row");
+        let first = handle_mouse(&mut app, click(rect.x + 2, rect.y), size);
+        assert_eq!(first.key, None);
+        assert_eq!(ui::overlay_selected(&app), Some(index));
+        let second = handle_mouse(&mut app, click(rect.x + 2, rect.y), size);
+        assert_eq!(second.key, Some(enter_key()), "a second click is ⏎");
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: rect.x + 2,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, wheel, size);
+        assert_eq!(ui::overlay_selected(&app), Some(0));
+    }
+
+    #[test]
+    fn a_failed_provider_session_reopens_no_launcher_and_masks_the_address() {
+        let mut app = App::new(Preferences::default());
+        let line = "ssh -t agk-shell 'BROWSER=/usr/bin/true ~/.local/bin/claude-add-account cc13@agentik-os.com cc13'";
+        apply_job(
+            &mut app,
+            JobKind::Create {
+                kind: SessionKind::Shell,
+                name: "add-cc13".into(),
+                folder: "/home/test".into(),
+                project: None,
+                prompt: Some(line.into()),
+                delegated: true,
+            },
+            JobOutcome::Done(Err(format!("rmux refused: {line}"))),
+        );
+        assert!(!app.overlay.is_open(), "no launcher with the command line");
+        let status = app.status.clone().unwrap();
+        assert!(!status.contains("cc13@"), "{status}");
+        assert!(status.contains("c***@agentik-os.com"), "{status}");
+        assert_eq!(app.preferences.last_agent, None);
+        // The status fallback of a first prompt masks it too.
+        let status = not_kept_status("Shell", "was not ready after 20 s", "Copy failed", line);
+        assert!(!status.contains("cc13@"), "{status}");
+        assert!(status.contains("c***@agentik-os.com cc13"), "{status}");
     }
 }

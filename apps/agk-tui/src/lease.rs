@@ -12,13 +12,12 @@
 //! nothing here sits in front of a keystroke.
 
 use std::{
-    process::Command,
     sync::{
         OnceLock,
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{layout::PaneKind, terminal};
@@ -208,31 +207,37 @@ fn auto_size(target: &str) -> Vec<Vec<String>> {
     ]
 }
 
-/// Runs one job now (the worker, and the release at quit).
+/// The longest one rmux call of a size job may take: the release at quit
+/// runs on the event-loop thread, so a server that stops answering must
+/// not freeze the quit (the preferences and the snapshot save after it).
+const RMUX_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Runs one job now (the worker, and the release at quit), every rmux
+/// call under `RMUX_DEADLINE`.
 pub fn run_job(job: &SizeJob) -> bool {
     let lease = Lease::own();
+    let rmux = |arguments: Vec<String>| {
+        let argv = std::iter::once("rmux".to_owned())
+            .chain(arguments)
+            .collect::<Vec<_>>();
+        crate::providers::run_capture(&argv, None, RMUX_DEADLINE)
+    };
     if let SizeJob::Release { session, .. } = job {
         // Another client may have taken the session since: its lease stays.
-        let current = Command::new("rmux")
-            .args([
-                "display-message",
-                "-p",
-                "-t",
-                &terminal::pane_target(session),
-                &format!("#{{{LEASE_OPTION}}}"),
-            ])
-            .output();
-        let Ok(current) = current else {
+        let Ok((_, current)) = rmux(vec![
+            "display-message".into(),
+            "-p".into(),
+            "-t".into(),
+            terminal::pane_target(session),
+            format!("#{{{LEASE_OPTION}}}"),
+        ]) else {
             return false;
         };
-        if Lease::parse(&String::from_utf8_lossy(&current.stdout)) != Some(lease) {
+        if Lease::parse(&current) != Some(lease) {
             return false;
         }
     }
-    Command::new("rmux")
-        .args(job_arguments(job, lease))
-        .output()
-        .is_ok_and(|output| output.status.success())
+    rmux(job_arguments(job, lease)).is_ok_and(|(code, _)| code == 0)
 }
 
 /// The worker thread and its result channel.

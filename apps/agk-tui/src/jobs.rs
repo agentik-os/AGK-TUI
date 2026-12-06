@@ -28,6 +28,10 @@ pub enum JobKind {
         folder: String,
         project: Option<String>,
         prompt: Option<String>,
+        /// A delegated provider command (Providers view): its prompt is a
+        /// command line with an address in it, so a failure never reopens
+        /// the launcher with it and never shows it unmasked.
+        delegated: bool,
     },
     /// `agk restart` / `agk new --native-session`.
     Resume {

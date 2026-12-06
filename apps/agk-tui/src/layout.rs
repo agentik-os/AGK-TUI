@@ -331,13 +331,26 @@ const HEADER_GAP: u16 = 3;
 /// mouse both use it, so a click always lands on the name it shows. A
 /// compact header uses the short labels (`Ses Proj Lib Prov`, step 4c), and
 /// only the current one when even those do not fit.
-pub fn header_hits(width: u16, view: View, compact: bool) -> Vec<(Range<u16>, TopView)> {
+pub fn header_hits(
+    width: u16,
+    view: View,
+    compact: bool,
+    needs_you: usize,
+) -> Vec<(Range<u16>, TopView)> {
     let label = |top: TopView| header_label(top, compact);
+    // The tabs leave room for the shortest right side, `◆ N` after three
+    // spaces and before the last column, so the needs-you count is never
+    // dropped to keep every tab (STEP4-SPEC §6.1).
+    let reserve = if needs_you > 0 {
+        needs_you_short(needs_you).chars().count() as u16 + 4
+    } else {
+        0
+    };
     let mut hits = Vec::new();
     let mut column = HEADER_PREFIX + HEADER_GAP;
     for top in View::TABS {
         let end = column + label(top).chars().count() as u16;
-        if end > width {
+        if end.saturating_add(reserve) > width {
             hits.clear();
             break;
         }
@@ -356,6 +369,11 @@ pub fn header_hits(width: u16, view: View, compact: bool) -> Vec<(Range<u16>, To
         }
     }
     hits
+}
+
+/// The shortest form of the needs-you count in the header.
+pub fn needs_you_short(needs_you: usize) -> String {
+    format!("◆ {needs_you}")
 }
 
 /// The label a header tab shows.
@@ -491,7 +509,7 @@ mod tests {
         let archive = at(120, 30, View::Archive, Mode::Control, false);
         assert_eq!(archive.list.width, 48);
         assert_eq!(archive.hairline.map(|rect| rect.x), Some(49));
-        let hits = header_hits(120, View::Sessions, false);
+        let hits = header_hits(120, View::Sessions, false, 0);
         assert_eq!(
             hits,
             vec![
@@ -743,7 +761,7 @@ mod tests {
     fn compact_header_hits_only_the_active_name() {
         // 48 columns: the four short labels fit.
         assert_eq!(
-            header_hits(48, View::Mcp, true),
+            header_hits(48, View::Mcp, true, 0),
             vec![
                 (7..10, TopView::Sessions),
                 (13..17, TopView::Projects),
@@ -754,11 +772,11 @@ mod tests {
         // Narrower than the four: only the current one, the Archive in the
         // Sessions tab.
         assert_eq!(
-            header_hits(28, View::Archive, true),
+            header_hits(28, View::Archive, true, 0),
             vec![(7..10, TopView::Sessions)]
         );
         assert_eq!(
-            header_hits(28, View::Providers, true),
+            header_hits(28, View::Providers, true, 0),
             vec![(7..11, TopView::Providers)]
         );
     }

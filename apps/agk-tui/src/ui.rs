@@ -283,7 +283,7 @@ fn draw_header(frame: &mut Frame, app: &App, frame_layout: &FrameLayout, colors:
     let active = app.view.top();
     let mut left = vec![Span::styled(" agk", text(colors))];
     let mut column = 4u16;
-    let hits = layout::header_hits(rect.width, app.view, compact);
+    let hits = layout::header_hits(rect.width, app.view, compact, app.counts.needs_you);
     let lone = hits.len() == 1;
     for (range, top) in hits {
         left.push(Span::raw(" ".repeat(usize::from(range.start - column))));
@@ -372,10 +372,25 @@ fn header_right(app: &App, compact: bool, colors: Palette) -> Vec<Vec<Span<'stat
         }
         parts
     };
-    if compact {
-        vec![items(false, false)]
+    // Last resort: only the needs-you count, which the tabs always leave
+    // room for (`layout::header_hits`).
+    let needs_only = if counts.needs_you > 0 {
+        vec![Span::styled(
+            layout::needs_you_short(counts.needs_you),
+            Style::default().fg(colors.warning),
+        )]
     } else {
-        vec![items(true, true), items(true, false), items(false, false)]
+        Vec::new()
+    };
+    if compact {
+        vec![items(false, false), needs_only]
+    } else {
+        vec![
+            items(true, true),
+            items(true, false),
+            items(false, false),
+            needs_only,
+        ]
     }
 }
 
@@ -1757,39 +1772,26 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
     };
     let mut y = area.y;
     let bottom = area.bottom();
-    // Group row.
-    let mut spans = vec![Span::raw(" ")];
-    let mut column = area.x + 1;
-    for group in ProviderGroup::ALL {
-        let count = match group {
-            ProviderGroup::All | ProviderGroup::Hermes | ProviderGroup::Other => None,
-            group => Some(snapshot.count(group)),
-        };
-        let label = match count {
-            Some(count) if !compact || group == app.providers_group => {
-                format!("{} {count}", group.label())
-            }
-            _ => group.label().to_owned(),
-        };
-        let gap = if compact { 2 } else { 3 };
-        let end = column + label.chars().count() as u16;
-        if end > area.right() {
-            break;
-        }
-        hits.push(crate::model::ProviderHit::Group {
-            row: y,
-            columns: column..end,
-            group,
-        });
-        let style = if group == app.providers_group {
-            Style::default().fg(colors.accent)
-        } else {
-            muted(colors)
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" ".repeat(gap)));
-        column = end + gap as u16;
-    }
+    // Group row. The policy shares the row only when every label and the
+    // policy fit side by side; otherwise it takes its own line, so a label
+    // is never cut under the policy text and no click range outlives it.
+    let gap: usize = if compact { 2 } else { 3 };
+    let labels: Vec<(ProviderGroup, String)> = ProviderGroup::ALL
+        .into_iter()
+        .map(|group| {
+            let count = match group {
+                ProviderGroup::All | ProviderGroup::Hermes | ProviderGroup::Other => None,
+                group => Some(snapshot.count(group)),
+            };
+            let label = match count {
+                Some(count) if !compact || group == app.providers_group => {
+                    format!("{} {count}", group.label())
+                }
+                _ => group.label().to_owned(),
+            };
+            (group, label)
+        })
+        .collect();
     let policy = &snapshot.policy;
     let sign_in = policy.signed_in.as_ref().map_or_else(
         || "OLED sign-in ?".to_owned(),
@@ -1800,7 +1802,47 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         policy.auto_words(),
         policy.sync_words()
     );
-    if compact {
+    let labels_width = labels
+        .iter()
+        .map(|(_, label)| label.chars().count())
+        .sum::<usize>()
+        + gap * labels.len().saturating_sub(1);
+    let status_width = status.chars().count();
+    // One space before the labels, one between, one after the policy.
+    let shared_row = !compact && labels_width + status_width + 3 <= width;
+    let mut spans = vec![Span::raw(" ")];
+    let mut column = area.x + 1;
+    for (group, label) in labels {
+        let end = column + label.chars().count() as u16;
+        if end > area.right() {
+            break;
+        }
+        hits.push(crate::model::ProviderHit::Group {
+            row: y,
+            columns: column..end,
+            group,
+        });
+        // The current group reads in text, the others muted, as in the
+        // Library sections row: the accent stays for the signed-in key.
+        let style = if group == app.providers_group {
+            text(colors)
+        } else {
+            muted(colors)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" ".repeat(gap)));
+        column = end + gap as u16;
+    }
+    if shared_row {
+        draw_split_row(
+            frame,
+            Rect::new(area.x, y, area.width, 1),
+            spans,
+            vec![Span::styled(status, muted(colors)), Span::raw(" ")],
+            Style::default(),
+        );
+        y += 1;
+    } else {
         frame.render_widget(
             Paragraph::new(Line::from(spans)),
             Rect::new(area.x, y, area.width, 1),
@@ -1816,15 +1858,6 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
             );
             y += 1;
         }
-    } else {
-        draw_split_row(
-            frame,
-            Rect::new(area.x, y, area.width, 1),
-            spans,
-            vec![Span::styled(status, muted(colors)), Span::raw(" ")],
-            Style::default(),
-        );
-        y += 1;
     }
     // Warnings: every state has a visible text (§7).
     for banner in snapshot.banners() {
@@ -1922,10 +1955,13 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         if compact || group != ProviderGroup::All {
             for line in shown {
                 lines.push((
-                    Line::from(vec![
-                        Span::styled(format!(" {}  ", line.name), muted(colors)),
-                        Span::styled(line.word.clone(), faint(colors)),
-                    ]),
+                    Line::from(fit_spans(
+                        vec![
+                            Span::styled(format!(" {}  ", line.name), muted(colors)),
+                            Span::styled(line.word.clone(), faint(colors)),
+                        ],
+                        width,
+                    )),
                     None,
                 ));
             }
@@ -1942,7 +1978,13 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         if !snapshot.consumers.is_empty() {
             lines.push((Line::raw(""), None));
             lines.push((
-                Line::styled(" Consumers (not AGK sessions)", muted(colors)),
+                Line::styled(
+                    format!(
+                        " {}",
+                        abbreviate_end("Consumers (not AGK sessions)", width.saturating_sub(1))
+                    ),
+                    muted(colors),
+                ),
                 None,
             ));
             for consumer in &snapshot.consumers {
@@ -1975,8 +2017,20 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
         if !routes.is_empty() {
             lines.push((Line::raw(""), None));
             lines.push((
+                // Narrow, the legend of the `*` comes first: it is what
+                // the cc9* marker most needs at that size.
                 Line::styled(
-                    " Sessions · system · provider · account (* follows the OLED sign-in)",
+                    format!(
+                        " {}",
+                        abbreviate_end(
+                            if compact || width < 72 {
+                                "Sessions · * follows the OLED sign-in"
+                            } else {
+                                "Sessions · system · provider · account (* follows the OLED sign-in)"
+                            },
+                            width.saturating_sub(1),
+                        )
+                    ),
                     muted(colors),
                 ),
                 None,
@@ -1999,7 +2053,13 @@ fn draw_providers(frame: &mut Frame, app: &App, area: Rect, compact: bool, color
     if rows.is_empty() && lines.is_empty() {
         lines.push((
             Line::styled(
-                " No account in this group · Tab changes group",
+                format!(
+                    " {}",
+                    abbreviate_end(
+                        "No account in this group · Tab changes group",
+                        width.saturating_sub(1)
+                    )
+                ),
                 muted(colors),
             ),
             None,
@@ -4076,7 +4136,12 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                 .as_ref()
                 .and_then(|snapshot| snapshot.account(id).map(|row| (row, &snapshot.policy)))?;
             let now = app.now();
-            let rows = crate::providers::sheet(row, policy)
+            let items = crate::providers::sheet(row, policy);
+            // A disabled item stays faint under the selection fill.
+            let selected_disabled = items
+                .get(*selected)
+                .is_some_and(|item| item.action.is_none());
+            let rows = items
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| {
@@ -4122,7 +4187,7 @@ fn overlay_content(app: &App, colors: Palette, area: Rect) -> Option<OverlayCont
                         faint(colors),
                     ),
                 ],
-                selection_muted: false,
+                selection_muted: selected_disabled,
                 top_aligned: false,
             }
         }
@@ -4503,6 +4568,7 @@ pub fn overlay_selected(app: &App) -> Option<usize> {
         }
         Overlay::Launcher(state) => Some(state.kind),
         Overlay::Settings(state) => Some(state.row.index()),
+        Overlay::ProviderSheet { selected, .. } => Some(*selected),
         _ => None,
     }
 }
@@ -4510,7 +4576,9 @@ pub fn overlay_selected(app: &App) -> Option<usize> {
 /// Selects an overlay row, as a first click does.
 pub fn set_overlay_selected(app: &mut App, index: usize) {
     match &mut app.overlay {
-        Overlay::Palette { selected, .. } => *selected = index,
+        Overlay::Palette { selected, .. } | Overlay::ProviderSheet { selected, .. } => {
+            *selected = index;
+        }
         Overlay::Launcher(_) => {
             if let Overlay::Launcher(mut state) = std::mem::replace(&mut app.overlay, Overlay::None)
             {
@@ -7607,7 +7675,7 @@ mod tests {
         // mouse uses match the drawn names exactly.
         let mut app = test_app_redesign(Theme::AgentikDark, Mode::Control);
         let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
-        for (range, top) in layout::header_hits(120, View::Sessions, false) {
+        for (range, top) in layout::header_hits(120, View::Sessions, false, 0) {
             let drawn = (range.start..range.end)
                 .map(|x| buffer[(x, 0)].symbol())
                 .collect::<String>();
@@ -7633,7 +7701,7 @@ mod tests {
                 "{view:?}: {header}"
             );
             let top = view.top().expect("every view has a tab");
-            let (range, _) = layout::header_hits(45, view, true)
+            let (range, _) = layout::header_hits(45, view, true, app.counts.needs_you)
                 .into_iter()
                 .find(|(_, hit)| *hit == top)
                 .expect("the current tab is drawn");
@@ -8602,6 +8670,102 @@ mod tests {
             }
         }
         assert_eq!(accented, ["cc9"]);
+    }
+
+    #[test]
+    fn compact_header_keeps_the_needs_you_count() {
+        for (width, counts, expected) in [
+            (48u16, (1, 10, 12), "◆ 1"),
+            (44, (1, 2, 3), "◆ 1"),
+            (36, (3, 0, 0), "◆ 3"),
+        ] {
+            let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+            app.counts = crate::model::Counts {
+                needs_you: counts.0,
+                working: counts.1,
+                idle: counts.2,
+            };
+            let buffer = render_buffer(&mut app, width, 16, SessionPreview::Unavailable(None));
+            let header = row(&buffer, 0);
+            assert!(header.contains(expected), "{width}: {header:?}");
+            assert!(header.chars().count() <= usize::from(width), "{header}");
+            // The tabs drawn are the tabs a click finds.
+            for (range, top) in layout::header_hits(width, app.view, true, app.counts.needs_you) {
+                let drawn = (range.start..range.end)
+                    .map(|x| buffer[(x, 0)].symbol())
+                    .collect::<String>();
+                assert_eq!(drawn, top.short_label(), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn providers_group_row_marks_the_current_group_in_text_not_the_accent() {
+        let mut app = providers_screen(Theme::AgentikDark);
+        let palette = app.resolved_palette().palette;
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        let y = (1..6)
+            .find(|y| row(&buffer, *y).starts_with(" All"))
+            .expect("group row");
+        assert_ne!(buffer[(1, y)].fg, palette.accent);
+        assert_eq!(buffer[(1, y)].fg, palette.text);
+        // The policy shares the row only when every label fits beside it.
+        assert!(row(&buffer, y).contains("OLED cc9"), "{}", row(&buffer, y));
+        let buffer = render_buffer(&mut app, 80, 24, SessionPreview::Unavailable(None));
+        let labels = row(&buffer, y);
+        assert!(
+            labels.contains("Hermes") && labels.contains("Other"),
+            "{labels}"
+        );
+        assert!(
+            row(&buffer, y + 1).contains("OLED cc9"),
+            "{}",
+            row(&buffer, y + 1)
+        );
+    }
+
+    #[test]
+    fn providers_hint_line_follows_the_keymap_rank_order() {
+        let mut app = providers_screen(Theme::AgentikDark);
+        let buffer = render_buffer(&mut app, 200, 30, SessionPreview::Unavailable(None));
+        let hint = row(&buffer, 29);
+        assert!(
+            hint.contains(
+                "↑↓ move   tab group   ⏎ actions   a add   c reconnect   / filter   d disconnect   u use on OLED   ctrl-p commands   y copy id   F5 rescan"
+            ),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn providers_routes_heading_keeps_its_legend_when_narrow() {
+        let mut app = quiet(test_app_redesign(Theme::AgentikDark, Mode::Control));
+        let name = app.current_session().unwrap().name.clone();
+        let mut snapshot = crate::providers::fixtures::snapshot();
+        snapshot.routes.insert(
+            name,
+            crate::providers::SessionRoute {
+                system: "rmux".into(),
+                provider: "Claude".into(),
+                account: "cc9*".into(),
+            },
+        );
+        app.set_providers(snapshot);
+        app.set_view(View::Providers);
+        // Scroll to the end of the list, where the routes are.
+        let last = app
+            .providers
+            .as_ref()
+            .unwrap()
+            .accounts
+            .len()
+            .saturating_sub(1);
+        app.select_index(last);
+        let text = render(app, 48, 27);
+        assert!(
+            text.contains("Sessions · * follows the OLED sign-in"),
+            "{text}"
+        );
     }
 
     #[test]
