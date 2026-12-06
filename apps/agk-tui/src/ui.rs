@@ -892,15 +892,18 @@ fn session_item(
     let tag = identity::padded_tag(runtime);
     let lead = row_lead(runtime);
     let mut facts = format!("{lead}{}", state.word);
-    if state.kind == StateKind::Ended && runtime.resumable() {
-        facts.push_str(" · ⏎ resumes");
-    }
+    // `also in T3` comes before the resume hint: it is the fact (another
+    // app holds the same provider session), the hint is repeated in the
+    // pane line, and a list cut at its preferred width keeps the fact.
     if let Some(app_name) = runtime
         .external
         .as_ref()
         .and_then(|external| external.also_in.as_deref())
     {
         facts.push_str(&format!(" · also in {app_name}"));
+    }
+    if state.kind == StateKind::Ended && runtime.resumable() {
+        facts.push_str(" · ⏎ resumes");
     }
     if runtime.hermes_profile.as_deref() == Some("unlock-agent") {
         facts.push_str(" · local, no cloud");
@@ -1206,10 +1209,18 @@ fn unavailable_line(app: &App, detail: Option<&str>) -> String {
         }
         Some(runtime) if !runtime.live => {
             let at = local_hour_minute(runtime.last_activity);
+            // Resuming an AGK session a T3 thread also holds runs the same
+            // provider session in two apps: the pane line says so.
+            let also = runtime
+                .external
+                .as_ref()
+                .and_then(|external| external.also_in.as_deref())
+                .map(|app_name| format!(" · also in {app_name}"))
+                .unwrap_or_default();
             if runtime.resumable() {
-                format!("ended {at} · ⏎ resumes")
+                format!("ended {at}{also} · ⏎ resumes")
             } else {
-                format!("ended {at}")
+                format!("ended {at}{also}")
             }
         }
         _ => match detail {
@@ -1324,6 +1335,10 @@ fn draw_pane_header(frame: &mut Frame, app: &App, rect: Rect, colors: Palette) {
         let mut spans = vec![Span::styled("live", Style::default().fg(colors.success))];
         spans.extend(size_spans(" · "));
         spans
+    } else if !runtime.live && runtime.source.store_only() {
+        // A row another app owns has no pane behind it, so no size is
+        // claimed for it (STEP4-SPEC §3.3, §6.5).
+        Vec::new()
     } else {
         size_spans("preview · ")
     };
@@ -6221,6 +6236,14 @@ mod tests {
         assert!(app.select_session_by_name("dusty-release"));
         let line = unavailable_line(&app, None);
         assert_eq!(line, "T3 thread · 2 approvals pending · ⏎ opens in T3");
+        // No pane behind it: the header claims no preview size.
+        let buffer = render_buffer(&mut app, 120, 30, SessionPreview::Unavailable(None));
+        assert!(
+            !row(&buffer, 2).contains("preview ·"),
+            "{}",
+            row(&buffer, 2)
+        );
+        assert!(row(&buffer, 2).contains("via T3"), "{}", row(&buffer, 2));
 
         let runtime = &mut app.snapshot.runtimes[index];
         runtime.source = Source::HermesCli;
@@ -6239,6 +6262,21 @@ mod tests {
         let runtime = &mut app.snapshot.runtimes[index];
         runtime.external = None;
         assert!(unavailable_line(&app, None).ends_with("· ⏎ resumes"));
+
+        // An ended AGK row a T3 thread also holds says so before the hint,
+        // in the pane line and in the row.
+        let runtime = &mut app.snapshot.runtimes[index];
+        runtime.source = Source::Agk;
+        runtime.managed = true;
+        runtime.external = Some(crate::data::ExternalRef {
+            also_in: Some("T3".into()),
+            ..Default::default()
+        });
+        assert!(
+            unavailable_line(&app, None).ends_with(" · also in T3 · ⏎ resumes"),
+            "{}",
+            unavailable_line(&app, None)
+        );
 
         // An AGK row whose provider session T3 also holds.
         let runtime = &mut app.snapshot.runtimes[index];
